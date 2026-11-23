@@ -372,6 +372,51 @@ fn check_decision_panic(f: &Fixture, phase: &str) {
 }
 
 #[test]
+fn namespace_identity_rejects_paths_without_a_terminal_entry_name() {
+    let f = Fixture::new();
+    let target = f.root.join("directory");
+    fs::create_dir(&target).unwrap();
+    let entry = f.root.join("entry");
+    symlink("directory", &entry).unwrap();
+
+    let metadata = fs::symlink_metadata(&entry).unwrap();
+    let link_identity =
+        FtpNamespaceIdentity(crate::file_identity::identity(&f.dir, &metadata).unwrap());
+    assert_eq!(
+        FtpNamespaceIdentity::of_entry(&entry).unwrap(),
+        Some(link_identity)
+    );
+    let directory = File::open(&target).unwrap();
+    let target_identity = FtpNamespaceIdentity::of_directory(&directory).unwrap();
+    assert_eq!(
+        FtpNamespaceIdentity::of_entry(&target).unwrap(),
+        Some(target_identity)
+    );
+
+    let malformed = [
+        f.root.join("entry/"),
+        f.root.join("entry/."),
+        f.root.join("entry/.."),
+        f.root.join("missing/"),
+        PathBuf::from(""),
+        PathBuf::from("/"),
+        PathBuf::from("."),
+        PathBuf::from(".."),
+    ];
+    let accepted: Vec<_> = malformed
+        .iter()
+        .filter_map(|path| match FtpNamespaceIdentity::of_entry(path) {
+            Err(EngineError::Failed(_)) => None,
+            result => Some((path, result)),
+        })
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "accepted non-entry paths: {accepted:?}"
+    );
+}
+
+#[test]
 fn namespace_stat_identity_matches_metadata_for_regular_directory_symlink_and_fifo() {
     let f = Fixture::new();
     fs::create_dir(f.root.join("directory")).unwrap();

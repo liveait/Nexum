@@ -94,7 +94,23 @@ impl FtpNamespaceIdentity {
     }
 
     /// Look up an existing object's identity without following the last entry.
+    /// The path must end with an entry name. Empty paths, roots, trailing
+    /// separators, and terminal `.` or `..` return an error.
     pub fn of_entry(path: &Path) -> std::result::Result<Option<Self>, EngineError> {
+        // Path components normalize away some of the spellings that cause
+        // fstatat to follow a directory symlink before its terminal lookup.
+        #[cfg(target_os = "macos")]
+        if matches!(
+            path.as_os_str()
+                .as_encoded_bytes()
+                .rsplit(|&byte| byte == b'/')
+                .next(),
+            Some(b"" | b"." | b"..")
+        ) {
+            return Err(EngineError::Failed(
+                "FTP publication namespace path must end with an entry name".into(),
+            ));
+        }
         platform::entry_identity(None, path)
     }
 }
