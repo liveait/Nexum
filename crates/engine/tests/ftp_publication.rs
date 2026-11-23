@@ -6,7 +6,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -14,8 +14,28 @@ use std::time::Duration;
 const DATA: &[u8] = b"complete FTP payload";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
 struct Fixture {
-    root: PathBuf,
+    root: PrivateDir,
     file: File,
     parent: File,
     binding: FtpResumeBinding,
@@ -33,13 +53,11 @@ impl Fixture {
     }
 
     fn with_prefix(prefix: &str, source_leaf: &str, final_leaf: &str) -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let parent = File::open(&root).unwrap();
+        Self::in_dir(PrivateDir::new(prefix), source_leaf, final_leaf)
+    }
+
+    fn in_dir(root: PrivateDir, source_leaf: &str, final_leaf: &str) -> Self {
+        let parent = File::open(&root.0).unwrap();
         let mut file = File::options()
             .create_new(true)
             .read(true)
@@ -138,10 +156,294 @@ impl Fixture {
         reconcile_publication_with_guard(&self.parent, plan, self.request(), control, || Ok(()))
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.root).unwrap();
+impl std::ops::Deref for PrivateDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
     }
+}
+
+impl AsRef<Path> for PrivateDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[test]
+fn recovery_locator_opens_original_final_or_exact_source() {
+    let private = PrivateDir::new("nexum-private-data");
+    let source_leaf = "custom FTP staging.東京";
+    let f = Fixture::with_names(source_leaf, "final");
+    let plan = FtpPublicationPlan::prepare(&f.file, &f.parent, source_leaf, f.request()).unwrap();
+    let plan = FtpPublicationPlan::decode(&plan.encode().unwrap()).unwrap();
+    let source = f.root.join(source_leaf);
+    let target = f.root.join("final");
+    let original = f.file.metadata().unwrap();
+    let protections = plan.protection();
+    let parent_id = FtpNamespaceIdentity::of_directory(&f.parent).unwrap();
+    assert_eq!(protections.parent_identity(), &parent_id);
+
+    for (has_source, has_target) in [(true, false), (true, true), (false, true)] {
+        assert_eq!(source.exists(), has_source);
+        assert_eq!(target.exists(), has_target);
+        let held = plan.open_recovery_objects(&f.request(), &private).unwrap();
+        assert_eq!(
+            FtpNamespaceIdentity::of_directory(held.directory()).unwrap(),
+            parent_id
+        );
+        let meta = held.file().metadata().unwrap();
+        assert_eq!((meta.dev(), meta.ino()), (original.dev(), original.ino()));
+        let expected = vec![
+            protections.file_identity().clone();
+            usize::from(has_source) + usize::from(has_target)
+        ];
+        assert_eq!(
+            protections.probe_named_entries(held.directory()).unwrap(),
+            expected
+        );
+        let control = FtpTransferControl::default();
+        let completion = reconcile_publication_with_guard(
+            held.directory(),
+            &plan,
+            f.request(),
+            &control,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(completion.progress().downloaded_bytes, DATA.len() as u64);
+        assert!(control.is_committed() && control.is_finished());
+        assert_eq!(fs::metadata(&target).unwrap().ino(), original.ino());
+        assert_eq!(fs::read(&target).unwrap(), DATA);
+        if has_source && has_target {
+            fs::remove_file(&source).unwrap();
+        }
+    }
+    let other = Fixture::new();
+    let request = f.request();
+    for request in [
+        FtpPublicationRequest {
+            owner_generation: "other",
+            ..f.request()
+        },
+        FtpPublicationRequest {
+            authorization: "other",
+            ..f.request()
+        },
+        FtpPublicationRequest {
+            proof: &other.proof,
+            ..f.request()
+        },
+        FtpPublicationRequest {
+            completion: FtpCompletionRequest {
+                attempt_generation: "other",
+                ..request.completion
+            },
+            ..f.request()
+        },
+        FtpPublicationRequest {
+            completion: other.request().completion,
+            ..f.request()
+        },
+    ] {
+        assert!(matches!(
+            plan.open_recovery_objects(&request, &private),
+            Err(FtpPublicationError::AuthorizationMismatch)
+        ));
+    }
+
+    let proof_protection = f.proof.protection_for(&f.request().completion).unwrap();
+    let other_producer = FtpCompletionRequest {
+        attempt_generation: "other",
+        ..f.request().completion
+    };
+    assert!(matches!(
+        f.proof.protection_for(&other_producer),
+        Err(FtpReceiveError::ResumeBindingMismatch)
+    ));
+    assert!(f.proof.protection_for(&other.request().completion).is_err());
+    assert_eq!(
+        proof_protection.parent_identity(),
+        protections.parent_identity()
+    );
+    assert_eq!(
+        proof_protection.file_identity(),
+        protections.file_identity()
+    );
+    assert!(
+        proof_protection
+            .probe_named_entries(&f.parent)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(proof_protection.probe_named_entries(&other.parent).is_err());
+    assert!(protections.probe_named_entries(&other.parent).is_err());
+    assert!(FtpNamespaceIdentity::of_directory(&f.file).is_err());
+
+    let another_dir = PrivateDir::new("nexum-other-downloads");
+    let link = another_dir.join("cross-directory");
+    fs::hard_link(&target, &link).unwrap();
+    f.file.set_len(2).unwrap();
+    fs::write(f.root.join("unrelated"), b"new directory entry").unwrap();
+    assert_eq!(
+        FtpNamespaceIdentity::of_directory(&f.parent).unwrap(),
+        parent_id
+    );
+    assert_eq!(
+        FtpNamespaceIdentity::of_entry(&link).unwrap().as_ref(),
+        Some(proof_protection.file_identity())
+    );
+    assert_eq!(
+        protections.probe_named_entries(&f.parent).unwrap(),
+        [proof_protection.file_identity().clone()]
+    );
+    assert!(plan.open_recovery_objects(&f.request(), &private).is_err());
+
+    for (source, target) in [("source", "SOURCE"), ("cafe\u{301}", "caf\u{e9}")] {
+        let f = Fixture::with_names(source, target);
+        let plan = FtpPublicationPlan::prepare(&f.file, &f.parent, source, f.request()).unwrap();
+        let held = plan.open_recovery_objects(&f.request(), &private).unwrap();
+        let control = FtpTransferControl::default();
+        let aliased = f.root.join(target).exists();
+        let result = reconcile_publication_with_guard(
+            held.directory(),
+            &plan,
+            f.request(),
+            &control,
+            || Ok(()),
+        );
+        assert_eq!(result.is_ok(), !aliased);
+        assert_eq!(control.is_committed(), !aliased);
+        assert_eq!(
+            fs::read_dir(&f.root).unwrap().count(),
+            if aliased { 1 } else { 2 }
+        );
+        if aliased {
+            let protection = plan.protection();
+            assert_eq!(
+                protection.probe_named_entries(&f.parent).unwrap(),
+                [
+                    protection.file_identity().clone(),
+                    protection.file_identity().clone()
+                ]
+            );
+        }
+        assert_eq!(fs::read(f.root.join(source)).unwrap(), DATA);
+    }
+}
+
+#[test]
+fn recovery_locator_preserves_conflicts_and_rejects_data_directory_aliases() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let private = PrivateDir::new("nexum-private-data-caf\u{e9}");
+    let parent_path = private.join("downloads");
+    DirBuilder::new().mode(0o700).create(&parent_path).unwrap();
+    let f = Fixture::in_dir(PrivateDir(parent_path), "partial", "final");
+    let plan = f.plan();
+    let outside = PrivateDir::new("nexum-other-data");
+    let private_link = outside.join("data-alias");
+    symlink(&private.0, &private_link).unwrap();
+    let mut private_spellings = vec![private.0.clone(), private_link];
+    let private_name = private.file_name().unwrap().to_str().unwrap();
+    for alias in [
+        private.with_file_name(private_name.to_uppercase()),
+        private.with_file_name(private_name.replace("caf\u{e9}", "cafe\u{301}")),
+    ] {
+        if alias.is_dir() {
+            private_spellings.push(alias);
+        }
+    }
+    for private in private_spellings
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([&*f.root])
+    {
+        assert!(
+            plan.open_recovery_objects(&f.request(), private).is_err(),
+            "{private:?}"
+        );
+    }
+    assert!(plan.open_recovery_objects(&f.request(), &outside).is_ok());
+
+    // Replacing either the recorded parent or an ancestor with a symlink must
+    // fail even if following it would open the very same physical parent.
+    for path in [&*f.root, &*private] {
+        let moved = path.with_extension("moved");
+        fs::rename(path, &moved).unwrap();
+        symlink(&moved, path).unwrap();
+        let recovered = plan.open_recovery_objects(&f.request(), &outside);
+        fs::remove_file(path).unwrap();
+        fs::rename(&moved, path).unwrap();
+        assert!(recovered.is_err());
+    }
+
+    let source = f.root.join("partial");
+    let final_name = f.root.join("final");
+    let original_id = plan.protection().file_identity().clone();
+    for named in [&final_name, &source] {
+        let saved = f.root.join("saved");
+        if named == &source {
+            fs::rename(&source, &saved).unwrap();
+        }
+        for conflict in ["regular", "directory", "symlink", "fifo"] {
+            match conflict {
+                "regular" => fs::write(named, DATA).unwrap(),
+                "directory" => fs::create_dir(named).unwrap(),
+                "symlink" => {
+                    symlink(if named == &source { &saved } else { &source }, named).unwrap()
+                }
+                "fifo" => {
+                    let c_name = CString::new(named.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: c_name owns a live NUL-terminated path in a private directory.
+                    assert_eq!(unsafe { libc::mkfifo(c_name.as_ptr(), 0o600) }, 0);
+                }
+                _ => unreachable!(),
+            }
+            let replacement = FtpNamespaceIdentity::of_entry(named).unwrap().unwrap();
+            assert_ne!(replacement, original_id, "{conflict}");
+            assert!(
+                plan.open_recovery_objects(&f.request(), &outside).is_err(),
+                "{conflict}"
+            );
+            let protection = plan.protection();
+            let found = protection.probe_named_entries(&f.parent).unwrap();
+            assert!(found.contains(&replacement), "{conflict}");
+            if named == &final_name {
+                assert_eq!(found.len(), 2);
+                assert!(found.contains(&original_id));
+                assert_eq!(fs::read(&source).unwrap(), DATA);
+                assert_eq!(
+                    fs::metadata(&source).unwrap().ino(),
+                    f.file.metadata().unwrap().ino()
+                );
+            } else {
+                assert_eq!(found.as_slice(), std::slice::from_ref(&replacement));
+                assert_eq!(fs::read(&saved).unwrap(), DATA);
+                assert!(!final_name.exists());
+            }
+            assert_eq!(
+                FtpNamespaceIdentity::of_entry(named).unwrap(),
+                Some(replacement)
+            );
+            if conflict == "directory" {
+                assert_eq!(
+                    FtpNamespaceIdentity::of_entry(named).unwrap(),
+                    Some(FtpNamespaceIdentity::of_directory(&File::open(named).unwrap()).unwrap())
+                );
+                fs::remove_dir(named).unwrap();
+            } else {
+                fs::remove_file(named).unwrap();
+            }
+            assert_eq!(FtpNamespaceIdentity::of_entry(named).unwrap(), None);
+        }
+    }
+    assert!(plan.open_recovery_objects(&f.request(), &outside).is_err());
+    assert_eq!(
+        plan.protection().probe_named_entries(&f.parent).unwrap(),
+        []
+    );
 }
 
 #[test]

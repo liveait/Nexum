@@ -4,10 +4,11 @@ mod completion;
 mod reply;
 mod resume;
 pub use completion::{
-    FtpCompletionGuard, FtpCompletionProof, FtpCompletionRequest, FtpPublicationError,
-    FtpPublicationPlan, FtpPublicationRequest, FtpPublishedCompletion,
-    publish_completion_with_guard, receive_complete, reconcile_publication_with_guard,
-    resume_complete, verify_completion, verify_completion_with_guard,
+    FtpCompletionGuard, FtpCompletionProof, FtpCompletionRequest, FtpNamespaceIdentity,
+    FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection, FtpPublicationRequest,
+    FtpPublishedCompletion, FtpRecoveryObjects, publish_completion_with_guard, receive_complete,
+    reconcile_publication_with_guard, resume_complete, verify_completion,
+    verify_completion_with_guard,
 };
 pub use resume::{
     FtpCheckpointRequest, FtpCredentialBinding, FtpPathMode, FtpPrefixProof, FtpResumeBinding,
@@ -160,6 +161,21 @@ impl FtpTransferControl {
 
     pub fn is_finished(&self) -> bool {
         self.0.worker.is_finished()
+    }
+
+    /// Seal an attempt which ended before entering Engine and wake pause waiters.
+    /// A started attempt retains its own finish responsibility.
+    pub fn finish_if_unstarted(&self) -> bool {
+        if self
+            .0
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.0.worker.mark_finished();
+        true
     }
 
     fn checkpoint(&self) -> Result<(), FtpReceiveError> {
@@ -582,6 +598,84 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn finish_if_unstarted_wakes_pause_and_cannot_finish_started_attempt() {
+        const WAIT: Duration = Duration::from_secs(5);
+
+        fn pause_waiter(
+            control: &FtpTransferControl,
+        ) -> (
+            thread::JoinHandle<()>,
+            mpsc::Receiver<Result<bool, FtpReceiveError>>,
+        ) {
+            let waiting = control.clone();
+            let (send, result) = mpsc::channel();
+            let waiter = thread::spawn(move || send.send(waiting.request_pause()).unwrap());
+            let (lock, wake) = &*control.0.worker.inner;
+            let (state, _) = wake
+                .wait_timeout_while(lock.lock().unwrap(), WAIT, |s| !s.pause_requested)
+                .unwrap();
+            assert!(state.pause_requested);
+            (waiter, result)
+        }
+
+        for panic_in_preflight in [false, true] {
+            struct SealOnExit<'a>(&'a FtpTransferControl, &'a AtomicBool);
+            impl Drop for SealOnExit<'_> {
+                fn drop(&mut self) {
+                    self.1
+                        .store(self.0.finish_if_unstarted(), Ordering::Relaxed);
+                }
+            }
+
+            let control = FtpTransferControl::default();
+            let (waiter, result) = pause_waiter(&control);
+            let sealed = AtomicBool::new(false);
+            let worker_result = thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _seal = SealOnExit(&control, &sealed);
+                        assert!(!panic_in_preflight, "preflight panicked before begin");
+                        Err::<(), _>("preflight rejected")
+                    })
+                    .join()
+            });
+            if panic_in_preflight {
+                assert!(worker_result.is_err());
+            } else {
+                assert_eq!(worker_result.unwrap(), Err("preflight rejected"));
+            }
+            let paused = result.recv_timeout(WAIT);
+            if paused.is_err() {
+                control.cancel();
+            }
+            waiter.join().unwrap();
+            assert!(sealed.load(Ordering::Relaxed));
+            assert_eq!(paused.unwrap(), Ok(false));
+            assert!(control.is_finished() && !control.is_committed());
+            assert_eq!(
+                begin(&control).err(),
+                Some(FtpReceiveError::ControlAlreadyUsed)
+            );
+            assert!(!control.finish_if_unstarted());
+        }
+
+        let control = FtpTransferControl::default();
+        let started = begin(&control).unwrap();
+        let (waiter, result) = pause_waiter(&control);
+        assert!(!control.finish_if_unstarted());
+        assert!(!control.is_finished());
+        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(started);
+        let paused = result.recv_timeout(WAIT);
+        if paused.is_err() {
+            control.cancel();
+        }
+        waiter.join().unwrap();
+        assert_eq!(paused.unwrap(), Ok(false));
+        assert!(control.is_finished());
+    }
 
     #[test]
     fn resume_releases_a_pause_request_before_the_worker_acknowledges() {

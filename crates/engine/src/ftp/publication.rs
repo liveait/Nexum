@@ -1,5 +1,8 @@
 //! Offline publication within the accepted macOS ordinary-desktop scope.
 use super::*;
+use crate::EngineError;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 
 const PLAN_FORMAT: &str = "ftp-publication/v1";
 
@@ -14,6 +17,111 @@ pub struct FtpPublicationRequest<'a> {
 /// Bounded intent. An encoded plan alone never authorizes a namespace operation.
 #[derive(Clone)]
 pub struct FtpPublicationPlan(PlanData);
+
+/// Held objects selected for offline recovery. Publication still revalidates
+/// them under a fresh guard with an independently authorized request.
+pub struct FtpRecoveryObjects {
+    directory: File,
+    file: File,
+}
+
+impl FtpRecoveryObjects {
+    pub fn directory(&self) -> &File {
+        &self.directory
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+/// Read-only namespace information from a plan or an independent proof.
+pub struct FtpPublicationProtection {
+    parent: FtpNamespaceIdentity,
+    file: FtpNamespaceIdentity,
+    leaves: Option<[String; 2]>,
+}
+
+impl FtpPublicationProtection {
+    pub(super) fn from_proof(proof: &CompletionData) -> Self {
+        Self {
+            parent: FtpNamespaceIdentity(proof.parent_identity.clone()),
+            file: FtpNamespaceIdentity(proof.file_identity.clone()),
+            leaves: None,
+        }
+    }
+
+    pub fn parent_identity(&self) -> &FtpNamespaceIdentity {
+        &self.parent
+    }
+
+    pub fn file_identity(&self) -> &FtpNamespaceIdentity {
+        &self.file
+    }
+
+    /// Probe the current objects at any recorded names, including replacements
+    /// and symlinks themselves. Uses the filesystem's lookup equivalence.
+    pub fn probe_named_entries(
+        &self,
+        directory: &File,
+    ) -> std::result::Result<Vec<FtpNamespaceIdentity>, EngineError> {
+        if FtpNamespaceIdentity::of_directory(directory)? != self.parent {
+            return Err(EngineError::Failed(
+                "FTP publication protection parent identity mismatch".into(),
+            ));
+        }
+        let mut entries = Vec::new();
+        if let Some(leaves) = &self.leaves {
+            for leaf in leaves {
+                if let Some(identity) = platform::entry_identity(Some(directory), Path::new(leaf))?
+                {
+                    entries.push(identity);
+                }
+            }
+        }
+        Ok(entries)
+    }
+}
+
+/// Stable object identity; file contents and mutable metadata are checked by
+/// the operation that relies on them.
+#[derive(Clone, Eq, PartialEq)]
+pub struct FtpNamespaceIdentity(FileIdentity);
+
+impl FtpNamespaceIdentity {
+    pub fn of_directory(directory: &File) -> std::result::Result<Self, EngineError> {
+        platform::directory_identity(directory)
+    }
+
+    /// Look up an existing object's identity without following the last entry.
+    pub fn of_entry(path: &Path) -> std::result::Result<Option<Self>, EngineError> {
+        platform::entry_identity(None, path)
+    }
+}
+
+impl fmt::Debug for FtpRecoveryObjects {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FtpRecoveryObjects")
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for FtpPublicationProtection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FtpPublicationProtection")
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for FtpNamespaceIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FtpNamespaceIdentity")
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +168,7 @@ pub enum FtpPublicationError {
     InvalidPlan,
     AuthorizationMismatch,
     UnsupportedPlatform,
+    DecisionPanicked,
     Transfer(FtpReceiveError),
     Namespace(io::ErrorKind),
 }
@@ -77,6 +186,7 @@ impl fmt::Display for FtpPublicationError {
             Self::UnsupportedPlatform => {
                 f.write_str("FTP publication is unsupported on this platform")
             }
+            Self::DecisionPanicked => f.write_str("FTP publication decision panicked"),
             Self::Transfer(error) => error.fmt(f),
             Self::Namespace(kind) => {
                 write!(f, "FTP publication filesystem operation failed ({kind})")
@@ -89,6 +199,26 @@ impl std::error::Error for FtpPublicationError {}
 type Result<T> = std::result::Result<T, FtpPublicationError>;
 
 impl FtpPublicationPlan {
+    /// Open the proof-bound recovery object under the recorded physical parent.
+    /// Selection prefers the final name, falling back only when it is absent.
+    pub fn open_recovery_objects(
+        &self,
+        request: &FtpPublicationRequest<'_>,
+        private_data_dir: &Path,
+    ) -> Result<FtpRecoveryObjects> {
+        self.check_request(request)?;
+        let directory = platform::open_recovery_parent(self, private_data_dir)?;
+        let (file, _) = self.locate_file(&directory, request.proof, true)?;
+        Ok(FtpRecoveryObjects { directory, file })
+    }
+
+    pub fn protection(&self) -> FtpPublicationProtection {
+        FtpPublicationProtection {
+            leaves: Some([self.0.source_leaf.clone(), self.0.final_leaf.clone()]),
+            ..FtpPublicationProtection::from_proof(&self.0.completion)
+        }
+    }
+
     pub fn prepare(
         file: &File,
         directory: &File,
@@ -111,7 +241,7 @@ impl FtpPublicationPlan {
         plan.check_request(&request)?;
         request.proof.matches(file, directory)?;
         platform::check_parent(directory, &plan)?;
-        let source = platform::check_leaf(directory, source_leaf, request.proof)?;
+        let source = check_leaf(directory, source_leaf, request.proof)?;
         platform::check_opened_name(directory, source_leaf, &source)?;
         Ok(plan)
     }
@@ -209,6 +339,20 @@ impl FtpPublicationPlan {
     pub fn progress(&self) -> Progress {
         Progress::new(self.0.completion.length, Some(self.0.completion.length))
     }
+
+    fn locate_file(
+        &self,
+        directory: &File,
+        proof: &FtpCompletionProof,
+        prefer_final: bool,
+    ) -> Result<(File, bool)> {
+        if prefer_final
+            && let Some(file) = platform::optional_leaf(directory, &self.0.final_leaf, proof)?
+        {
+            return Ok((file, true));
+        }
+        Ok((check_leaf(directory, &self.0.source_leaf, proof)?, false))
+    }
 }
 
 fn valid_authority(request: &FtpPublicationRequest<'_>) -> bool {
@@ -234,12 +378,9 @@ fn destination_leaf(destination: &str) -> Result<&str> {
         .ok_or(FtpPublicationError::InvalidPlan)
 }
 
-fn optional_leaf(directory: &File, leaf: &str, proof: &FtpCompletionProof) -> Result<Option<File>> {
-    match platform::check_leaf(directory, leaf, proof) {
-        Ok(file) => Ok(Some(file)),
-        Err(FtpPublicationError::Namespace(io::ErrorKind::NotFound)) => Ok(None),
-        Err(error) => Err(error),
-    }
+fn check_leaf(directory: &File, leaf: &str, proof: &FtpCompletionProof) -> Result<File> {
+    platform::optional_leaf(directory, leaf, proof)?
+        .ok_or(FtpPublicationError::Namespace(io::ErrorKind::NotFound))
 }
 
 /// Publish the proof-bound source with one no-clobber linkat. Use a fresh
@@ -307,16 +448,9 @@ impl Publication<'_> {
         self.plan.check_request(&self.request)?;
         let proof = self.request.proof;
         platform::check_parent(self.directory, self.plan)?;
-        let existing = if self.reconcile {
-            optional_leaf(self.directory, &self.plan.0.final_leaf, proof)?
-        } else {
-            None
-        };
-        let observed_final = existing.is_some();
-        let mut held = match existing {
-            Some(final_file) => final_file,
-            None => platform::check_leaf(self.directory, &self.plan.0.source_leaf, proof)?,
-        };
+        let (mut held, observed_final) =
+            self.plan
+                .locate_file(self.directory, proof, self.reconcile)?;
         if hash(&mut held, proof.inner.length, self.control)? != proof.inner.sha256 {
             return Err(FtpReceiveError::LocalPrefixMismatch.into());
         }
@@ -325,7 +459,7 @@ impl Publication<'_> {
         // Detect changes during enumeration and while acquiring the guard.
         let names = platform::entry_names(self.directory, self.plan, || self.control.checkpoint())?;
         let (lock, _) = &*self.control.0.worker.inner;
-        let (validation, release) = loop {
+        let decision = loop {
             self.control.checkpoint()?;
             let mut state = lock.lock().expect("FTP publication control mutex poisoned");
             if state.cancelled {
@@ -334,10 +468,16 @@ impl Publication<'_> {
             if state.pause_requested {
                 continue;
             }
-            let reservation = guard()?;
-            let validation = self.decide(observed_final, &names, &mut state.committed);
-            // Release explicitly on every acquired path, including pre-link errors.
-            break (validation, reservation.release());
+            // The reservation is released (or unwinds) inside the live control
+            // guard. That outer guard must exit normally to keep waiters usable.
+            break catch_unwind(AssertUnwindSafe(
+                || -> std::result::Result<_, FtpReceiveError> {
+                    let reservation = guard()?;
+                    let validation = self.decide(observed_final, &names, &mut state.committed);
+                    // Release explicitly on every acquired path, including pre-link errors.
+                    Ok((validation, reservation.release()))
+                },
+            ));
         };
         // A successful syscall cannot be rolled back. Attempt the directory sync
         // even after a release or post-link validation error. FinishOnDrop keeps
@@ -347,6 +487,8 @@ impl Publication<'_> {
         } else {
             Ok(())
         };
+        let (validation, release) =
+            decision.map_err(|_| FtpPublicationError::DecisionPanicked)??;
         release?;
         let adopted_existing = validation?;
         synchronized?;
@@ -358,18 +500,18 @@ impl Publication<'_> {
 
     fn check_entries(&self, adopted_existing: bool, names: &EntryNames) -> Result<()> {
         platform::check_parent(self.directory, self.plan)?;
-        let target =
-            platform::check_leaf(self.directory, &self.plan.0.final_leaf, self.request.proof)?;
+        let target = check_leaf(self.directory, &self.plan.0.final_leaf, self.request.proof)?;
         names.check_final(&target)?;
         if adopted_existing {
-            if let Some(source) =
-                optional_leaf(self.directory, &self.plan.0.source_leaf, self.request.proof)?
-            {
+            if let Some(source) = platform::optional_leaf(
+                self.directory,
+                &self.plan.0.source_leaf,
+                self.request.proof,
+            )? {
                 names.check_source(&source)?;
             }
         } else {
-            let source =
-                platform::check_leaf(self.directory, &self.plan.0.source_leaf, self.request.proof)?;
+            let source = check_leaf(self.directory, &self.plan.0.source_leaf, self.request.proof)?;
             names.check_source(&source)?;
         }
         Ok(())
@@ -381,12 +523,16 @@ impl Publication<'_> {
         names: &EntryNames,
         committed: &mut bool,
     ) -> Result<bool> {
+        #[cfg(all(test, target_os = "macos"))]
+        tests::check_decision_hook();
         platform::check_parent(self.directory, self.plan)?;
         names.check_current(self.directory)?;
         if self.reconcile {
-            if let Some(target) =
-                optional_leaf(self.directory, &self.plan.0.final_leaf, self.request.proof)?
-            {
+            if let Some(target) = platform::optional_leaf(
+                self.directory,
+                &self.plan.0.final_leaf,
+                self.request.proof,
+            )? {
                 names.check_final(&target)?;
                 // Record the independently verified final before diagnosing any
                 // conflict involving its redundant staging alias.
@@ -398,8 +544,7 @@ impl Publication<'_> {
                 return Err(FtpPublicationError::Namespace(io::ErrorKind::NotFound));
             }
         }
-        let source =
-            platform::check_leaf(self.directory, &self.plan.0.source_leaf, self.request.proof)?;
+        let source = check_leaf(self.directory, &self.plan.0.source_leaf, self.request.proof)?;
         names.check_source(&source)?;
         platform::link(
             self.directory,
@@ -444,16 +589,17 @@ impl EntryNames {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use std::ffi::CString;
+    use crate::file_identity::{identity, identity_from_stat};
+    use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::Path;
 
     fn fs_error(error: io::Error) -> FtpPublicationError {
         FtpPublicationError::Namespace(error.kind())
     }
 
-    pub(super) fn check_parent(held: &File, plan: &FtpPublicationPlan) -> Result<()> {
+    fn open_parent(plan: &FtpPublicationPlan) -> Result<File> {
         let parent = Path::new(&plan.binding().destination)
             .parent()
             .ok_or(FtpPublicationError::InvalidPlan)?;
@@ -463,51 +609,147 @@ mod platform {
             .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
             .open(parent)
             .map_err(fs_error)?;
-        let expected = &plan.0.completion.parent_identity;
-        if &held_identity(&named, true)? != expected || &held_identity(held, true)? != expected {
+        if held_identity(&named, true)? != plan.0.completion.parent_identity {
+            return Err(FtpReceiveError::FileIdentityMismatch.into());
+        }
+        Ok(named)
+    }
+
+    pub(super) fn check_parent(held: &File, plan: &FtpPublicationPlan) -> Result<()> {
+        let _named = open_parent(plan)?;
+        if held_identity(held, true)? != plan.0.completion.parent_identity {
             return Err(FtpReceiveError::FileIdentityMismatch.into());
         }
         Ok(())
     }
 
-    pub(super) fn check_leaf(
-        directory: &File,
-        name: &str,
-        proof: &FtpCompletionProof,
+    pub(super) fn open_recovery_parent(
+        plan: &FtpPublicationPlan,
+        private_data_dir: &Path,
     ) -> Result<File> {
-        let name = CString::new(name).map_err(|_| FtpPublicationError::InvalidPlan)?;
+        let directory = open_parent(plan)?;
+        // The configured data path can itself use another spelling or a
+        // symlink. Compare its physical directory to each held ancestor.
+        let private = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(private_data_dir)
+            .map_err(fs_error)?;
+        let private_id = held_identity(&private, true)?;
+        let mut ancestor = directory.try_clone().map_err(fs_error)?;
+        let mut ancestor_id = plan.0.completion.parent_identity.clone();
+        loop {
+            if ancestor_id == private_id {
+                return Err(FtpPublicationError::Namespace(
+                    io::ErrorKind::PermissionDenied,
+                ));
+            }
+            // SAFETY: openat borrows a live directory descriptor and literal C string.
+            let fd = unsafe {
+                libc::openat(
+                    ancestor.as_raw_fd(),
+                    c"..".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY,
+                )
+            };
+            if fd < 0 {
+                return Err(fs_error(io::Error::last_os_error()));
+            }
+            // SAFETY: successful openat returned a fresh owned descriptor.
+            let next = unsafe { File::from_raw_fd(fd) };
+            let next_id = held_identity(&next, true)?;
+            if next_id == ancestor_id {
+                return Ok(directory);
+            }
+            ancestor = next;
+            ancestor_id = next_id;
+        }
+    }
+
+    pub(super) fn directory_identity(
+        directory: &File,
+    ) -> std::result::Result<FtpNamespaceIdentity, EngineError> {
+        let metadata = directory.metadata().map_err(probe_error)?;
+        if !metadata.is_dir() {
+            return Err(EngineError::Failed(
+                "FTP publication protection requires a directory handle".into(),
+            ));
+        }
+        Ok(FtpNamespaceIdentity(identity(directory, &metadata)?))
+    }
+
+    fn probe_error(error: io::Error) -> EngineError {
+        EngineError::Failed(format!("FTP publication namespace probe failed: {error}"))
+    }
+
+    pub(super) fn entry_identity(
+        directory: Option<&File>,
+        path: &Path,
+    ) -> std::result::Result<Option<FtpNamespaceIdentity>, EngineError> {
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            EngineError::Failed("FTP publication namespace path contains NUL".into())
+        })?;
+        let fd = directory.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+        Ok(entry_stat(fd, &name)
+            .map_err(probe_error)?
+            .map(|stat| FtpNamespaceIdentity(identity_from_stat(&stat))))
+    }
+
+    fn entry_stat(fd: libc::c_int, name: &CStr) -> io::Result<Option<libc::stat>> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: directory is live, name is NUL-terminated, and stat is writable.
+        // SAFETY: caller supplies a live directory fd (or AT_FDCWD), name is a
+        // live NUL-terminated string, and stat is writable.
         if unsafe {
             libc::fstatat(
-                directory.as_raw_fd(),
+                fd,
                 name.as_ptr(),
                 stat.as_mut_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         } != 0
         {
-            return Err(fs_error(io::Error::last_os_error()));
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(error);
         }
-        // SAFETY: fstatat above initialized stat.
-        if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+        // SAFETY: successful fstatat initialized stat.
+        Ok(Some(unsafe { stat.assume_init() }))
+    }
+
+    pub(super) fn optional_leaf(
+        directory: &File,
+        name: &str,
+        proof: &FtpCompletionProof,
+    ) -> Result<Option<File>> {
+        let name = CString::new(name).map_err(|_| FtpPublicationError::InvalidPlan)?;
+        let dir_fd = directory.as_raw_fd();
+        let Some(stat) = entry_stat(dir_fd, &name).map_err(fs_error)? else {
+            return Ok(None);
+        };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(FtpReceiveError::FileIdentityMismatch.into());
         }
         // SAFETY: openat borrows a live directory descriptor and C string.
         let fd = unsafe {
             libc::openat(
-                directory.as_raw_fd(),
+                dir_fd,
                 name.as_ptr(),
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW,
             )
         };
         if fd < 0 {
-            return Err(fs_error(io::Error::last_os_error()));
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(fs_error(error));
         }
         // SAFETY: successful openat returned a fresh owned descriptor.
         let file = unsafe { File::from_raw_fd(fd) };
         proof.matches(&file, directory)?;
-        Ok(file)
+        Ok(Some(file))
     }
 
     pub(super) fn directory_stamp(dir: &File) -> Result<(i64, i64, i64, i64)> {
@@ -634,6 +876,24 @@ mod platform {
 #[cfg(not(target_os = "macos"))]
 mod platform {
     use super::*;
+    pub(super) fn open_recovery_parent(_: &FtpPublicationPlan, _: &Path) -> Result<File> {
+        Err(FtpPublicationError::UnsupportedPlatform)
+    }
+    pub(super) fn directory_identity(
+        _: &File,
+    ) -> std::result::Result<FtpNamespaceIdentity, EngineError> {
+        Err(EngineError::UnsupportedOperation(
+            "FTP namespace protection",
+        ))
+    }
+    pub(super) fn entry_identity(
+        _: Option<&File>,
+        _: &Path,
+    ) -> std::result::Result<Option<FtpNamespaceIdentity>, EngineError> {
+        Err(EngineError::UnsupportedOperation(
+            "FTP namespace protection",
+        ))
+    }
     pub(super) fn check_opened_name(_: &File, _: &str, _: &File) -> Result<()> {
         Err(FtpPublicationError::UnsupportedPlatform)
     }
@@ -653,7 +913,7 @@ mod platform {
     pub(super) fn check_parent(_: &File, _: &FtpPublicationPlan) -> Result<()> {
         Err(FtpPublicationError::UnsupportedPlatform)
     }
-    pub(super) fn check_leaf(_: &File, _: &str, _: &FtpCompletionProof) -> Result<File> {
+    pub(super) fn optional_leaf(_: &File, _: &str, _: &FtpCompletionProof) -> Result<Option<File>> {
         Err(FtpPublicationError::UnsupportedPlatform)
     }
     pub(super) fn link(_: &File, _: &str, _: &str) -> Result<()> {
@@ -664,3 +924,70 @@ mod platform {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "publication_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod unsupported_tests {
+    use super::*;
+
+    #[test]
+    fn offline_recovery_and_live_namespace_protection_are_unsupported() {
+        let executable = std::env::current_exe().unwrap();
+        let path = executable.parent().unwrap();
+        let directory = File::open(path).unwrap();
+        let file = File::open(&executable).unwrap();
+        let binding = FtpResumeBinding {
+            server_instance_id: "instance".into(),
+            task_id: "task".into(),
+            operation_id: "operation".into(),
+            source_origin: "ftp://localhost".into(),
+            command_path: "file".into(),
+            path_mode: FtpPathMode::LoginRelative,
+            destination: path.join("final").to_str().unwrap().into(),
+            credential: None,
+        };
+        let completion = FtpCompletionRequest {
+            binding: &binding,
+            attempt_generation: "producer",
+        };
+        let proof = prepare(&file, &directory, completion).unwrap();
+        let plan = FtpPublicationPlan(PlanData {
+            format: PLAN_FORMAT.into(),
+            completion: proof.inner.clone(),
+            source_leaf: "staging".into(),
+            final_leaf: "final".into(),
+            owner_generation: "owner".into(),
+            authorization: "authorization".into(),
+        });
+        let request = FtpPublicationRequest {
+            completion: FtpCompletionRequest {
+                binding: &binding,
+                attempt_generation: "producer",
+            },
+            proof: &proof,
+            owner_generation: "owner",
+            authorization: "authorization",
+        };
+        assert_eq!(
+            plan.open_recovery_objects(&request, path).unwrap_err(),
+            FtpPublicationError::UnsupportedPlatform
+        );
+        let expected = EngineError::UnsupportedOperation("FTP namespace protection");
+        assert_eq!(
+            FtpNamespaceIdentity::of_directory(&directory).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            FtpNamespaceIdentity::of_entry(&executable).unwrap_err(),
+            expected
+        );
+        let protection = proof.protection_for(&request.completion).unwrap();
+        assert_eq!(
+            protection.parent_identity(),
+            plan.protection().parent_identity()
+        );
+        assert_eq!(
+            protection.probe_named_entries(&directory).unwrap_err(),
+            expected
+        );
+    }
+}
