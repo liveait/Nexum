@@ -21,10 +21,10 @@
 ## 审查焦点 / Review Focus
 
 1. 原 final 存在但换成同字节对象，不能回退原 source。只有 ENOENT 允许回退。Task 1。 / An equal-byte replacement final must not trigger source fallback. Only ENOENT allows it. Task 1.
-2. 没有任务行的完全不可解码 orphan 无独立定位证据。HTTP 写入给出具体实例级错误，读请求继续工作。Tasks 2–3。 / An undecodable orphan without a task has no independent location witness. HTTP writes receive a concrete instance error while reads work. Tasks 2–3.
+2. 逐条按可信位置分类损坏证据。无可信位置时实例级拒绝 HTTP 写入且读取继续，空目录 Linux HTTP 兼容。启动 receipt 有界观测不 mkdir。Tasks 2–3。 / Classify corruption by trustworthy location. Missing witness means explicit instance-level HTTP write refusal with reads intact. Keep empty-catalog Linux HTTP and side-effect-free receipt observation. Tasks 2–3.
 3. 错误落在 rearm 提交两侧时，状态、原 owner、revision 及事件须使用各自的完整快照。Task 2。 / Error paths on either side of rearm use their own complete state, owner and revision fences, including events. Task 2.
-4. 私有 HTTP receipt 清理及闲置 HTTP remove 没有借用他人占用的权力。Task 3。 / A private HTTP receipt cleanup or inactive HTTP removal cannot borrow another worker's lease. Task 3.
-5. 控制已结束和实际线程已 join 是不同事件。通知无 response ID 也不能落入通用 pause；删除不能在决定锁上用尽十秒后再开始计时。Task 4。 / Control finished and thread joined are different events. Notifications without response IDs must stay out of generic pause. The remove budget includes contention on the decision lock. Task 4.
+4. 每次检查真正记录名下的替换对象及原证据别名，prepared 文件缺失时也保留父排除。遗留清理固定进程内原 incarnation 及租约。Task 3。 / Check replacements at recorded names and original aliases at every probe. Keep prepared-parent exclusion for missing leaves. Fence legacy cleanup to its original in-process incarnation and lease. Task 3.
+5. 决定锁内 panic 仍可 join。typed 通知、控制竞态与无法解码的 provenance 不落入通用路径。FTP 改变共享容量后更新 HTTP cap。Tasks 1、4。 / A panic under the decision guard remains joinable. Typed notifications and control races, plus malformed provenance, stay out of generic dispatch. Refresh HTTP caps when FTP changes shared capacity. Tasks 1 and 4.
 
 ## 文件职责 / File responsibilities
 
@@ -35,6 +35,7 @@
 | `crates/core/src/ftp_publication.rs`, `crates/core/src/lib.rs`, `crates/task/src/lib.rs` | 单顺序启动恢复、opaque tickets、持久后事件与槽位。 / One-pass startup, opaque tickets, and post-commit events and slots. |
 | `apps/server/src/download_namespace.rs`（新增 / new）, `apps/server/src/main.rs` | HTTP 实际路径租约、保护目录、清理和派发入口。 / Lease actual HTTP write paths and integrate catalog, cleanup and dispatch. |
 | `apps/server/src/ftp_recovery.rs`（新增 / new）, `apps/server/src/main.rs`, `apps/server/src/managed.rs`, `apps/server/src/origin_credentials.rs` | Worker／join owner、受限 RPC 控制、监听后 dispatch 与移除围栏。 / Worker/join ownership, scoped RPC controls, post-listen dispatch and removal fencing. |
+| `.github/workflows/ci.yml` | macOS Server 测试编入既有 CI。 / Add native Server tests to the existing macOS CI job. |
 | `crates/{engine,storage,core}/tests/ftp_publication.rs`, `apps/server/tests/{persistence,managed}.rs`, `apps/server/tests/support/ftp_recovery.rs`（最后一项新增 / last one new） | 直接覆盖、私有生产者进程与真实消费者。 / Direct coverage, private producer subprocesses and actual consumers. |
 
 ## Task 1 — Engine 持有对象定位与控制结束 / Engine held-object locator and control finish
@@ -46,7 +47,8 @@
 ```rust
 // nexum_engine::ftp
 pub struct FtpRecoveryObjects { /* private */ }
-pub struct FtpPublicationProtection { /* private, cloneable */ }
+pub struct FtpPublicationProtection { /* private bound parent, file, optional recorded leaves */ }
+// Extend FtpPublicationError with DecisionPanicked.
 pub struct FtpNamespaceIdentity { /* private, Clone + Eq */ }
 
 impl FtpTransferControl {
@@ -65,6 +67,9 @@ impl FtpRecoveryObjects {
 impl FtpPublicationProtection {
     pub fn parent_identity(&self) -> &FtpNamespaceIdentity;
     pub fn file_identity(&self) -> &FtpNamespaceIdentity;
+    pub fn probe_named_entries(
+        &self, directory: &File,
+    ) -> Result<Vec<FtpNamespaceIdentity>, EngineError>;
 }
 impl FtpCompletionProof {
     pub fn protection_for(
@@ -73,19 +78,21 @@ impl FtpCompletionProof {
 }
 impl FtpNamespaceIdentity {
     pub fn of_directory(directory: &File) -> Result<Self, EngineError>;
-    pub fn of_regular_entry(path: &Path) -> Result<Option<Self>, EngineError>;
+    pub fn of_entry(path: &Path) -> Result<Option<Self>, EngineError>;
 }
 ```
 
 - [ ] 编写直接红测 `recovery_locator_opens_original_final_or_exact_source`、`recovery_locator_preserves_conflicts_and_rejects_data_directory_aliases`。断言任意严格 source leaf、仅 source、仅原 final、两者同 inode；final 错误对象时原 source 无任何改动；父目录/祖先及叶 symlink、FIFO、同字节异 inode、私有数据目录物理别名。对定位后的 guarded reconcile 检验 APFS 大小写／Unicode 的真实拼写。证明同一文件被 truncate、目录项发生变化或原文件有跨目录 hard link 时，依然命中稳定身份。 / Add red tests for arbitrary strict leaves, source/final/both, no fallback from conflicting final, symlinks, FIFO, equal-byte replacements and physical private-directory aliases. Check exact APFS case and Unicode spelling at guarded reconciliation. Check stable identity after file truncation, directory entry changes and across hard links.
-- [ ] 编写 `finish_if_unstarted_wakes_pause_and_cannot_finish_started_attempt`。分别同步 finish 先赢、begin 先赢、预检失败/panic drop，断言 pause 有限返回、控制只能使用一次、已开始 worker 未退出前未被提前标记 finished。 / Add the control test with synchronized sealing-first, begin-first and early error/unwind, checking bounded waiter wakeups, single use and started-worker ownership.
+- [ ] 编写 `finish_if_unstarted_wakes_pause_and_cannot_finish_started_attempt`。分别同步 finish 先赢、begin 先赢、预检失败/panic drop，断言 pause 有限返回且已开始的控制不提前结束。增加私有 `decision_panic_releases_guard_and_keeps_worker_joinable`，在 guard 获取／release 与决定动作触发 panic，检查锁仍可用、已取得预约析构、waiter 唤醒、真实 join、无成功证据。发布后分支保留 committed/inode 并尝试 sync。用测试子进程隔离基线双 panic。 / Add the sealing race test and private decision-panic regression. Inject guard acquisition, release and decision panics. Assert an unpoisoned control, released reservation, waiter wake-up, actual join and no success evidence. Preserve a committed inode and attempt sync on postpublication unwind. Isolate the baseline double-panic in a test child.
 - [ ] 运行目标 / Run the red targets. 预期旧接口无法建立这些行为，临时测试适配时保留原错误和断言记录。 / Expect missing interfaces or observable failed assertions and retain the evidence.
   ```sh
   cargo test --locked -p nexum-engine --test ftp_publication recovery_locator_
+  cargo test --locked -p nexum-engine --lib decision_panic_releases_guard_and_keeps_worker_joinable
   cargo test --locked -p nexum-engine --lib finish_if_unstarted_wakes_pause_and_cannot_finish_started_attempt
   ```
 - [ ] 在 Engine 实现定位及只读投影。严格核对旧 request，使用 `O_NOFOLLOW_ANY|O_DIRECTORY` 验证记录父目录，以物理祖先身份排除私有数据目录及 APFS 别名。final 优先，只在叶 ENOENT 时试 source。复用 regular file、length、identity、relative no-follow/nonblocking 检查及 reconcile 的拼写、摘要、决定与 postcheck。投影使用既有稳定对象身份（设备、inode 和不可变平台身份字段）。长度、mtime、ctime 由各自证据验证。独立 proof 投影需能在损坏 plan 时提供原父目录与文件身份，且不产生 publication request 或成功证据。 / Implement strict locating and the read-only projection. Reuse existing object checks and reconciliation, and exclude the private directory physically. The projection uses stable object identity (device, inode and immutable platform identity fields). Length, mtime and ctime belong to the relevant evidence checks. The independent proof projection supplies the original parent/file identities even for a corrupt plan and grants no publication authority.
-- [ ] 在 `ftp.rs` 用 `compare_exchange(false, true, …)` sealing 后 mark_finished/wake。开始成功交由原 `begin`／`FinishOnDrop`，竞败不完成运行中的操作。 / Seal with compare_exchange and mark finished/wake only for the winner. Keep begin/FinishOnDrop in charge of started operations.
+- [ ] 保留 opaque plan 投影的绑定父目录及原叶名。用核对该物理父目录的 held fd，对两个真实记录叶做相对目录的 no-follow stat。返回每次探测时的现存对象身份，含替换对象和特殊类型；仅 ENOENT 表示无该对象。比较 FS 实际查找得到的身份以识别 APFS 别名。独立 proof 投影没有记录叶名，仍可保护稳定文件身份。 / Keep the bound parent and recorded leaves in the opaque plan projection. Read both names with no-follow metadata relative to the verified held directory. Include replacement objects and special types, treat only ENOENT as absence and let filesystem lookup resolve APFS aliases. Independent proof protects stable identity without recorded leaves.
+- [ ] 在 `ftp.rs` 用 `compare_exchange(false, true, …)` sealing 后 mark_finished/wake，已开始操作由 `begin`／`FinishOnDrop` 结束。在 `Publication::run` 决定环节于活的控制 MutexGuard 内 `catch_unwind` 包住 SQLite guard acquire、decide 和显式 release。内部预约先释放或析构，控制 guard 正常落栈。仍走 committed 的 sync 尝试，然后返回 `DecisionPanicked`，让 FinishOnDrop 唤醒 waiter。 / Seal unused controls atomically and let Engine finish started operations. In the decision loop catch unwind inside the live control guard across SQLite acquire, decide and explicit release. Release or drop the inner reservation before exiting the control guard normally. Attempt sync on a committed fact before returning DecisionPanicked and waking waiters through FinishOnDrop.
 - [ ] 重跑红测命令并通过下列 Engine 检查，保存结果、提交单任务并固定 SHA 审查。 / Repeat the red commands, pass the Engine gates, retain results, commit the task and record its review SHA.
   ```sh
   cargo test --locked -p nexum-engine -- --test-threads=1
@@ -110,6 +117,7 @@ pub enum FtpPublicationWitness<'a> {
 }
 impl FtpPublicationObservation {
     pub fn witness(&self) -> FtpPublicationWitness<'_>;
+    pub fn phase(&self) -> Result<Option<FtpPublicationPhase>, &str>;
     pub fn plan_bytes(&self) -> Result<Option<&[u8]>, &str>;
     pub fn active_attempt(&self) -> Result<Option<&FtpAttempt>, &str>;
     pub fn independent_completion(&self) -> Option<&FtpCompletion>;
@@ -122,6 +130,7 @@ impl FtpPublicationWorkerRepository {
 }
 impl SqliteRepository {
     pub fn observe_ftp_publications(&self) -> Result<Vec<FtpPublicationObservation>, StorageError>;
+    pub fn has_ftp_provenance(&self, id: &TaskId) -> Result<bool, StorageError>;
     pub fn fail_unclaimed_ftp_publication(
         &mut self, task: &StoredTask, origin: &OriginRecord, diagnostic: &str,
     ) -> Result<StoredTask, StorageError>;
@@ -138,7 +147,7 @@ pub struct FtpRecoveryCandidate { /* private task/origin/attempt/old intent */ }
 pub struct ClaimedFtpRecovery { /* private; carries FtpRecoverySnapshot */ }
 pub struct FtpRecoveryRearm { /* private checked plan and fresh authority */ }
 pub struct FtpRecoverySnapshot { /* private, cloneable exact task/attempt */ }
-pub struct FtpProtectionCatalog { /* private read-only entries */ }
+pub struct FtpProtectionCatalog { /* private, cloneable read-only evidence */ }
 pub struct ServerPublicationRecovery {
     pub restored: usize,
     pub candidates: Vec<FtpRecoveryCandidate>,
@@ -163,7 +172,13 @@ impl PreparedFtpPublication {
     ) -> Result<PublishedFtpCompletion<'p>, CoreError>;
 }
 impl FtpProtectionCatalog {
+    pub fn is_empty(&self) -> bool; // includes quarantine and instance_error
     pub fn protects_file(&self, file: &FtpNamespaceIdentity) -> bool;
+    pub fn blocks_prepared_parent(&self, parent: &FtpNamespaceIdentity) -> bool;
+    pub fn named_entries_in<'a>(
+        &'a self, parent: &'a FtpNamespaceIdentity,
+    ) -> impl Iterator<Item = &'a FtpPublicationProtection> + 'a;
+    pub fn end_prepared_parent_exclusion(&mut self, operation_id: &str);
     pub fn quarantines_parent(&self, parent: &FtpNamespaceIdentity) -> bool;
     pub fn instance_error(&self) -> Option<&str>;
     pub fn diagnostics(&self) -> impl Iterator<Item = &str>;
@@ -194,14 +209,15 @@ impl Core<SqliteRepository> {
 
 - [ ] 编写 Storage 红测 `ftp_recovery_worker_opens_only_existing_matching_schema_six`、`ftp_recovery_state_and_removal_require_full_fences`、`ftp_recovery_observation_classifies_corrupt_rows`。核对无文件不创建、错误实例、未来/旧/缺 schema 不写、不初始化、SQLite busy timeout 250 ms；缺失／有界错误 BLOB 与有效行混合、仓库故障返回 Err；旧及新 owner fence、进度／速率／ETA／error 任一变化、暂停行、ID 重用均不覆盖获胜行。 / Add the three Storage red tests for strict existing-only open, 250 ms busy timeout, per-row bounded observation versus outage, and full snapshot/incarnation fences.
 - [ ] 编写 Core 红测 `ftp_recovery_bootstrap_selects_mixed_failed_and_queued_once`、`ftp_recovery_catalog_covers_orphans_without_authority`、`ftp_recovery_claim_rearm_pause_and_failure_are_atomic`。核对 HTTP Failed receipt＋FTP Failed pending＋健康邻项、四种 queued 归一化来源、Created／仅前缀及 proof／Completed／orphan 不派发。删除或损坏已观察 plan 后无 claim。有效三种 journal 及合法 proof-only 行保护原文件，只有 proof 的行不能产生候选。有独立 proof 的损坏记录隔离原父，无见证 orphan 报实例故障。核对 rearm 两侧 CAS、只拒 Completed 与两个终态均拒绝、保留原 stage/slot/evidence、Paused 恢复同一快照与事件原子性。 / Add the three Core tests for mixed bootstrap, catalog-only authority including proof-only file protection, full control/failure fences, and SQLite terminal-write rejection without ghost events or slot release.
+- [ ] 编写红测 `ftp_recovery_provenance_and_corruption_use_trustworthy_witnesses`。覆盖 HTTP source 配坏 origin JSON、缺 origin 但仍有当前 attempt、已移除旧 orphan 后同 ID 新 legacy，证明归属检查只关联当前任务持久 provenance 且数据库读取错误不会成为 legacy。覆盖只剩 marker、可解码但绑定不符的 orphan、以及独立 proof 可信的损坏项，分别给出实例错误或原物理父隔离，并保持正常邻项读取与候选。 / Add a red test for relational FTP provenance and trusted-witness classification. Cover HTTP source with malformed origin, an attempt surviving a missing origin, same-ID legacy reuse after orphaning, repository errors, marker-only corruption, decodable but mismatched orphan and corruption with valid independent proof. Check instance errors or physical-parent quarantine while healthy neighbors and reads stay available.
 - [ ] 运行红测目标，记录新入口缺失或旧行为断言失败。 / Run and record the failing new targets.
   ```sh
   cargo test --locked -p nexum-storage --test ftp_publication ftp_recovery_
   cargo test --locked -p nexum-core --test ftp_publication ftp_recovery_
   ```
-- [ ] 在 Storage 实现 existing-only worker 和逐行观测。使用 READ_WRITE，检查唯一 schema 6 和实例，省略 CREATE／初始化／迁移。worker 仅能取得既有完整 `guard_ftp_publication`。观测同时覆盖 active FTP origin／attempt 与全部 journals，SQL 先限制 BLOB 类型/长度，区分无记录和已观察坏记录。从原绑定单独读取完成证明以保护 proof-only 文件或定位损坏项。活动记录校验阶段及完整 origin。孤立记录校验 journal 元数据与严格解码 plan 的一致性后仅供保护。将单行解码失败隔离在观测结果内，准备／执行查询失败仍整体返回错误。 / Implement the restricted worker opener and observe active FTP origins/attempts plus all journals. Bound blobs in SQL and distinguish absent from observed-invalid rows. Independently valid proof protects proof-only objects or localizes corruption. Return per-row corruption separately from query errors.
+- [ ] 在 Storage 实现 existing-only worker 和逐行观测。使用 READ_WRITE，检查唯一 schema 6 和实例，省略 CREATE／初始化／迁移。worker 仅能取得既有完整 `guard_ftp_publication`。观测同时覆盖 active FTP origin／attempt 与全部 journals，SQL 先限制 BLOB 类型/长度，区分无记录和已观察坏记录。从原绑定单独读取完成证明以保护 proof-only 文件或定位损坏项。活动记录校验阶段及完整 origin。孤立记录校验 journal 元数据与严格解码 plan 的一致性后仅供保护。单行坏 JSON 保留关系归属及 Unbound 诊断。可信位置缺失的任一已观察坏记录生成具体实例错误。查询故障整体返回。 / Observe active FTP origins/attempts plus all journals, bound blobs in SQL and distinguish absent from observed-invalid rows. Keep relational provenance and Unbound diagnostics for malformed rows. Any observed-invalid record without a trustworthy location gets an instance error. Query failures are returned separately.
 - [ ] 实现 Storage 事务。启动隔离仅在排他恢复及完整任务＋active origin 相同情况下落 Failed，保留 journal。Worker 更新在同一 Immediate 事务核对完整 task＋instance＋origin＋attempt＋intent/revision，允许 rearm 前旧 owner 和 rearm 后新 owner 的不同 expected；暂停/恢复/失败保留证明与 journal。类型化删除在原 `remove_with_origin` 事务内检查完整 task 和原 origin，再走 orphan/tombstone 流程。 / Implement startup isolation, claimed-task CAS and typed deletion in their existing transaction boundaries. Preserve proof, intent and original tombstone semantics.
-- [ ] 在 Core 组合 Failed 选择并分别收集最终 Queued 候选、建立保护目录。候选持有归一化后的完整快照和观察到的原 intent。领取重核并保留整文件进度；观察后数据丢失或改变保留诊断，不采用替代快照。off-lock locate/rearm plan 与主 Core CAS 分开；worker 用受限连接重用 Engine 的 `CompletionGuard::capture/release`。 / Implement the combined Failed pass and separate eligible Queued collection. Keep exact normalized and observed snapshots, split file validation from rearm persistence and reuse the fallible guard on the worker connection.
+- [ ] 在 Core 组合 Failed 选择并分别收集最终 Queued 候选、建立保护目录。HTTP 选择在读 URL／receipt 前先用 `has_ftp_provenance` 检查当前关系，整个仓库错误阻止启动。有效 active-origin prepared 记录均安装父排除，包括未派发和 Failed。候选持有归一化后的完整快照和观察到的原 intent。领取重核并保留整文件进度；观察后数据丢失或改变保留诊断，不采用替代快照。off-lock locate/rearm plan 与主 Core CAS 分开；worker 用受限连接重用 Engine 的 `CompletionGuard::capture/release`。 / Implement the combined Failed pass, gate HTTP observation by durable relational provenance and collect eligible Queued candidates separately. Every valid active-origin prepared intent installs a parent exclusion, including Failed and non-dispatched records. Retain exact snapshots, split file validation from rearm persistence and reuse the fallible guard on the worker connection.
 - [ ] 在 Core 用候选 tasks/scheduler 实现 pause/resume/fail。暂停保存整文件进度。resume 恢复原 Downloading 各字段且先有容量。Failed 不重试，原为 Paused 时无第二次槽位释放。用专用 `TaskService::fail_parked_recovery(&mut self, id: &TaskId) -> Result<(), TaskServiceError>` 记录异常 worker 的 Paused→Failed 事件，保持通用状态图。事务成功后才安装内存与事件。沿用 `complete_ftp_publication(&PublishedFtpCompletion<'_>)`。 / Implement candidate-state pause/resume/failure with proven progress, exact Downloading restoration and no second slot release from Paused. Use the scoped parked-recovery transition for an abnormal worker while retaining the generic state graph. Reuse the existing typed completion method.
 - [ ] 重跑红测目标并通过受影响 crate 的完整检查，保存结果、提交本任务并固定 SHA 审查。 / Repeat the red commands, pass the full affected-crate gates, retain results, commit and record the review SHA.
   ```sh
@@ -212,29 +228,37 @@ impl Core<SqliteRepository> {
 
 ## Task 3 — HTTP 命名空间保护与租约 / HTTP namespace protection and leases
 
-**文件 / Files**　新增 `apps/server/src/download_namespace.rs`；修改 `apps/server/src/main.rs`、`apps/server/tests/persistence.rs`。入口覆盖 HTTP spawn、reconcile、完成、remove、legacy create 时清理孤立 receipt 及启动时 Completed receipt 清理。 / Add the namespace module and modify the listed Server files. Cover HTTP spawn, reconciliation, finalization, remove, orphan receipt cleanup before legacy create and Completed receipt cleanup at startup.
+**文件 / Files**　新增 `apps/server/src/download_namespace.rs`；修改 `apps/server/src/{main,origin_credentials}.rs`、`apps/server/tests/persistence.rs`。入口覆盖 HTTP spawn、reconcile、完成、remove、legacy create 时清理孤立 receipt 及启动时 Completed receipt 清理。 / Add the namespace module and modify the listed Server files. Cover HTTP spawn, reconciliation, finalization, remove, orphan receipt cleanup before legacy create and Completed receipt cleanup at startup.
 
 **接口 / Interfaces**　消费 Task 1 的 `FtpNamespaceIdentity` 与 Task 2 的 `FtpProtectionCatalog`。Engine 已有 `resumable_metadata_path(&Path) -> PathBuf` 与 `completion_receipt_path(&CompletionContext) -> PathBuf`；用真实 Engine 路径 derivation。 / Consume the Engine identity and Core catalog. Use the existing Engine helpers for actual HTTP sidecar and receipt names.
 
 ```rust
 // apps/server/src/download_namespace.rs
 pub(super) struct DownloadNamespace { /* catalog + owned reservations */ }
-pub(super) struct HttpNamespaceProbe { /* private observation */ }
+pub(super) struct HttpNamespaceProbe { /* private observation and protection version */ }
+pub(super) struct FtpProtectionSnapshot { /* immutable catalog and version */ }
+pub(super) struct LegacyHttpMutation { /* private task incarnation and cleanup gate */ }
 pub(super) struct HttpNamespaceLease { /* opaque unique owner */ }
 pub(super) struct FtpParentLease { /* opaque operation owner */ }
 pub(super) enum NamespaceConflict {
     Busy,
+    ProtectedEntry,
     ProtectedFile,
+    PreparedParent,
     QuarantinedParent,
-    Unlocalizable(String),
+    ProtectionChanged,
+    Unavailable(String),
 }
 impl HttpNamespaceProbe {
     pub(super) fn probe(
         download_entries: &[PathBuf], private_receipt: Option<&Path>,
-    ) -> io::Result<Self>;
+        protections: &FtpProtectionSnapshot,
+    ) -> Result<Self, NamespaceConflict>;
 }
 impl DownloadNamespace {
     pub(super) fn new(catalog: FtpProtectionCatalog) -> Self;
+    pub(super) fn protection_snapshot(&self) -> FtpProtectionSnapshot;
+    pub(super) fn end_prepared_parent_exclusion(&mut self, operation_id: &str);
     pub(super) fn reserve_http(
         &mut self, probe: &HttpNamespaceProbe,
     ) -> Result<HttpNamespaceLease, NamespaceConflict>;
@@ -247,18 +271,30 @@ impl DownloadNamespace {
     ) -> Result<(), NamespaceConflict>;
     pub(super) fn release_ftp_parent(&mut self, lease: FtpParentLease);
 }
+// apps/server/src/main.rs
+enum HttpReceiptObservation { Absent, BoundPending, ObservedInvalid(String) }
+fn normalize_http_destination_without_creation(
+    destination: &str, data_dir: &Path,
+) -> io::Result<PathBuf>;
+fn observe_http_receipt(task: &StoredTask, data_dir: &Path) -> HttpReceiptObservation;
+fn begin_legacy_http_mutation(
+    state: &mut ServerState, id: &TaskId,
+) -> Result<LegacyHttpMutation, RpcErrorObject>;
+fn finish_legacy_http_mutation(state: &mut ServerState, mutation: LegacyHttpMutation);
 ```
 
-- [ ] 编写 `download_namespace::tests::physical_aliases_and_owner_tokens_protect_http_writes` 与 `download_namespace::tests::pending_parent_and_retained_file_protection_have_distinct_lifetimes`。断言 APFS 大小写／规范化命中同物理父目录，跨目录 hardlink 命中证据文件；等待、运行和暂停时同父写被拒，其他目录继续。释放恢复租约后保留 prepared/completed/orphan 证据保护，同健康父目录的无关文件可写。 / Add direct tests proving physical APFS and hard-link alias matching, lease ownership across pending/active/paused recovery, unrelated-directory concurrency and narrow retained-file protection after lease release.
-- [ ] 编写 persistence 红测 `ftp_protection_blocks_http_cleanup_without_stealing_a_lease` 与 `ftp_protection_reports_unlocalizable_orphan_and_keeps_reads_available`。覆盖闲置 HTTP 同目标移除、FTP source 分别碰撞稳定 partial/sidecar、Completed HTTP 启动清理、旧 receipt 落入硬链接、局部隔离与不可定位全实例错误。比较 before/after 原目录项、inode、内容、receipt、actual lease owner；读可继续，受影响写入给出具体错误。 / Add Server persistence tests for inactive same-target remove, distinct partial and sidecar collisions, Completed startup cleanup, hard-linked old receipt, local quarantine and the instance-level exception. Assert evidence preservation, lease ownership, working reads and actionable write errors.
+- [ ] 编写 `download_namespace::tests::physical_aliases_and_owner_tokens_protect_http_writes` 与 `download_namespace::tests::prepared_parent_and_retained_entries_have_distinct_lifetimes`。覆盖当前 recorded leaf 的后来替换与旧 file-ID 跨目录 hard link，实际 FS 查找处理 APFS 大小写／规范化。Failed 且已 join、source 缺失时仍排除同物理父目录写入。持久 Completed 或 typed 移除后缩窄保留项，两个非碰撞同目录 HTTP writer 可同时准入。保护版本变化使锁外旧探测失效。 / Add direct tests for current replacements, APFS aliases and original cross-directory hard links. Keep the parent excluded after a final-only recovery Fails and joins with source absent. Durable Completed or typed removal narrows protection and permits disjoint same-directory HTTP writers. Reject a stale off-lock probe on protection version changes.
+- [ ] 编写 persistence 红测 `ftp_protection_blocks_http_cleanup_without_stealing_a_lease`、`ftp_protection_startup_receipts_never_create_parents_or_use_network`、`ftp_protection_empty_catalog_keeps_http_available`。覆盖闲置同目标 remove、FTP source 与 partial/sidecar、Completed startup 清理、后来替换的 Completed/orphan 目录项与旧 receipt hard link。用无可信位置的坏记录和两条有凭证的 Failed/Queued HTTP 任务（父目录多级缺失），断言 Ready、get/list、目录未建、凭证保留、观察诊断与零请求。空目录 Linux 使用实际 HTTP session 通过。 / Add persistence tests for stale cleanup ownership, partial/sidecar/receipt conflicts, replacement entries at Completed/orphan names, and both startup scans with an unlocalizable record and missing nested HTTP parents. Verify Ready, reads, no directory creation, retained receipt, diagnostics and zero HTTP requests. Exercise an actual HTTP session with an empty catalog on Linux.
+- [ ] 编写 `download_namespace::tests::legacy_remove_cannot_retarget_identical_same_id_recreation`。用屏障控制重叠 remove、探测、旧 DB 行移除和清理、字段完全相同的同 ID 后继；清理未释放前 legacy/typed create 返回占用。旧请求不得按 ID 重探测、清理或删除后继。 / Barrier-test overlapping removes and an identical same-ID recreation. Require both create paths to honor the old cleanup gate and prove a stale request never reprobes against, cleans or removes the successor.
 - [ ] 运行目标红测，记录缺少新接口或旧路径真的触碰文件。 / Run the red targets and record missing interfaces or the baseline write/cleanup behavior.
   ```sh
   cargo test --locked -p nexum-server --bin nexum-server download_namespace::tests
   cargo test --locked -p nexum-server --test persistence ftp_protection_ -- --test-threads=1
   ```
-- [ ] 在 namespace 模块把 HTTP 所有实际写入、替换、清理项构造为同一 probe/lease 流程。先在 ServerState 外无副作用探测实际对象、父目录及需要建目录时的已有祖先；再在短句柄登记下检查 catalog、pending FTP parent 与活动 HTTP owner。legacy 缺父创建也须先取得能覆盖该 mkdir 的租约。现存 regular entry 比对原文件身份；已创建临时项只用现有 exclusive create-new 和原 owner 清理。保持父、现有目标及保留记录一致性，在选中 task/租约身份改变时重新探测并重新竞争；不得凭路径字符串或猜测命名解释计划。 / Probe actual entries and physical directories off ServerState before short admission against the catalog and existing owners. Lease a creation point before legacy mkdir. Protect existing regular-file identities and retain exclusive temporary creation/owner cleanup. Revalidate admission if the task or lease ownership changes. Keep plan decoding out of Server.
-- [ ] 接通 HTTP 初始化、运行和清理。用 `Core::read_ftp_publication_catalog` 在启动期取得只读 catalog，并在创建任何 HTTP writer 之前安装。当历史 catalog 有只读保护时也要在 final、partial、sidecar 和真实私有 receipt 文件上检查。worker 保持租约至其最后写入和清理；空闲 remove 必须取得自己的 cleanup lease 才能删任务及文件，不能擦除他人登记。把 Completed HTTP receipt 清理列为 Ready 后的有租约工作；若与活动 owner 冲突，保留证据并在占用释放后唤醒。 / Install the catalog before HTTP can write and lease actual final, partial, sidecar and private receipt targets. Workers retain their lease through the last write and cleanup. Inactive remove needs its own lease. Move Completed receipt cleanup behind Ready and wake temporarily blocked cleanup on lease release.
-- [ ] 接通冲突结果。暂时占用可跳过并唤醒重试，持久证据冲突和实例错误直接返回具体 RPC 错误；对于启动或先前已排队项记录具体错误并退出本次派发，保留证据、不循环。read-only RPC 保持可用。保护失败和临时占用不能被 HTTP network fallback 绕过。 / Connect conflict disposition. Allow temporary lease conflicts to be retried on a release. Surface evidence and instance conflicts in RPC and concrete diagnostics for already-queued startup work. Preserve evidence, avoid spin and keep reads available.
+- [ ] 为两处启动扫描接通 `observe_http_receipt`。先用 relational provenance 确定 legacy，再用无 mkdir 的规范化和有界 v1 观测。父目录缺失或 receipt 已观察但不可验证时保留 pending 标志、文件与诊断，禁网络回退。先安装 Core 返回的 catalog，再允许监听后的写入；仅实际写路径可在经过准入的已有祖先上 mkdir。 / Share the read-only HTTP observation across both scans after relational provenance excludes typed tasks. Keep observed receipts sticky and diagnostic when the parent is missing or validation fails. Install the Core catalog before admitted post-listen writes; lease the existing creation point before mkdir.
+- [ ] 在 ServerState 外用同一保护快照探测实际 HTTP 写入、替换、清理项及其物理父目录／已有创建点。通过 Engine 对这些父目录的当前记录叶查找，包括替换对象、特殊类型、APFS 别名；另比对原文件 ID（跨目录 hard link）。短锁核对保护版本、父排除与占用。有效 active-origin prepared 在 Failed/已 join/缺名称时仍排除物理父写入，只有明确持久 Completed 或 typed 移除才缩窄，并同步升级版本。保留独立的活动 FTP writer 租约。HTTP 租约按实际名称/物理对象处理冲突，无父排除时允许同目录不相交工作。已创建临时项沿用 exclusive create-new 与原 owner 清理。 / Probe real write targets and their physical parents/creation points under one off-lock protection snapshot. Check current recorded names, replacements, special types, APFS aliases and original hard links through Engine. Admit under the same catalog version, parent exclusions and leases. Keep the prepared parent excluded across Failed, join and missing leaves, and narrow it only after matching durable Completed or typed removal. Keep the active FTP writer lease separate. Allow disjoint same-directory HTTP work and preserve exclusive temp creation/cleanup.
+- [ ] 接通 HTTP 初始化、运行和清理。Task 2 的 `recover_server_publications` 建立统一观测与归属基础，Task 4 启用 FTP 候选派发。HTTP claim 先查持久 provenance，再解析 source，归属错误显式停止。把 final、partial、sidecar、真实私有 receipt 的 lease 持有至结束；Completed receipt 清理在 Ready 后运行，冲突释放可重新唤醒后台清理。legacy create/remove 和后台清理先在短锁记录 incarnation/mutation gate，再探测；删除后保留门禁至清理结束。typed/legacy 创建都检查门禁，旧 RPC 失去原代际便返回，后台可按新快照另起工作。 / Wire startup, HTTP claim and cleanup. Use Core's typed-aware recovery and defer FTP dispatch to Task 4. Require durable provenance before HTTP URL resolution. Keep exact final/partial/sidecar/private-receipt leases through cleanup, including deferred Completed cleanup. Capture the legacy incarnation and mutation gate before probing, retain through cleanup, and check it at both create paths. End stale RPCs without retargeting; background work can start a new selection under a fresh snapshot.
+- [ ] 接通冲突结果。临时占用与 prepared 父目录排除可在真实释放后唤醒后台项，给受影响控制具体告知。证据冲突、实例错误和非空保护时身份／探测失败返回具体错误，启动队列保留诊断且不循环。只有无保护对象、无父隔离且无实例错误时才能走空保护目录的旧 HTTP 准入（含 Linux）。保护失败和临时占用不能走 network fallback。 / Wake temporarily excluded background work when a lease or prepared exclusion actually ends. Report evidence, instance and nonempty-catalog probe/identity errors explicitly and avoid retry loops. The empty-catalog HTTP fast path requires no protections, parent quarantine or instance error. Keep it available on Linux and guard against network fallback.
 - [ ] 重跑目标及下列检查，记录每条实际路径的消费者断言，提交本任务并固定 SHA 审查。 / Repeat the targets and gates, retain consumer evidence per write path, commit and record the review SHA.
   ```sh
   cargo test --locked -p nexum-server -- --test-threads=1
@@ -269,7 +305,7 @@ impl DownloadNamespace {
 
 ## Task 4 — Server 恢复、控制及真实进程消费者 / Server recovery, controls and real process consumers
 
-**文件 / Files**　新增 `apps/server/src/ftp_recovery.rs`、`apps/server/tests/support/ftp_recovery.rs`；修改 `apps/server/src/{main,managed,origin_credentials}.rs`、`apps/server/tests/{managed,persistence}.rs`。 / Add the worker and test support modules; modify the Server startup/control routes and the two integration suites.
+**文件 / Files**　新增 `apps/server/src/ftp_recovery.rs`、`apps/server/tests/support/ftp_recovery.rs`；修改 `apps/server/src/{main,managed,origin_credentials}.rs`、`apps/server/tests/{managed,persistence}.rs` 与 `.github/workflows/ci.yml`。 / Add the worker and test support modules, update the startup/control routes and integration suites, and add the macOS CI gate.
 
 **接口 / Interfaces**　消费 Tasks 1–3 的控制、capsule、catalog 和租约。以下为 Server 入口；worker 返回值不含成功证据或文件句柄。 / Consume the controls, tickets, catalog and leases from Tasks 1–3. The worker outcome contains neither success evidence nor held file handles.
 
@@ -278,16 +314,24 @@ impl DownloadNamespace {
 pub(super) struct FtpRecoveryWorkers { /* candidates, operation gates, registrations */ }
 pub(super) struct FtpRemovalFence { /* original origin and optional join receipt */ }
 pub(super) enum FtpWorkerOutcome { Completed, Failed, Cancelled, Unresolved }
-pub(super) enum FtpControlRoute { Unhandled, Handled(Option<RpcResponse>) }
+pub(super) struct FtpControlAction { /* owned selected registration and control */ }
+pub(super) enum FtpControlRoute {
+    Legacy,
+    Handled(Option<RpcResponse>),
+    Execute(FtpControlAction),
+}
 impl FtpRecoveryWorkers {
     pub(super) fn from_candidates(candidates: Vec<FtpRecoveryCandidate>) -> Self;
 }
 pub(super) fn run_worker(
     state: Arc<Mutex<ServerState>>, claim: ClaimedFtpRecovery, control: FtpTransferControl,
 ) -> FtpWorkerOutcome;
-pub(super) fn control_request(
-    state: &Arc<Mutex<ServerState>>, request: &RpcRequest, id: &TaskId,
+pub(super) fn route_control(
+    state: &ServerState, request: &RpcRequest, id: &TaskId,
 ) -> FtpControlRoute;
+impl FtpControlAction {
+    pub(super) fn execute(self, state: &Arc<Mutex<ServerState>>) -> Option<RpcResponse>;
+}
 pub(super) fn begin_remove(
     state: &mut ServerState, origin: &OriginRecord,
 ) -> Result<FtpRemovalFence, RpcErrorObject>;
@@ -300,18 +344,21 @@ fn kick_transfer_dispatch(state: &Arc<Mutex<ServerState>>);
 ```
 
 - [ ] 编写 `ftp_recovery::tests::ready_and_authenticated_controls_stay_live_while_verifier_blocks`、`ftp_recovery::tests::pause_resume_failures_and_notifications_keep_exact_worker`。用私有注入暂停实际 verifier／checkpoint，验证普通接收和托管 Ready ≤ 6 s、认证 get/list/control 可用、通知不落入通用 pause、退出早期 opener/rearm/spawn failure 和 panic 唤醒。暂停仅在 actual park 提交，暂停写拒绝解停、恢复无容量或写拒绝仍 park，恢复成功同 worker 与原 Downloading 快照，保留父目录。 / Add private dependency-injected unit tests for blocked verification, standalone acceptance and managed readiness, authenticated responsive RPC, notification routing, early failure, parked persistence and exact same-worker resume.
-- [ ] 编写 `ftp_recovery::tests::cancel_remove_waits_for_join_and_fences_id_reuse`、`ftp_recovery::tests::terminal_write_rejection_retains_exact_disposition`。用 private barrier 覆盖决定前／后取消、决定锁阻塞也包含于十秒预算、finished 后暂不退出、join 超时/重试、双 remove 与 ID 重用。核对提交成功只释放 scheduler 容量，租约须等实际 join；两个终态都不能写时无伪造事件、保留占用和原 claim。 / Add tests for cancellation on both sides of the decision, the deadline including control-lock contention, control finished before join, retryable removal and same-ID fencing. Verify slot versus lease release and both-terminal refusal with no fabricated events.
-- [ ] 录入 macOS 进程红测 `ftp_recovery_standalone_converges_offline_after_producer_is_reaped` 与 `ftp_recovery_managed_converges_after_eof_shutdown_and_restart`。复用 Core 已有真实 producer 流程，在测试子进程中用真实 FTP 写 proof 和 prepared intent，管道同步在 link 前/后 kill＋wait、关闭源站。使用真实 Server 二进制，覆盖 source-only、final-only、both-original、Failed pending、缺失／损坏 observed intent、mixed startup 邻项、槽位重派发、managed EOF/Shutdown 退出后等待并重启。用认证 RPC 核对进度／事件，再读 SQLite phase 和文件 inode、字节、SHA-256；计数无额外 RETR，私有 provider spy 的 get 为零。 / Add the real macOS process tests. Reuse the Core real producer flow in a test child, use pipe-synchronized pre/post-link kill and wait and take the origin offline. Exercise mixed states, restart, capacity, final/source variants and correctly retained errors. Check authenticated RPC, events, DB phase, inode and SHA-256, no extra RETR and no provider get.
+- [ ] 编写 `ftp_recovery::tests::typed_routing_never_falls_through_between_claim_and_join` 与 `ftp_recovery::tests::ftp_slot_changes_refresh_existing_http_caps`。以通知和 barrier 覆盖 pending／claiming／已 join 待结算／removing、坏 origin＋HTTP source、归属读取错误，断言无通用写入、无 HTTP 领取。用 `BandwidthPolicyKind::Shared { total_bytes_per_second: 1024 }` 和一个始终运行的 HTTP worker，验证 1 个槽位时 cap 为 1024、同占 2 个时为 512，FTP claim、pause、resume、complete、fail、remove 持久变更即重算，拒写保持原 cap。 / Add deterministic tests for typed notifications and fallback across pending, claiming, joined-unresolved and removing, for malformed origin with HTTP source and lookup errors, and for HTTP caps after every listed FTP slot mutation. Use shared 1024 B/s with one persistent HTTP worker and assert 1024 B/s for one occupied slot and 512 B/s for two. A rejected mutation leaves its cap unchanged.
+- [ ] 编写 `ftp_recovery::tests::cancel_remove_waits_for_join_and_fences_id_reuse`、`ftp_recovery::tests::terminal_write_rejection_retains_exact_disposition`。用 private barrier 覆盖决定前／后取消、决定锁阻塞也包含于十秒预算、finished 后暂不退出、join 超时/重试、双 remove 与 ID 重用。核对提交成功只释放 scheduler 容量，租约须等实际 join；两个终态都不能写时无伪造事件、保留原 claim 与 prepared 父排除。用私有决定 panic 核对 SQLite 预约可再次取得、文件保留与无伪造事件。 / Add tests for cancellation on both sides of the decision, the deadline including control-lock contention, control finished before join, retryable removal and same-ID fencing. Verify slot versus lease release, the surviving prepared parent exclusion after both-terminal refusal, and actual SQLite reservation release and retained files after a private decision panic without fabricated events.
+- [ ] 录入 macOS 进程红测 `ftp_recovery_standalone_converges_offline_after_producer_is_reaped` 与 `ftp_recovery_managed_converges_after_eof_shutdown_and_restart`。复用 Core 已有真实 producer 流程，在测试子进程中用真实 FTP 写 proof 和 prepared intent，管道同步在 link 前/后 kill＋wait、关闭源站。使用真实 Server 二进制，覆盖 source-only、final-only、both-original、Failed pending、缺失／损坏 observed intent、mixed startup（含误写为 HTTP source 的 FTP provenance）、槽位重派发、managed EOF/Shutdown 退出后等待并重启。用认证 RPC 核对进度／事件，再读 SQLite phase 和文件 inode、字节、SHA-256；计数无额外 RETR，私有 provider spy 的 get 为零。 / Add the real macOS process tests. Reuse the Core real producer flow in a test child, use pipe-synchronized pre/post-link kill and wait and take the origin offline. Exercise mixed states, restart, capacity, final/source variants and correctly retained errors. Check authenticated RPC, events, DB phase, inode and SHA-256, no extra RETR and no provider get.
 - [ ] 运行红测目标，记录没有真实恢复或控制保护的失败。 / Run the red targets and record the missing recovery or control behavior.
   ```sh
   cargo test --locked -p nexum-server --bin nexum-server ftp_recovery::tests
   cargo test --locked -p nexum-server --test persistence ftp_recovery_ -- --test-threads=1
   cargo test --locked -p nexum-server --test managed ftp_recovery_
   ```
-- [ ] 在统一 dispatch 接入 `recover_server_publications`。沿用 HTTP v1 receipt 判定并同时恢复 FTP Failed。观察后缺失或陈旧候选在当次进程只诊断一次。Ready 前为每个待恢复 operation 登记父目录租约，同一父目录可以有多个待执行 owner，但同一时间只有一个活动／暂停 writer。按 scheduler 顺序激活租约并共用槽位。两种启动在监听／Ready 后后台 kick，保留显式 start 选择 HTTP。queue、HTTP/FTP 的完成、暂停、移除与 lease/join 释放都可唤醒派发。非 macOS 对有效候选给出 unsupported 诊断。 / Wire the combined Core bootstrap. Diagnose observed-stale candidates once. Install per-operation pending parent leases before Ready, allowing multiple pending owners of a parent and one active/paused writer. Activate the lease in scheduler order with shared capacity. Kick behind readiness and again at queue, completion, pause, removal and lease/join release. Preserve explicit HTTP start and report unsupported recovery on non-macOS.
-- [ ] 实现 worker 登记、启动屏障及实际 join owner。领取后的 registration 持有原操作代际、唯一 worker owner、控制及当前精确 fence；先交接成功的 JoinHandle 再释放 worker。私有 RAII 为 spawn 前、open、rearm、panic 的未开始分支执行 finish_if_unstarted。worker 打开 SQLite 与对象、计划 rearm；短 Core 锁持久化登记的 rearmed fence。Worker 调用 `reconcile_on_worker` 后同一栈帧持有 prepared 与借用证据，短 Core 锁提交完成或按原阶段 fenced failure。所有异常出口由唯一 join owner 结算。只在 join 后释放父目录租约；deferred remove 或不可持久结算的同代登记保留，禁止同代重领。 / Implement registration, startup handoff, rearm and same-stack final commit. Keep the current snapshot from the actual committed phase, and close every early path with sealing. The unique join owner reaps panic and exits and retains fenced registrations as needed. Release the parent lease only after actual join.
-- [ ] 实现 scoped pause/resume。等控制结果、控制锁和每操作序列锁均在 ServerState 外。锁内验证 worker owner、原操作和快照，再持久 mutation。处理通知要用 `FtpControlRoute`，同一个请求即便无 ID 也只路由一次。请求期间进入 remove 门禁的操作不得重新 admission。 / Implement scoped pause/resume. Wait and serialize outside ServerState, and recheck owner, operation and snapshot before the durable change. Disambiguate handled notifications. Close admission when removal starts.
-- [ ] 改 `Coordinator::remove`，在 mutation 门内定位原 origin、封同代新领取。取消交给该 worker 的 owner 执行，在 ServerState 和 Coordinator mutation 外按统一 deadline 等实际 join。控制锁争用只阻塞该操作的取消投递；十秒超时时 RPC 返回可重试且门禁保留。同代 join 后重新进入 mutation／Core 核对原 origin，再执行 Task 2 typed remove 并用现有清理只处理 tombstone；不存在原代就结束，不回落到 legacy remove 或后继代。Managed EOF/Shutdown 仍走进程退出，Desktop 两秒策略不变。 / Fence removal under the Coordinator mutation gate. Deliver cancel through the worker owner and wait outside the two locks for actual join within one deadline. Retry after timeout without releasing admission. Reenter the mutation gate for exact typed removal and tombstone processing, with no stale fallback. Preserve process-exit behavior.
+- [ ] 在统一 dispatch 接入 `recover_server_publications`。沿用 HTTP v1 receipt 判定并同时恢复 FTP Failed。观察后缺失或陈旧候选在当次进程只诊断一次。复用启动时安装的 prepared HTTP 父排除，另在 Ready 前为每个待派发 operation 登记待执行 FTP writer 租约。同一父目录可以有多个待执行 owner，但同一时间只有一个活动／暂停 writer。按 scheduler 顺序激活租约并共用槽位。两种启动在监听／Ready 后后台 kick，保留显式 start 选择真正 legacy HTTP。queue、HTTP/FTP 的完成、暂停、移除与 lease/join 释放都可唤醒派发。非 macOS 对有效候选给出 unsupported 诊断。 / Wire the combined Core bootstrap. Diagnose observed-stale candidates once. Use the startup prepared HTTP parent exclusion. Before Ready register separate per-operation pending FTP writer leases, permitting multiple pending owners and one active/paused writer per parent. Activate the lease in scheduler order with shared capacity. Kick behind readiness and again at queue, completion, pause, removal and lease/join release. Preserve explicit HTTP start and report unsupported recovery on non-macOS.
+- [ ] 实现 worker 登记、启动屏障及实际 join owner。领取后的 registration 持有原操作代际、唯一 worker owner、控制及当前精确 fence；先交接成功的 JoinHandle 再释放 worker。私有 RAII 为 spawn 前、open、rearm、panic 的未开始分支执行 finish_if_unstarted。worker 打开 SQLite 与对象、计划 rearm；短 Core 锁持久化登记的 rearmed fence。Worker 调用 `reconcile_on_worker` 后同一栈帧持有 prepared 与借用证据，短 Core 锁提交完成或按原阶段 fenced failure。所有异常出口由唯一 join owner 结算。只在实际 join 后释放 FTP writer 租约。Prepared HTTP 父排除仅在已持久 Completed 或 typed remove 后缩窄，即使 Failed 或两个终态均拒绝也保留。deferred remove 或不可持久结算的同代登记保留。Core 临界区外的 panic 在 join 后按实际已持久阶段 fenced failure。共享 Core 锁中毒进入进程 fail-stop，不在损坏状态继续结算。 / Register and hand off the join handle before the worker starts, seal unused controls and retain the current committed phase. Release the FTP writer lease only after actual join. Narrow the prepared HTTP exclusion only after durable Completed or typed removal. Retain necessary fenced registrations after failure. Settle an off-Core panic after join using the actual persisted fence. A poisoned authoritative Core lock is fail-stop.
+- [ ] 实现 typed/provenance-first RPC。进入通用 RPC 的同一 ServerState guard 内，用 `route_control` 判定 Legacy、Handled（含通知的 None）或选中 Execute。只有确证 legacy 才可在该 guard 下回退。如 legacy 活动 HTTP 控制需先放锁，通用 fallback 前在最终 guard 内重新确认仍属原 legacy。检查还未派发、正在领取、已 join 待结算、正在移除及损坏的 typed 归属，读取失败给出具体错误。Execute 移出 guard 才能等控制／序列锁，写入前重核原 worker、origin 和完整快照，remove 门禁阻止重新 admission。 / Route against typed provenance under the same ServerState guard as generic dispatch. Handle notifications even without response IDs. Only a confirmed legacy task can fall back; recheck its original incarnation and provenance in the final guard if an HTTP path released the lock. Pending, claiming, joined-unresolved, removing, malformed and unreadable provenance have explicit dispositions. Run the selected action and control waits off-lock, then fence durable mutation by worker, origin and full snapshot.
+- [ ] 改 `Coordinator::remove`，在 mutation 门内先核对持久 typed provenance 与 legacy incarnation/mutation gate，定位原 origin 并封同代新领取。取消交给该 worker 的 owner 执行，在 ServerState 和 Coordinator mutation 外按统一 deadline 等实际 join。控制锁争用只阻塞该操作的取消投递；十秒超时时 RPC 返回可重试且门禁保留。同代 join 后重新进入 mutation／Core 核对原 origin，再执行 Task 2 typed remove 并用现有清理只处理 tombstone；不存在原代就结束，不回落到 legacy remove 或后继代。Managed EOF/Shutdown 仍走进程退出，Desktop 两秒策略不变。 / Fence removal under the Coordinator mutation gate. Deliver cancel through the worker owner and wait outside the two locks for actual join within one deadline. Retry after timeout without releasing admission. Reenter the mutation gate for exact typed removal and tombstone processing, with no stale fallback. Preserve process-exit behavior.
+- [ ] 在 `.github/workflows/ci.yml` 的 `Desktop macOS` job，紧随现有 Engine/Core 测试添加 `Test native Server recovery`，运行 `cargo test --locked -p nexum-server -- --test-threads=1`，覆盖原生 Server unit、managed、persistence。保留既有 macOS 步骤（workflow 声明 10→11，基线 Actions 显示 15→16），Ubuntu 仍单独按默认并行运行 managed。macOS 结果记录新的 Server suite 各计数。 / Add `Test native Server recovery` after Engine/Core in the existing Desktop macOS job. Run the exact serial Server command for unit, managed and persistence. Keep all existing macOS steps (declared workflow steps 10→11, recorded Actions steps 15→16) and Ubuntu's separate default-parallel managed run. Record the native Server test inventory.
+- [ ] 每次 FTP 领取、暂停、恢复、完成、失败或移除持久改变槽位时，在相同 ServerState 更新中执行原 `refresh_http_bandwidth(&ServerState)`。共享分母沿用 scheduler 全部 active 槽位。拒写不更新；租约释放但槽位无变化无需重算。 / Refresh existing HTTP workers inside the same ServerState update whenever FTP claim, pause, resume, complete, fail or remove commits a slot change. Keep the scheduler's all-active-slot denominator. Rejected writes do not change caps, and a lease-only release needs no recalculation.
 - [ ] 重跑目标及 Server 全套，提交本任务并固定 SHA 审查。 / Repeat the targets and full Server gates, commit and record the review SHA.
   ```sh
   cargo test --locked -p nexum-server -- --test-threads=1
@@ -324,7 +371,7 @@ fn kick_transfer_dispatch(state: &Arc<Mutex<ServerState>>);
 
 - [ ] 冻结候选 SHA，使用同一候选的 Server／CLI 实际执行。普通 Server 与托管 v1 都由 CLI `task get`／`task list` 读取同一个真实任务。托管 CLI 使用私有 `XDG_CONFIG_HOME` 配置地址及 bearer，不传会跳过该配置的 `--server`。托管 TLS v2 用现有 pinned TLS 消费者检验相同恢复接线。保存退出、Ready、任务、原始 SQLite 和文件身份／摘要证据。 / Freeze the candidate SHA and use its real Server and CLI. Read the real task through the CLI for standalone and managed v1. Put managed address and bearer in private `XDG_CONFIG_HOME`, omitting CLI `--server` so config credentials load. Use the existing pinned TLS consumer for managed v2, and retain process, readiness, task, SQLite and filesystem evidence.
 - [ ] 以 TRACE 级联调捕获 CLI/stdout、Server/stderr、错误诊断，扫描私有凭据／认证头／URI userinfo／passkey 哨兵；记录捕获范围及结果。 / Capture CLI/stdout, Server/stderr and diagnostics during TRACE validation and scan for private credential, auth-header, URI userinfo and passkey sentinels. Record coverage and results.
-- [ ] 通过完整门槛，保留 Server unit、managed、persistence 及新平台案例。对比基线本机 workspace 689、独立 managed 14、Ubuntu 657、macOS Engine/Core 251、Desktop 34，记录新增项、适用平台和未运行项。 / Run the complete gates with Server unit, managed, persistence and the applicable new platform cases. Compare the recorded baseline counts and report additions, platform coverage and any checks not executed.
+- [ ] 通过完整门槛，保留 Server unit、managed、persistence 及新平台案例。对比基线本机 workspace 689、独立 managed 14、Ubuntu 657、macOS Engine/Core 251、Desktop 34，记录新增的 macOS Server unit/managed/persistence 数量、macOS job 从 15 到 16 步、适用平台和未运行项。 / Run the complete gates with Server unit, managed, persistence and the applicable new platform cases. Compare the recorded baseline counts and report additions, platform coverage and any checks not executed.
   ```sh
   cargo fmt --all -- --check
   cargo check --locked --workspace --all-targets
