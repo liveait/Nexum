@@ -155,11 +155,16 @@ fn independent_completion(
     let encoded = serde_json::to_string(origin).map_err(|_| conflict())?;
     let row = db.query_row(
         "SELECT completion_proof,completion_generation,completion_bytes FROM ftp_attempts
-         WHERE task_id=?1 AND instance_id=?2 AND origin_record=?3 AND version=1
-           AND completion_seen=1 AND completion_version=1
+         WHERE task_id=?1 AND CASE WHEN typeof(version)='integer' THEN version=1 ELSE 0 END
+           AND CASE WHEN typeof(instance_id)='text' AND octet_length(instance_id)=octet_length(?2)
+                    THEN instance_id=?2 ELSE 0 END
+           AND CASE WHEN typeof(origin_record)='text' AND octet_length(origin_record)=octet_length(?3)
+                    THEN origin_record=?3 ELSE 0 END
+           AND CASE WHEN typeof(completion_seen)='integer' THEN completion_seen=1 ELSE 0 END
+           AND CASE WHEN typeof(completion_version)='integer' THEN completion_version=1 ELSE 0 END
            AND typeof(completion_proof)='blob' AND length(completion_proof) BETWEEN 1 AND 65536
            AND typeof(completion_generation)='text' AND octet_length(completion_generation) BETWEEN 1 AND 256
-           AND typeof(completion_bytes)='integer' AND completion_bytes>=0",
+           AND CASE WHEN typeof(completion_bytes)='integer' THEN completion_bytes>=0 ELSE 0 END",
         params![origin.task_id,instance,encoded],
         |row| {
             let Ok(producing_generation) = row.get::<_,String>(1) else { return Ok(None); };
@@ -171,12 +176,43 @@ fn independent_completion(
     Ok(row.flatten())
 }
 
+// A Server RPC frame is at most 1 MiB. The stored JSON also carries a
+// percent-encoded URL, its decoded command path, repeated authority, escaped
+// strings and generated IDs. 32 frame lengths conservatively cover those
+// projections. This limit applies only to the read-only observation, never
+// to insertion or to the independent 64 KiB Engine formats.
+const MAX_OBSERVED_ORIGIN_BYTES: usize = 32 * 1024 * 1024;
+
+fn observed_origin(db: &Connection, rowid: i64) -> Result<Option<OriginRecord>, StorageError> {
+    let record = db
+        .query_row(
+            "SELECT record FROM task_origins WHERE rowid=?1 AND typeof(record)='text'
+         AND octet_length(record) BETWEEN 1 AND ?2",
+            params![rowid, MAX_OBSERVED_ORIGIN_BYTES],
+            |row| {
+                Ok(row
+                    .get_ref(0)?
+                    .as_str()
+                    .ok()
+                    .and_then(|text| serde_json::from_str(text).ok()))
+            },
+        )
+        .optional();
+    match record {
+        Ok(value) => Ok(value.flatten()),
+        // The connection can enforce a lower SQLite length limit. Only this
+        // individual record was selected; other rows remain observable.
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) => Ok(None),
+        Err(error) => Err(database_error(error)),
+    }
+}
+
 fn active_observation(
     db: &Connection,
     instance: &str,
     task_id: Option<String>,
     operation: Option<String>,
-    encoded: Option<String>,
+    origin: Option<OriginRecord>,
     journal: Option<Journal>,
 ) -> Result<FtpPublicationObservation, StorageError> {
     let mut observation = FtpPublicationObservation {
@@ -188,10 +224,8 @@ fn active_observation(
     let Some(task_id) = task_id else {
         return Ok(observation);
     };
-    let Some(origin) = encoded
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<OriginRecord>(s).ok())
-        .filter(|o| o.task_id == task_id && Some(&o.operation_id) == operation.as_ref())
+    let Some(origin) =
+        origin.filter(|o| o.task_id == task_id && Some(&o.operation_id) == operation.as_ref())
     else {
         return Ok(observation);
     };
@@ -214,23 +248,30 @@ fn active_observation(
             |r| r.get::<_, bool>(0),
         )
         .map_err(database_error)?;
-    observation.attempt =
-        if observation.journal_header().is_err() || observation.plan_bytes().is_err() {
-            Err("invalid FTP publication journal")
-        } else if !has_attempt && observation.journal.is_none() {
-            Ok(None)
-        } else {
-            let phase = FtpPublicationPhase::for_task(task.state);
-            match verify_origin_for_phase(db, &origin, phase)
-                .and_then(|id| read_attempt_for_phase(db, &origin, &id, phase))
-            {
-                Ok(attempt) => Ok(attempt),
-                Err(e) if e == conflict() || e == crate::ftp_resume::invalid() => {
-                    Err("inconsistent FTP attempt, completion or publication journal")
-                }
-                Err(e) => return Err(e),
+    observation.attempt = if !origin.valid_for_instance(instance)
+        || task.source.as_str() != origin.canonical_url
+        || task.destination.as_str() != origin.destination
+    {
+        Err("FTP origin metadata or active task binding is inconsistent")
+    } else if observation.journal_header().is_err() || observation.plan_bytes().is_err() {
+        Err("invalid FTP publication journal")
+    } else if !has_attempt && observation.journal.is_none() {
+        Ok(None)
+    } else if origin.security != "plain" {
+        Err("unsupported FTP publication attempt security mode")
+    } else {
+        // The same read transaction already matched the active relational
+        // keys, decoded origin, instance and task. A fresh authorization
+        // guard rechecks all of these when an executable candidate is used.
+        let phase = FtpPublicationPhase::for_task(task.state);
+        match read_attempt_for_phase(db, &origin, instance, phase) {
+            Ok(attempt) => Ok(attempt),
+            Err(e) if e == conflict() || e == crate::ftp_resume::invalid() => {
+                Err("inconsistent FTP attempt, completion or publication journal")
             }
-        };
+            Err(e) => return Err(e),
+        }
+    };
     observation.witness = Witness::Active(Box::new((task, origin)));
     Ok(observation)
 }
@@ -288,29 +329,41 @@ impl SqliteRepository {
         }
         {
             let mut stmt = tx.prepare(
-                "SELECT ids.task_id,o.operation_id,o.record FROM
-                (SELECT task_id FROM task_origins WHERE status='active' UNION SELECT task_id FROM ftp_attempts) ids
-                LEFT JOIN task_origins o ON o.task_id=ids.task_id AND o.status='active' ORDER BY ids.task_id",
+                "SELECT rowid,
+                        CASE WHEN typeof(task_id)='text' AND octet_length(task_id) BETWEEN 1 AND 256 THEN task_id END,
+                        CASE WHEN typeof(operation_id)='text' AND octet_length(operation_id) BETWEEN 1 AND 256 THEN operation_id END
+                 FROM task_origins WHERE status='active'
+                 UNION ALL
+                 SELECT NULL, CASE WHEN typeof(a.task_id)='text' AND octet_length(a.task_id) BETWEEN 1 AND 256 THEN a.task_id END, NULL
+                 FROM ftp_attempts a
+                 WHERE CASE WHEN typeof(a.task_id)='text' AND octet_length(a.task_id) BETWEEN 1 AND 256 THEN
+                       NOT EXISTS(SELECT 1 FROM task_origins o WHERE o.task_id=a.task_id AND o.status='active')
+                       ELSE 1 END",
             ).map_err(database_error)?;
             let mut rows = stmt.query([]).map_err(database_error)?;
             while let Some(row) = rows.next().map_err(database_error)? {
-                let operation = row.get::<_, String>(1).ok();
+                let rowid = row.get::<_, Option<i64>>(0).map_err(database_error)?;
+                let origin = match rowid {
+                    Some(key) => observed_origin(&tx, key)?,
+                    None => None,
+                };
+                let operation = row.get::<_, String>(2).ok();
                 let journal = operation
                     .as_ref()
                     .and_then(|op| journals.remove(&(instance.clone(), op.clone())));
                 result.push(active_observation(
                     &tx,
                     &instance,
-                    row.get(0).ok(),
+                    row.get(1).ok(),
                     operation,
-                    row.get(2).ok(),
+                    origin,
                     journal,
                 )?);
             }
         }
-        for ((_, op), journal) in journals {
+        for ((journal_instance, op), journal) in journals {
             result.push(FtpPublicationObservation {
-                witness: Witness::Orphan(instance.clone(), op),
+                witness: Witness::Orphan(journal_instance, op),
                 journal: Some(journal),
                 attempt: Ok(None),
                 completion: None,
@@ -324,6 +377,112 @@ impl SqliteRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ftp_recovery_sql_bounds_active_text_and_preserves_healthy_neighbors() {
+        use nexum_domain::{Destination, DownloadSource};
+        use nexum_task::DownloadTask;
+        // Each corrupted field is tested separately. The lower SQLite limit
+        // makes a raw projection of any of them fail before Rust conversion.
+        for (table, column, bytes) in [
+            ("ftp_attempts", "generation", 131072),
+            ("ftp_attempts", "completion_generation", 131072),
+            ("ftp_attempts", "publication_authorization", 131072),
+            ("ftp_attempts", "origin_record", 131072),
+            ("ftp_attempts", "instance_id", 131072),
+            ("ftp_attempts", "version", 131072),
+            ("ftp_attempts", "revision", 131072),
+            ("ftp_attempts", "trusted_bytes", 131072),
+            ("ftp_attempts", "total_bytes", 131072),
+            ("ftp_attempts", "completion_bytes", 131072),
+            ("ftp_attempts", "completion_seen", 131072),
+            ("ftp_attempts", "completion_version", 131072),
+            ("ftp_attempts", "publication_seen", 131072),
+            ("task_origins", "record", 131072),
+            ("task_origins", "record", 33 * 1024 * 1024),
+            ("task_origins", "operation_id", 131072),
+        ] {
+            let mut repo = SqliteRepository::open_in_memory().unwrap();
+            for id in ["healthy", "damaged"] {
+                let origin = OriginRecord {
+                    version: 1,
+                    task_id: id.into(),
+                    destination: format!("/downloads/{id}"),
+                    canonical_url: "ftp://example.com/file".into(),
+                    origin: "ftp://example.com:21".into(),
+                    command_path: "file".into(),
+                    security: "plain".into(),
+                    path_mode: "login_relative".into(),
+                    authenticated: false,
+                    operation_id: random_id().unwrap(),
+                    credential: None,
+                };
+                repo.reserve_origin(&origin).unwrap();
+                repo.activate_origin(
+                    &origin,
+                    DownloadTask::new(
+                        id,
+                        DownloadSource::new(&origin.canonical_url),
+                        Destination::new(&origin.destination),
+                    )
+                    .into(),
+                )
+                .unwrap();
+                repo.claim_ftp_attempt(&origin, None).unwrap();
+            }
+
+            repo.connection
+                .execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            repo.connection
+                .execute(
+                    &format!(
+                        "UPDATE {table} SET {column}=printf('%.*c',?1,'x') WHERE task_id='damaged'"
+                    ),
+                    [bytes],
+                )
+                .unwrap();
+            // SAFETY: private connection, no live statements; restore the
+            // original connection setting before disposing of this fixture.
+            let prior = unsafe {
+                rusqlite::ffi::sqlite3_limit(
+                    repo.connection.handle(),
+                    rusqlite::ffi::SQLITE_LIMIT_LENGTH,
+                    65536,
+                )
+            };
+            let raw = repo
+                .connection
+                .query_row(
+                    &format!("SELECT {column} FROM {table} WHERE task_id='damaged'"),
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_err();
+            assert_eq!(raw.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
+            let rows = repo
+                .observe_ftp_publications()
+                .unwrap_or_else(|error| panic!("{table}.{column}: {error}"));
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|o| {
+                o.active_attempt()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| a.origin.task_id == "healthy")
+            }));
+            assert!(
+                rows.iter().any(|o| o.active_attempt().is_err()),
+                "{table}.{column}"
+            );
+            unsafe {
+                rusqlite::ffi::sqlite3_limit(
+                    repo.connection.handle(),
+                    rusqlite::ffi::SQLITE_LIMIT_LENGTH,
+                    prior,
+                )
+            };
+        }
+    }
 
     #[test]
     fn ftp_recovery_sql_projects_oversized_header_before_loading_row() {

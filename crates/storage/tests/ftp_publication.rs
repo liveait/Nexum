@@ -928,3 +928,82 @@ fn ftp_recovery_invalid_utf8_completion_is_a_row_diagnostic() {
     assert!(rows[0].active_attempt().is_err());
     assert!(rows[0].independent_completion().is_none());
 }
+
+#[test]
+fn ftp_recovery_origin_only_validates_task_and_credential_bindings() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let (_, attempt) = create(&mut repo);
+    let db = f.db();
+    db.execute_batch("DELETE FROM ftp_attempts").unwrap();
+    for mutation in [
+        "UPDATE task_origins SET record=json_set(record,'$.version',2)",
+        "UPDATE task_origins SET record=json_set(record,'$.authenticated',json('true'))",
+        "UPDATE task_origins SET record=json_set(record,'$.authenticated',json('true'),'$.credential',
+         json_object('instance_id','foreign','origin','ftp://example.com:21','credential_id','credential','revision',1))",
+        "UPDATE task_origins SET record=json_set(record,'$.task_id','different')",
+        "UPDATE task_origins SET record=json_set(record,'$.operation_id','different')",
+        "UPDATE task_origins SET record=json_set(record,'$.path_mode','unknown')",
+        "UPDATE task_origins SET record=json_set(record,'$.security','unknown')",
+        "UPDATE tasks SET source='https://other.test/file'",
+        "UPDATE tasks SET destination='/other'",
+    ] {
+        db.execute_batch(mutation).unwrap();
+        let rows = repo.observe_ftp_publications().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].active_attempt().is_err(), "{mutation}");
+        db.execute(
+            "UPDATE task_origins SET record=?1",
+            [serde_json::to_string(&attempt.origin).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tasks SET source=?1,destination=?2",
+            [&attempt.origin.canonical_url, &attempt.origin.destination],
+        )
+        .unwrap();
+    }
+    for security in ["plain", "required_explicit_tls"] {
+        // An input with a large URL can exceed the Engine proof cap after
+        // normalization duplicates the command path in the active origin JSON.
+        let path = "a".repeat(40000);
+        let mut record = attempt.origin.clone();
+        record.security = security.into();
+        record.command_path = path.clone();
+        record.canonical_url = format!("ftp://example.com/{path}");
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert!(encoded.len() > 65536);
+        db.execute("UPDATE task_origins SET record=?1", [encoded])
+            .unwrap();
+        db.execute("UPDATE tasks SET source=?1", [&record.canonical_url])
+            .unwrap();
+        let rows = repo.observe_ftp_publications().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].active_attempt().unwrap().is_none());
+        assert!(
+            matches!(rows[0].witness(),nexum_storage::ftp_publication::FtpPublicationWitness::Active{origin,..} if origin==&record)
+        );
+    }
+}
+
+#[test]
+fn ftp_recovery_orphan_witness_preserves_observed_instance() {
+    use nexum_storage::ftp_publication::FtpPublicationWitness;
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let (task, attempt) = create(&mut repo);
+    prepare(&mut repo, &task, &attempt);
+    repo.remove_ftp_operation(&task, &attempt.origin).unwrap();
+    f.db()
+        .execute_batch("UPDATE ftp_publications SET instance_id='foreign'")
+        .unwrap();
+    let rows = repo.observe_ftp_publications().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].journal_header().unwrap().unwrap().instance_id(),
+        "foreign"
+    );
+    assert!(
+        matches!(rows[0].witness(),FtpPublicationWitness::Orphan{instance_id:"foreign",operation_id} if operation_id==attempt.origin.operation_id)
+    );
+}

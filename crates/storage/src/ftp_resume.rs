@@ -169,22 +169,38 @@ pub(super) fn read_attempt_for_phase(
     // The schema-5 completion column has no size constraint. Project only
     // bounded blobs. X'' retains invalid presence for the marker check below.
     let row = connection.query_row(
-        "SELECT version,instance_id,origin_record,generation,revision,
+        "SELECT CASE WHEN typeof(version)='integer' THEN version END,
+                CASE WHEN typeof(instance_id)='text' AND octet_length(instance_id)=octet_length(?3)
+                     THEN instance_id=?3 ELSE 0 END,
+                CASE WHEN typeof(origin_record)='text' AND octet_length(origin_record)=octet_length(?4)
+                     THEN origin_record=?4 ELSE 0 END,
+                CASE WHEN typeof(generation)='text' AND octet_length(generation) BETWEEN 1 AND 256
+                     THEN generation ELSE '' END,
+                CASE WHEN typeof(revision)='integer' THEN revision END,
                 CASE WHEN proof IS NULL THEN NULL
                      WHEN typeof(proof)='blob' AND length(proof) BETWEEN 1 AND ?2
-                     THEN proof ELSE X'' END,trusted_bytes,total_bytes,
-                completion_version,
-                CASE WHEN typeof(completion_proof)='null' THEN NULL
+                     THEN proof ELSE X'' END,
+                CASE WHEN typeof(trusted_bytes) IN ('integer','null') THEN trusted_bytes ELSE X'' END,
+                CASE WHEN typeof(total_bytes) IN ('integer','null') THEN total_bytes ELSE X'' END,
+                CASE WHEN typeof(completion_version) IN ('integer','null') THEN completion_version ELSE X'' END,
+                CASE WHEN completion_proof IS NULL THEN NULL
                      WHEN typeof(completion_proof)='blob' AND length(completion_proof) BETWEEN 1 AND ?2
                      THEN completion_proof ELSE X'' END,
-                completion_generation,completion_bytes,completion_seen,
-                publication_seen,publication_authorization
+                CASE WHEN completion_generation IS NULL THEN NULL
+                     WHEN typeof(completion_generation)='text' AND octet_length(completion_generation) BETWEEN 1 AND 256
+                     THEN completion_generation ELSE X'' END,
+                CASE WHEN typeof(completion_bytes) IN ('integer','null') THEN completion_bytes ELSE X'' END,
+                CASE WHEN typeof(completion_seen)='integer' THEN completion_seen END,
+                CASE WHEN typeof(publication_seen)='integer' THEN publication_seen END,
+                CASE WHEN publication_authorization IS NULL THEN NULL
+                     WHEN typeof(publication_authorization)='text' AND octet_length(publication_authorization)=32
+                     THEN publication_authorization ELSE X'' END
          FROM ftp_attempts WHERE task_id=?1",
-        params![record.task_id, MAX_PROOF],
+        params![record.task_id, MAX_PROOF, instance, encoded],
         |r| Ok((
             r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
+            r.get::<_, bool>(1)?,
+            r.get::<_, bool>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, u64>(4)?,
             r.get::<_, Option<Vec<u8>>>(5)?,
@@ -205,8 +221,8 @@ pub(super) fn read_attempt_for_phase(
     row.map(
         |(
             version,
-            row_instance,
-            row_origin,
+            matching_instance,
+            matching_origin,
             generation,
             revision,
             proof,
@@ -220,7 +236,7 @@ pub(super) fn read_attempt_for_phase(
             publication_seen,
             publication_authorization,
         )| {
-            if version != 1 || row_instance != instance || row_origin != encoded {
+            if version != 1 || !matching_instance || !matching_origin {
                 return Err(conflict());
             }
             let checkpoint = match (proof, trusted) {
@@ -289,7 +305,7 @@ pub(super) fn read_attempt_for_phase(
                 _ => return Err(conflict()),
             }
             Ok(FtpAttempt {
-                instance_id: row_instance,
+                instance_id: instance.to_owned(),
                 origin: record.clone(),
                 generation,
                 revision,

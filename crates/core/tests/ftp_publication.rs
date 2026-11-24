@@ -1361,3 +1361,45 @@ fn ftp_recovery_prefix_only_has_no_namespace_authority() {
         Progress::new(5, Some(8))
     );
 }
+
+#[test]
+fn ftp_recovery_origin_only_corruption_quarantines_while_fresh_metadata_is_inert() {
+    for (mutation, invalid) in [
+        (
+            "UPDATE task_origins SET record=json_set(record,'$.version',2)",
+            true,
+        ),
+        ("UPDATE tasks SET source='https://other.test/item'", true),
+        ("UPDATE tasks SET destination='/other'", true),
+        (
+            "UPDATE task_origins SET record=json_set(record,'$.security','required_explicit_tls')",
+            false,
+        ),
+        ("", false),
+    ] {
+        let f = Fixture::new();
+        let mut owner = open(&f.0);
+        create(&mut owner, &f.0, "127.0.0.1:21".parse().unwrap());
+        sql(&f.0, mutation);
+        let result = owner
+            .recover_server_publications(|_| panic!("origin entered HTTP receipt selection"))
+            .unwrap();
+        assert!(result.candidates.is_empty());
+        assert_eq!(
+            result.protections.instance_error().is_some(),
+            invalid,
+            "{mutation}"
+        );
+        let task = owner.repository.get(&id()).unwrap().unwrap();
+        assert_eq!(
+            task.state,
+            if invalid {
+                TaskState::Failed
+            } else {
+                TaskState::Created
+            }
+        );
+        assert_eq!(task.last_error.is_some(), invalid);
+        assert!(owner.repository.has_ftp_provenance(&id()).unwrap());
+    }
+}
