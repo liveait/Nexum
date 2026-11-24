@@ -946,3 +946,418 @@ fn damaged_completion_preserves_evidence_at_publication_fences_and_failed_startu
         fs::metadata(f.0.join("downloads/final")).unwrap().ino()
     );
 }
+
+fn prepared_recovery() -> (Fixture, Owner, OriginRecord) {
+    let (f, mut owner, saved) = seeded();
+    let (file, dir) = entries(&f.0);
+    owner
+        .prepare_ftp_publication(&saved, &file, &dir, "partial")
+        .unwrap();
+    let origin = owner.repository.active_origin(&id()).unwrap().unwrap();
+    (f, owner, origin)
+}
+
+#[test]
+fn ftp_recovery_bootstrap_selects_mixed_failed_and_queued_once() {
+    for state in [
+        "failed",
+        "queued",
+        "downloading",
+        "paused",
+        "retrying",
+        "created",
+    ] {
+        let (f, owner, _) = prepared_recovery();
+        drop(owner);
+        sql(&f.0,&format!("UPDATE tasks SET state='{state}';
+            INSERT INTO tasks(id,source,destination,state,downloaded_bytes,speed_bytes_per_second) VALUES ('http','https://local.test/x','file','failed',0,0),('healthy','https://local.test/y','other','created',0,0);"));
+        let mut owner = open(&f.0);
+        let mut receipts = Vec::new();
+        let recovered = owner
+            .recover_server_publications(|t| {
+                receipts.push(t.id.clone());
+                true
+            })
+            .unwrap();
+        assert_eq!(receipts, vec![TaskId::from("http")]);
+        assert_eq!(recovered.restored, 3);
+        assert_eq!(
+            owner.tasks.get(&"http".into()).unwrap().state,
+            TaskState::Queued
+        );
+        assert_eq!(recovered.candidates.len(), usize::from(state != "created"));
+        let parent = ftp::FtpNamespaceIdentity::of_directory(&entries(&f.0).1).unwrap();
+        assert!(recovered.protections.blocks_prepared_parent(&parent));
+        if let Some(candidate) = recovered.candidates.first() {
+            assert_eq!(candidate.task_id(), &id());
+            sql(&f.0, "DELETE FROM ftp_publications");
+            assert!(owner.claim_observed_ftp_publication(candidate).is_err());
+            assert_task(&owner, TaskState::Queued, 0);
+        }
+    }
+}
+
+#[test]
+fn ftp_recovery_catalog_covers_orphans_without_authority() {
+    let (f, mut owner, saved) = seeded();
+    let (file, dir) = entries(&f.0);
+    let parent = ftp::FtpNamespaceIdentity::of_directory(&dir).unwrap();
+    let identity = ftp::FtpNamespaceIdentity::of_entry(&f.0.join("downloads/partial"))
+        .unwrap()
+        .unwrap();
+    let mut fresh = open(&f.0);
+    let proof = fresh.recover_server_publications(|_| false).unwrap();
+    assert!(proof.candidates.is_empty());
+    assert!(proof.protections.protects_file(&identity));
+    assert!(
+        proof
+            .protections
+            .bound_parents()
+            .any(|(path, id)| path == f.0.join("downloads") && id == &parent)
+    );
+    assert_eq!(proof.protections.named_protections().count(), 0);
+    assert!(!proof.protections.blocks_prepared_parent(&parent));
+    owner
+        .repository
+        .update(owner.tasks.get(&id()).unwrap().clone().into())
+        .unwrap();
+    let prepared = owner
+        .prepare_ftp_publication(&saved, &file, &dir, "partial")
+        .unwrap();
+    let done = owner
+        .publish_ftp_completion(&prepared, &dir, &FtpTransferControl::default())
+        .unwrap();
+    owner.complete_ftp_publication(&done).unwrap();
+    for orphan in [false, true] {
+        if orphan {
+            owner.remove_task(&id()).unwrap();
+        }
+        let mut reopened = open(&f.0);
+        let recovery = reopened.recover_server_publications(|_| false).unwrap();
+        assert!(recovery.candidates.is_empty());
+        assert!(recovery.protections.protects_file(&identity));
+        assert!(!recovery.protections.blocks_prepared_parent(&parent));
+        assert_eq!(recovery.protections.named_entries_in(&parent).count(), 1);
+        assert_eq!(recovery.protections.instance_error(), None);
+    }
+}
+
+#[test]
+fn ftp_recovery_orphan_header_is_independent_of_plan() {
+    for mutation in [
+        "instance_id='other'",
+        "operation_id='other'",
+        "task_id='other'",
+        "authorization=lower(hex(randomblob(16)))",
+        "owner_generation=lower(hex(randomblob(16)))",
+        "version=2",
+        "revision=0",
+        "phase='alien'",
+    ] {
+        let (f, mut owner, _) = prepared_recovery();
+        owner.remove_task(&id()).unwrap();
+        sql(
+            &f.0,
+            &format!("PRAGMA ignore_check_constraints=ON; UPDATE ftp_publications SET {mutation}"),
+        );
+        let bad = open(&f.0)
+            .recover_server_publications(|_| panic!("orphan entered HTTP"))
+            .unwrap();
+        assert!(bad.candidates.is_empty());
+        assert!(bad.protections.instance_error().is_some(), "{mutation}");
+        let parent = ftp::FtpNamespaceIdentity::of_directory(&entries(&f.0).1).unwrap();
+        assert_eq!(bad.protections.named_entries_in(&parent).count(), 0);
+    }
+}
+
+#[test]
+fn ftp_recovery_provenance_and_corruption_use_trustworthy_witnesses() {
+    for mutation in [
+        "UPDATE task_origins SET record='{'",
+        "DELETE FROM task_origins",
+        "DELETE FROM ftp_publications; UPDATE ftp_attempts SET completion_proof=X'00'",
+    ] {
+        let (f, owner, _) = prepared_recovery();
+        drop(owner);
+        sql(
+            &f.0,
+            &format!("{mutation}; UPDATE tasks SET state='failed',source='https://example.test/x'"),
+        );
+        let mut restarted = open(&f.0);
+        assert!(restarted.repository.has_ftp_provenance(&id()).unwrap());
+        let result = restarted
+            .recover_server_publications(|_| panic!("typed HTTP fallback"))
+            .unwrap();
+        assert!(result.candidates.is_empty());
+        assert!(result.protections.instance_error().is_some());
+        assert!(restarted.tasks.get(&id()).is_some());
+    }
+    let (f, mut owner, _) = prepared_recovery();
+    sql(&f.0, "UPDATE ftp_publications SET plan=X'78'");
+    let local = owner.read_ftp_publication_catalog().unwrap();
+    assert_eq!(local.instance_error(), None);
+    assert!(
+        local
+            .bound_parents()
+            .any(|(path, _)| path == f.0.join("downloads"))
+    );
+    assert!(
+        local.quarantines_parent(
+            &ftp::FtpNamespaceIdentity::of_directory(&entries(&f.0).1).unwrap()
+        )
+    );
+    sql(&f.0, "DROP TABLE ftp_attempts");
+    assert!(owner.repository.has_ftp_provenance(&id()).is_err());
+    assert!(owner.recover_server_publications(|_| true).is_err());
+}
+
+#[test]
+fn ftp_recovery_claim_rearm_pause_and_failure_are_atomic() {
+    for reject_both in [false, true] {
+        let (f, owner, _) = prepared_recovery();
+        drop(owner);
+        let mut owner = open(&f.0);
+        let recovery = owner.recover_server_publications(|_| false).unwrap();
+        let claim = owner
+            .claim_observed_ftp_publication(&recovery.candidates[0])
+            .unwrap()
+            .unwrap();
+        let worker = claim.open_worker(&f.0.join("state.db")).unwrap();
+        let private = f.0.join("private");
+        fs::create_dir(&private).unwrap();
+        let objects = claim.locate(&private).unwrap();
+        let rearm = claim.plan_rearm(&objects).unwrap();
+        let prepared = owner.persist_ftp_recovery_rearm(&claim, rearm).unwrap();
+        assert!(
+            owner
+                .fail_ftp_recovery(claim.snapshot(), "old owner")
+                .is_err()
+        );
+        let current = prepared.recovery_snapshot();
+        let paused = owner.pause_ftp_recovery(&current).unwrap();
+        assert_task(&owner, TaskState::Paused, 0);
+        assert!(owner.resume_ftp_recovery(&paused, &current).unwrap());
+        assert_task(&owner, TaskState::Downloading, 1);
+        owner.drain_task_events();
+        owner.drain_scheduler_events();
+        let success = prepared
+            .reconcile_on_worker(&worker, &objects, &FtpTransferControl::default())
+            .unwrap();
+        let predicate = if reject_both {
+            "IN ('failed','completed')"
+        } else {
+            "='completed'"
+        };
+        sql(
+            &f.0,
+            &format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF state ON tasks WHEN NEW.state {predicate} BEGIN SELECT RAISE(ABORT,'refused'); END"
+            ),
+        );
+        assert!(owner.complete_ftp_publication(&success).is_err());
+        no_events(&mut owner);
+        assert_task(&owner, TaskState::Downloading, 1);
+        assert_eq!(
+            owner
+                .fail_ftp_recovery(&current, "terminal refusal")
+                .is_err(),
+            reject_both
+        );
+        if reject_both {
+            assert_task(&owner, TaskState::Downloading, 1);
+            no_events(&mut owner);
+            sql(&f.0, "DROP TRIGGER refuse");
+            let parked = owner.pause_ftp_recovery(&current).unwrap();
+            owner.fail_ftp_recovery(&parked, "parked failure").unwrap();
+        }
+        assert_task(&owner, TaskState::Failed, 0);
+        assert_eq!(fs::read(f.0.join("downloads/final")).unwrap(), b"firstend");
+        assert_eq!(
+            fs::read(f.0.join("downloads/partial")).unwrap(),
+            b"firstend"
+        );
+    }
+}
+
+#[test]
+fn ftp_recovery_healthy_candidate_survives_neighbor_and_orphan_id_reuse() {
+    let (f, owner, _) = prepared_recovery();
+    drop(owner);
+    sql(
+        &f.0,
+        "INSERT INTO ftp_publications SELECT instance_id,'damaged',task_id,version,owner_generation,authorization,revision,phase,X'00' FROM ftp_publications",
+    );
+    let mut owner = open(&f.0);
+    let result = owner.recover_server_publications(|_| false).unwrap();
+    assert_eq!(result.candidates.len(), 1);
+    assert!(result.protections.instance_error().is_some());
+    let origin = owner.repository.active_origin(&id()).unwrap().unwrap();
+    owner.remove_ftp_operation(&origin).unwrap();
+    let mut legacy: StoredTask = DownloadTask::new(
+        id(),
+        DownloadSource::new("https://legacy.test/x"),
+        Destination::new("replacement"),
+    )
+    .into();
+    legacy.state = TaskState::Failed;
+    owner.repository.insert(legacy).unwrap();
+    assert!(!owner.repository.has_ftp_provenance(&id()).unwrap());
+    let mut owner = open(&f.0);
+    let mut selected = Vec::new();
+    let recovered = owner
+        .recover_server_publications(|t| {
+            selected.push(t.id.clone());
+            true
+        })
+        .unwrap();
+    assert_eq!(selected, vec![id()]);
+    assert!(recovered.candidates.is_empty());
+    let replacement = owner.repository.get(&id()).unwrap();
+    assert!(owner.remove_ftp_operation(&origin).is_err());
+    assert_eq!(owner.repository.get(&id()).unwrap(), replacement);
+    assert_eq!(owner.tasks.get(&id()).unwrap().state, TaskState::Queued);
+}
+
+#[test]
+fn ftp_recovery_full_fences_before_and_after_rearm_and_parked_failure() {
+    let (f, owner, _) = prepared_recovery();
+    drop(owner);
+    let mut owner = Core::with_repository(
+        SchedulerConfig {
+            max_concurrent_tasks: 1,
+            ..SchedulerConfig::default()
+        },
+        SqliteRepository::open(f.0.join("state.db")).unwrap(),
+    )
+    .unwrap();
+    let recovery = owner.recover_server_publications(|_| false).unwrap();
+    let claim = owner
+        .claim_observed_ftp_publication(&recovery.candidates[0])
+        .unwrap()
+        .unwrap();
+    owner.drain_task_events();
+    owner.drain_scheduler_events();
+    let private = f.0.join("private");
+    fs::create_dir(&private).unwrap();
+    let objects = claim.locate(&private).unwrap();
+    let plan = claim.plan_rearm(&objects).unwrap();
+    sql(&f.0, "UPDATE tasks SET last_error='winner'");
+    assert!(owner.persist_ftp_recovery_rearm(&claim, plan).is_err());
+    assert!(owner.fail_ftp_recovery(claim.snapshot(), "loser").is_err());
+    assert_eq!(
+        owner
+            .repository
+            .get(&id())
+            .unwrap()
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("winner")
+    );
+    assert_eq!(owner.scheduler.active_len(), 1);
+    no_events(&mut owner);
+    sql(&f.0, "UPDATE tasks SET last_error=NULL");
+    let worker = claim.open_worker(&f.0.join("state.db")).unwrap();
+    let prepared = owner
+        .persist_ftp_recovery_rearm(&claim, claim.plan_rearm(&objects).unwrap())
+        .unwrap();
+    let snap = prepared.recovery_snapshot();
+    sql(&f.0, "UPDATE tasks SET eta_seconds=3");
+    let control = FtpTransferControl::default();
+    assert!(
+        prepared
+            .reconcile_on_worker(&worker, &objects, &control)
+            .is_err()
+    );
+    assert!(control.is_finished() && !control.is_committed());
+    assert!(!f.0.join("downloads/final").exists());
+    assert!(owner.pause_ftp_recovery(&snap).is_err());
+    assert!(owner.fail_ftp_recovery(&snap, "loser").is_err());
+    no_events(&mut owner);
+    sql(&f.0, "UPDATE tasks SET eta_seconds=NULL");
+    let parked = owner.pause_ftp_recovery(&snap).unwrap();
+    owner.drain_task_events();
+    owner.drain_scheduler_events();
+    sql(&f.0, "UPDATE tasks SET last_error='paused winner'");
+    assert!(owner.resume_ftp_recovery(&parked, &snap).is_err());
+    assert!(owner.fail_ftp_recovery(&parked, "loser").is_err());
+    assert_eq!(owner.scheduler.active_len(), 0);
+    no_events(&mut owner);
+    sql(&f.0, "UPDATE tasks SET last_error=NULL");
+    // Another task takes the released slot. Losing a parked worker may never
+    // return that other task's slot, even with automatic retries configured.
+    let other = TaskId::from("other");
+    owner
+        .create_task(
+            other.clone(),
+            DownloadSource::new("https://other.test"),
+            Destination::new("other"),
+        )
+        .unwrap();
+    owner.queue_task(&other, Priority::NORMAL).unwrap();
+    assert!(owner.claim_queued(&other).unwrap());
+    owner.drain_task_events();
+    owner.drain_scheduler_events();
+    assert!(!owner.resume_ftp_recovery(&parked, &snap).unwrap());
+    no_events(&mut owner);
+    owner
+        .fail_ftp_recovery(&parked, "lost parked worker")
+        .unwrap();
+    assert_eq!(owner.scheduler.active_len(), 1);
+    assert_eq!(
+        owner.tasks.get(&other).unwrap().state,
+        TaskState::Downloading
+    );
+    assert_eq!(
+        owner.drain_task_events(),
+        vec![TaskEvent::StateChanged {
+            task_id: id(),
+            from: TaskState::Paused,
+            to: TaskState::Failed
+        }]
+    );
+    assert!(owner.drain_scheduler_events().is_empty());
+}
+
+#[test]
+fn ftp_recovery_prefix_only_has_no_namespace_authority() {
+    let f = Fixture::new();
+    let mut owner = open(&f.0);
+    create(&mut owner, &f.0, "127.0.0.1:21".parse().unwrap());
+    owner.recover().unwrap();
+    owner.queue_task(&id(), Priority::NORMAL).unwrap();
+    assert!(owner.claim_queued(&id()).unwrap());
+    let attempt = owner.claim_ftp_attempt(&id(), None).unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(f.0.join("downloads/partial"))
+        .unwrap();
+    file.write_all(b"first").unwrap();
+    let dir = File::open(f.0.join("downloads")).unwrap();
+    let prefix = ftp::checkpoint(
+        ftp::FtpCheckpointRequest {
+            binding: attempt.binding(),
+            attempt_generation: attempt.generation(),
+            trusted_bytes: 5,
+            total_bytes: Some(8),
+        },
+        &mut file,
+        &dir,
+        &FtpTransferControl::default(),
+    )
+    .unwrap();
+    owner.save_ftp_checkpoint(&attempt, &prefix).unwrap();
+    drop(owner);
+    let mut restarted = open(&f.0);
+    let recovery = restarted
+        .recover_server_publications(|_| panic!("typed fallback"))
+        .unwrap();
+    assert!(recovery.candidates.is_empty());
+    assert!(recovery.protections.is_empty());
+    assert_eq!(
+        restarted.tasks.get(&id()).unwrap().progress,
+        Progress::new(5, Some(8))
+    );
+}

@@ -262,6 +262,7 @@ impl SqliteRepository {
     pub(crate) fn remove_with_origin(
         &mut self,
         id: &TaskId,
+        expected: Option<(&StoredTask, &OriginRecord)>,
     ) -> Result<Option<StoredTask>, StorageError> {
         let transaction = self
             .connection
@@ -273,6 +274,12 @@ impl SqliteRepository {
             Self::row_to_task,
         ).optional().map_err(database_error)?;
         let origin = read_record(&transaction, id.as_str(), "active")?;
+        if let Some((task, record)) = expected {
+            if existing.as_ref() != Some(task) || origin.as_ref() != Some(record) {
+                return Err(crate::ftp_resume::conflict());
+            }
+            crate::ftp_publication::match_origin(&transaction, record)?;
+        }
         let retained = crate::ftp_publication::publication_before_removal(
             &transaction,
             id.as_str(),

@@ -773,3 +773,158 @@ fn migrated_completion_accepts_bounded_blobs_and_distinguishes_invalid_presence_
         );
     }
 }
+
+#[test]
+fn ftp_recovery_worker_opens_only_existing_matching_schema_six() {
+    use nexum_storage::ftp_publication::FtpPublicationWorkerRepository as Worker;
+    let f = Fixture::new();
+    let path = f.0.join("db");
+    assert!(Worker::open_existing(&path, "missing").is_err());
+    assert!(!path.exists());
+    let mut repo = f.repo();
+    let (task, attempt) = create(&mut repo);
+    let prepared = prepare(&mut repo, &task, &attempt);
+    let worker = Worker::open_existing(&path, &attempt.instance_id).unwrap();
+    assert!(Worker::open_existing(&path, "foreign").is_err());
+    let writer = f.db();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        worker.guard_ftp_publication(&task, &prepared),
+        Err(StorageError::Busy)
+    ));
+    assert!((200..2000).contains(&start.elapsed().as_millis()));
+    writer.execute_batch("ROLLBACK").unwrap();
+    worker
+        .guard_ftp_publication(&task, &prepared)
+        .unwrap()
+        .release()
+        .unwrap();
+    for stamp in ["5", "7"] {
+        writer
+            .execute_batch(&format!("UPDATE schema_version SET version={stamp}"))
+            .unwrap();
+        assert!(worker.guard_ftp_publication(&task, &prepared).is_err());
+        assert!(Worker::open_existing(&path, &attempt.instance_id).is_err());
+        assert_eq!(
+            writer
+                .query_row("SELECT version FROM schema_version", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap()
+                .to_string(),
+            stamp
+        );
+    }
+    writer.execute_batch("DROP TABLE schema_version").unwrap();
+    assert!(Worker::open_existing(&path, &attempt.instance_id).is_err());
+    assert!(writer.prepare("SELECT * FROM schema_version").is_err());
+}
+
+#[test]
+fn ftp_recovery_state_and_removal_require_full_fences() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let (task, previous) = create(&mut repo);
+    let attempt = prepare(&mut repo, &task, &previous);
+    let mut paused = task.clone();
+    paused.state = TaskState::Paused;
+    let mut completed = task.clone();
+    completed.state = TaskState::Completed;
+    assert!(
+        repo.update_ftp_recovery_task(&task, &attempt, &completed)
+            .is_err()
+    );
+    for mutation in [
+        "downloaded_bytes=7",
+        "total_bytes=9",
+        "speed_bytes_per_second=5",
+        "eta_seconds=1",
+        "last_error='winner'",
+        "state='paused'",
+    ] {
+        f.db()
+            .execute_batch(&format!("UPDATE tasks SET {mutation}"))
+            .unwrap();
+        let winner = repo.get(&task.id).unwrap();
+        assert!(
+            repo.update_ftp_recovery_task(&task, &attempt, &paused)
+                .is_err()
+        );
+        assert!(
+            repo.fail_unclaimed_ftp_publication(&task, &attempt.origin, "stale")
+                .is_err()
+        );
+        assert!(repo.remove_ftp_operation(&task, &attempt.origin).is_err());
+        assert_eq!(repo.get(&task.id).unwrap(), winner);
+        repo.update(task.clone()).unwrap();
+    }
+    assert!(
+        repo.update_ftp_recovery_task(&task, &previous, &paused)
+            .is_err()
+    );
+    repo.update_ftp_recovery_task(&task, &attempt, &paused)
+        .unwrap();
+    assert!(
+        repo.update_ftp_recovery_task(&task, &attempt, &paused)
+            .is_err()
+    );
+    assert_eq!(
+        repo.remove_ftp_operation(&paused, &attempt.origin).unwrap(),
+        Some(paused)
+    );
+    let (replacement, _) = create(&mut repo);
+    assert!(
+        repo.remove_ftp_operation(&replacement, &attempt.origin)
+            .is_err()
+    );
+    assert_eq!(repo.get(&task.id).unwrap(), Some(replacement));
+}
+
+#[test]
+fn ftp_recovery_observation_classifies_corrupt_rows() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let (task, attempt) = create(&mut repo);
+    let before = repo.observe_ftp_publications().unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(before[0].journal_header().unwrap().is_none());
+    assert_eq!(
+        before[0].independent_completion(),
+        attempt.completion.as_ref()
+    );
+    let prepared = prepare(&mut repo, &task, &attempt);
+    let db = f.db();
+    db.execute_batch("INSERT INTO ftp_publications SELECT instance_id,'other',task_id,version,owner_generation,authorization,revision,phase,plan FROM ftp_publications;
+        PRAGMA ignore_check_constraints=ON;
+        UPDATE ftp_publications SET plan=zeroblob(65537) WHERE operation_id='other';").unwrap();
+    let observed = repo.observe_ftp_publications().unwrap();
+    assert_eq!(observed.len(), 2);
+    assert!(
+        observed
+            .iter()
+            .any(|o| o.active_attempt().ok().flatten() == Some(&prepared))
+    );
+    assert!(observed.iter().any(|o| o.plan_bytes().is_err()));
+    db.execute_batch("DELETE FROM ftp_publications").unwrap();
+    let missing = repo.observe_ftp_publications().unwrap();
+    assert!(missing[0].journal_header().unwrap().is_none());
+    assert!(missing[0].active_attempt().is_err());
+    assert!(missing[0].independent_completion().is_some());
+    db.execute_batch("DROP TABLE ftp_publications").unwrap();
+    assert!(repo.observe_ftp_publications().is_err());
+}
+
+#[test]
+fn ftp_recovery_invalid_utf8_completion_is_a_row_diagnostic() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let (task, attempt) = create(&mut repo);
+    prepare(&mut repo, &task, &attempt);
+    f.db()
+        .execute_batch("UPDATE ftp_attempts SET completion_generation=CAST(X'FF' AS TEXT)")
+        .unwrap();
+    let rows = repo.observe_ftp_publications().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].active_attempt().is_err());
+    assert!(rows[0].independent_completion().is_none());
+}

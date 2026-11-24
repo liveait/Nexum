@@ -82,7 +82,7 @@ impl FtpAttemptGuard<'_> {
 pub(super) fn conflict() -> StorageError {
     StorageError::Other("FTP attempt conflict".into())
 }
-fn invalid() -> StorageError {
+pub(super) fn invalid() -> StorageError {
     StorageError::Other("invalid FTP checkpoint".into())
 }
 
@@ -132,7 +132,7 @@ pub(super) fn verify_origin_for_phase(
     let matches: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_origins o ON o.task_id=t.id
-         WHERE t.id=?1 AND t.source=?2 AND t.destination=?3 AND o.operation_id=?4
+         WHERE t.id=?1 AND t.source=?2 AND t.destination=?3 AND o.operation_id=?4 AND o.status='active'
          AND (t.state='completed')=?5)",
             params![
                 record.task_id,
@@ -170,7 +170,9 @@ pub(super) fn read_attempt_for_phase(
     // bounded blobs. X'' retains invalid presence for the marker check below.
     let row = connection.query_row(
         "SELECT version,instance_id,origin_record,generation,revision,
-                proof,trusted_bytes,total_bytes,
+                CASE WHEN proof IS NULL THEN NULL
+                     WHEN typeof(proof)='blob' AND length(proof) BETWEEN 1 AND ?2
+                     THEN proof ELSE X'' END,trusted_bytes,total_bytes,
                 completion_version,
                 CASE WHEN typeof(completion_proof)='null' THEN NULL
                      WHEN typeof(completion_proof)='blob' AND length(completion_proof) BETWEEN 1 AND ?2
@@ -196,7 +198,7 @@ pub(super) fn read_attempt_for_phase(
             r.get::<_, i64>(13)?,
             r.get::<_, Option<String>>(14)?,
         ))
-    ).optional().map_err(origin::database_error)?;
+    ).optional().map_err(super::ftp_publication::attempt_read_error)?;
     if row.is_none() && publication.is_some() {
         return Err(conflict());
     }
