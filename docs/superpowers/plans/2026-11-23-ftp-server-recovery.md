@@ -102,6 +102,10 @@ impl FtpNamespaceIdentity {
 
 ## Task 2 — Storage/Core 离线恢复授权 / Storage/Core offline recovery authority
 
+Storage 不解码 Engine plan，独立返回有界只读 journal header。Core 核对可比较的 instance／operation／task ID、owner／authorization，并校验 version／phase／revision 合法范围后，才产生 orphan 的只读命名保护。活动行另对照 origin、attempt、completion 与 producer。缺失 header 和已存在但损坏的 header 不等价；独立可信证明仍可缩小隔离范围。 / Storage returns a bounded independent header without decoding the Engine plan. Core matches shared identifiers/authority and validates version/phase/revision constraints before deriving read-only orphan protection. Active rows additionally match origin, attempt, completion and producer. Malformed presence differs from absence; a separate trustworthy completion witness may localize quarantine.
+
+- [ ] 编写 `ftp_recovery_orphan_header_is_independent_of_plan`：逐一使可比较的标识／授权列与有效 JSON plan 不符，另验非法 version、非正 revision、未知 phase、缺失及畸形 header。断言 orphan 无候选、正确的局部或实例级诊断及禁止 HTTP 写回退。plan 没有独立的历史 phase／revision 见证，不声称检测所有合法历史值变化。 / Add the independent-header test: mismatch each shared identifier/authority column against valid JSON; separately reject invalid version, nonpositive revision, unknown phase, absent versus malformed headers. Assert no orphan candidate, the proper local/instance diagnostic and no HTTP write fallback. The plan has no independent historical phase/revision witness and cannot detect every otherwise-valid historical change.
+
 **文件 / Files**　修改上述 Storage／Core／Task 文件及 `crates/{storage,core}/tests/ftp_publication.rs`。 / Modify the listed Storage/Core/Task files and their publication integration tests.
 
 **接口 / Interfaces**　消费 Task 1 持有文件及身份投影，复用 `FtpAttempt`、`StoredTask`、`OriginRecord` 与现有 `PreparedFtpPublication`、`PublishedFtpCompletion<'_>`。opaque 快照和只读保护索引用不同类型。 / Consume Task 1's held objects and identity projections. Reuse the existing snapshot/authority types. Opaque executable snapshots and the read-only catalog use separate types.
@@ -110,6 +114,17 @@ impl FtpNamespaceIdentity {
 // nexum_storage::ftp_publication
 pub struct FtpPublicationWorkerRepository { /* private connection */ }
 pub struct FtpPublicationObservation { /* private bounded row snapshot */ }
+pub struct FtpPublicationJournalHeader { /* private validated journal columns */ }
+impl FtpPublicationJournalHeader {
+    pub fn instance_id(&self) -> &str;
+    pub fn operation_id(&self) -> &str;
+    pub fn task_id(&self) -> &str;
+    pub fn version(&self) -> u32;
+    pub fn owner_generation(&self) -> &str;
+    pub fn authorization(&self) -> &str;
+    pub fn revision(&self) -> u64;
+    pub fn phase(&self) -> FtpPublicationPhase;
+}
 pub enum FtpPublicationWitness<'a> {
     Active { task: &'a StoredTask, origin: &'a OriginRecord },
     Orphan { instance_id: &'a str, operation_id: &'a str },
@@ -117,6 +132,7 @@ pub enum FtpPublicationWitness<'a> {
 }
 impl FtpPublicationObservation {
     pub fn witness(&self) -> FtpPublicationWitness<'_>;
+    pub fn journal_header(&self) -> Result<Option<&FtpPublicationJournalHeader>, &str>;
     pub fn phase(&self) -> Result<Option<FtpPublicationPhase>, &str>;
     pub fn plan_bytes(&self) -> Result<Option<&[u8]>, &str>;
     pub fn active_attempt(&self) -> Result<Option<&FtpAttempt>, &str>;

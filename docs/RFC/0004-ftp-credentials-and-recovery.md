@@ -396,6 +396,10 @@ Check typed and observed provenance before legacy fallback at the same lock boun
 
 ### HTTP 与 FTP 命名空间保护 / HTTP and FTP namespace protection
 
+Storage 的有界只读 journal header 独立返回 instance、operation、task ID、version、owner、authorization、revision 和 phase，不解码 Engine plan。Core 将严格解码的 plan 与可比较的独立列核对后，才产生 orphan 的只读命名保护；活动记录另核对 origin、attempt、完成证明与原 producer。缺失 header 与已存在但损坏的 header 分开处理。plan 不包含独立的历史 phase／revision 见证，不能据此声称任意数据库历史防篡改。
+
+Storage returns a bounded read-only journal header containing instance, operation, task ID, version, owner, authorization, revision and phase independently of Engine plan decoding. Core compares the strict plan with the independent shared columns before deriving read-only orphan name protection. Active records also match origin, attempt, completion and the original producer. Missing headers differ from malformed present headers. The plan provides no independent historical phase/revision witness and cannot establish general database-history tamper resistance.
+
 只读保护目录涵盖全部保留的有效 prepared、completed、orphan journal，以及独立验证的完成证明所指向的原文件。Engine 的 opaque 投影私下保留绑定父目录与原记录叶名。每次 HTTP 准入在 ServerState 锁外按物理父目录探测当前记录目录项，保护 APFS 别名和后来替换到原名称的对象，同时按原稳定文件身份保护跨目录 hard link。短锁内核对同一份保护版本与租约 owner。目录本身不能赋予 FTP I/O 权限。
 
 The read-only catalog covers all retained valid prepared, completed and orphan journals plus the original identity from independently validated completion proof. Engine's opaque projection retains the bound parent and recorded leaves privately. Every HTTP admission probes the current recorded entries in the physical parent outside ServerState, including APFS aliases and later replacements at recorded names. It also checks original stable file identity for cross-directory hard links. The short admission lock verifies the same protection version and lease ownership. The catalog cannot grant FTP I/O authority.
