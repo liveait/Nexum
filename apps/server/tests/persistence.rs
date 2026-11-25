@@ -57,7 +57,13 @@ impl TestDir {
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         let data = path.join("data");
-        fs::create_dir(&path).unwrap();
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).unwrap();
         fs::create_dir(&data).unwrap();
         fs::create_dir(path.join("downloads")).unwrap();
         Self { root: path, data }
@@ -539,6 +545,16 @@ impl CompletionFixture {
     // successful recovery proves it did not issue another network request.
     fn published(dir: &TestDir, id: &str, body: &'static [u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::published_at(dir, id, body, listener, &dir.output_path(id))
+    }
+
+    fn published_at(
+        dir: &TestDir,
+        id: &str,
+        body: &'static [u8],
+        listener: TcpListener,
+        output: &Path,
+    ) -> Self {
         let source = format!("http://{}/complete", listener.local_addr().unwrap());
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -553,9 +569,9 @@ impl CompletionFixture {
                 .unwrap();
             stream.write_all(body).unwrap();
         });
-        let destination = fs::canonicalize(dir.output_path(id).parent().unwrap())
+        let destination = fs::canonicalize(output.parent().unwrap())
             .unwrap()
-            .join(id);
+            .join(output.file_name().unwrap());
         let partial = destination.with_file_name(format!(".{id}.nexum.part"));
         let context = CompletionContext::new(id, dir.path());
         let progress = HttpEngine::new()
@@ -4032,4 +4048,220 @@ fn tls_authenticated_event_subscription_receives_task_events() {
     assert!(observed_created, "TLS event stream missed task.created");
     drop(events);
     server.stop();
+}
+
+#[test]
+fn ftp_protection_empty_catalog_keeps_http_available() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let server = ServerProcess::start(dir.path());
+    let fixture = HttpFixture::new(b"leased download");
+    let destination = dir.output_path("new/nested/result");
+    server.call(
+        "task.create",
+        Some(json!({"id":"ordinary", "source":fixture.source, "destination":destination})),
+    );
+    server.call("task.queue", Some(json!({"id":"ordinary"})));
+    fixture.wait_until_connected();
+    fixture.finish();
+    server.wait_for_state("ordinary", "Completed");
+    assert_eq!(fs::read(destination).unwrap(), b"leased download");
+}
+
+#[test]
+fn ftp_protection_startup_receipts_never_create_parents_or_use_network() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let absent = dir.output_path("missing");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nested = absent.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let mut receipts = Vec::new();
+    for (id, state) in [("failed", TaskState::Failed), ("queued", TaskState::Queued)] {
+        let fixture = CompletionFixture::published_at(
+            &dir,
+            id,
+            b"already received",
+            listener.try_clone().unwrap(),
+            &nested.join(id),
+        );
+        fixture.seed_task(&dir, id, state);
+        receipts.push((
+            id,
+            fs::read(completion_receipt_path(&fixture.context)).unwrap(),
+        ));
+    }
+    fs::remove_dir_all(&absent).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    rusqlite::Connection::open(dir.path().join("nexum.sqlite")).unwrap().execute_batch(
+        "INSERT INTO ftp_publications VALUES('unknown','orphan','removed',1,'owner','auth',1,'prepared',x'00');"
+    ).unwrap();
+    let server = ServerProcess::start(dir.path());
+    assert_eq!(server.call("task.list", None).as_array().unwrap().len(), 2);
+    assert!(
+        !absent.exists(),
+        "receipt observation created download directories"
+    );
+    for (id, original_receipt) in receipts {
+        server.wait_for_state(id, "Failed");
+        let task = server.call("task.get", Some(json!({"id":id})));
+        assert!(task["error"].as_str().unwrap().contains("parent"), "{task}");
+        assert_eq!(
+            fs::read(completion_receipt_path(&CompletionContext::new(
+                id,
+                dir.path()
+            )))
+            .unwrap(),
+            original_receipt
+        );
+    }
+    server.call("task.create",Some(json!({"id":"ordinary","source":format!("http://{}/unused",listener.local_addr().unwrap()),"destination":absent.join("other/file")})));
+    let refused = server.request("task.queue", Some(json!({"id":"ordinary"})));
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("namespace unavailable"),
+        "{refused}"
+    );
+    assert_eq!(server.task_state("ordinary"), "Queued");
+    assert!(!absent.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_protection.rs"]
+mod ftp_publication_fixture;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_protection_blocks_http_cleanup_without_stealing_a_lease() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let parent = dir.output_path("ftp");
+    fs::create_dir(&parent).unwrap();
+    let database = dir.path().join("nexum.sqlite");
+    ftp_publication_fixture::seed(&database, &parent.join("final"), "retained", true);
+
+    let completed = CompletionFixture::published(&dir, "completed", b"completed HTTP bytes");
+    completed.seed_task(&dir, "completed", TaskState::Completed);
+    let receipt = completion_receipt_path(&completed.context);
+    // Capture a second name for the actual v1 receipt at the recorded FTP leaf.
+    fs::hard_link(parent.join("final"), parent.join("original")).unwrap();
+    if parent.join("retained").exists() {
+        fs::remove_file(parent.join("retained")).unwrap();
+    }
+    fs::hard_link(&receipt, parent.join("retained")).unwrap();
+    let server = ServerProcess::start(dir.path());
+    assert_eq!(server.task_state("completed"), "Completed");
+    let receipt_bytes = fs::read(&receipt).unwrap();
+    let destination = dir.output_path("idle");
+    let partial = dir.output_path(".idle.nexum.part");
+    let metadata = dir.output_path(".idle.nexum.part.json");
+    server.call(
+        "task.create",
+        Some(json!({"id":"idle","source":"http://127.0.0.1:1/unused","destination":destination})),
+    );
+    for entry in [&partial, &metadata] {
+        fs::hard_link(parent.join("original"), entry).unwrap();
+        assert!(
+            server.request("task.remove", Some(json!({"id":"idle"})))["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("FTP")
+        );
+        assert_eq!(server.task_state("idle"), "Created");
+        assert_eq!(fs::read(entry).unwrap(), b"firstend");
+        fs::remove_file(entry).unwrap();
+    }
+    let orphan = completion_receipt_path(&CompletionContext::new("orphan", dir.path()));
+    fs::hard_link(&receipt, &orphan).unwrap();
+    let input = json!({"id":"orphan","source":"http://127.0.0.1:1/unused","destination":dir.output_path("orphan")});
+    assert!(
+        server.request("task.create", Some(input.clone()))["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FTP")
+    );
+    assert_eq!(fs::read(&orphan).unwrap(), receipt_bytes);
+    // Typed removal narrows the parent exclusion; named replacements and original IDs stay protected.
+    server.call("task.remove", Some(json!({"id":"ftp"})));
+    fs::remove_file(parent.join("retained")).unwrap();
+    fs::write(parent.join("retained"), b"later replacement").unwrap();
+    fs::remove_file(&orphan).unwrap();
+    fs::hard_link(parent.join("retained"), &orphan).unwrap();
+    assert!(
+        server.request("task.create", Some(input))["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FTP")
+    );
+    assert_eq!(fs::read(&orphan).unwrap(), b"later replacement");
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+    let live = HttpFixture::new(b"active HTTP writer");
+    for id in ["owner", "idle-neighbor"] {
+        server.call(
+            "task.create",
+            Some(json!({"id":id,"source":live.source,"destination":destination})),
+        );
+    }
+    server.call("task.queue", Some(json!({"id":"owner"})));
+    live.wait_until_connected();
+    assert!(
+        server.request("task.remove", Some(json!({"id":"idle-neighbor"})))["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("busy")
+    );
+    assert_eq!(server.task_state("idle-neighbor"), "Created");
+    live.finish();
+    server.wait_for_state("owner", "Completed");
+    assert_eq!(fs::read(&destination).unwrap(), b"active HTTP writer");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_protection_prepared_parent_wakes_queued_http_only_after_typed_removal() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let parent = dir.output_path("prepared");
+    fs::create_dir(&parent).unwrap();
+    ftp_publication_fixture::prepare(
+        &dir.path().join("nexum.sqlite"),
+        &parent.join("final"),
+        "source",
+    );
+    fs::rename(parent.join("source"), parent.join("final")).unwrap();
+    let http = HttpFixture::new(b"released");
+    let server = ServerProcess::start(dir.path());
+    let destination = parent.join("new/nested/output");
+    server.call(
+        "task.create",
+        Some(json!({"id":"waiting","source":http.source,"destination":destination})),
+    );
+    let rejected = server.request("task.queue", Some(json!({"id":"waiting"})));
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("prepared FTP"),
+        "{rejected}"
+    );
+    let view = server.call("task.get", Some(json!({"id":"waiting"})));
+    assert_eq!(view["state"], "Queued");
+    assert!(view["error"].as_str().unwrap().contains("prepared FTP"));
+    assert!(!parent.join("new").exists());
+    assert!(matches!(
+        http.connected.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    server.call("task.remove", Some(json!({"id":"ftp"})));
+    http.wait_until_connected();
+    http.finish();
+    server.wait_for_state("waiting", "Completed");
+    assert_eq!(fs::read(destination).unwrap(), b"released");
+    assert_eq!(fs::read(parent.join("final")).unwrap(), b"firstend");
 }

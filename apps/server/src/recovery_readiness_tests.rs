@@ -1,3 +1,11 @@
+fn claim_for_test(
+    state: ServerState,
+) -> (ServerState, Result<Option<HttpTransfer>, RpcErrorObject>) {
+    let shared = Arc::new(Mutex::new(state));
+    let result = claim_next_http_transfer(&shared);
+    let state = Arc::try_unwrap(shared).ok().unwrap().into_inner().unwrap();
+    (state, result)
+}
 use super::*;
 use nexum_core::nexum_domain::{Destination, DownloadSource};
 use nexum_core::nexum_engine::HttpEngine;
@@ -395,8 +403,9 @@ fn a_receipt_removed_while_queued_never_turns_recovery_into_a_download() {
     let opened = open_core(&fixture.data, BandwidthPolicyKind::Unlimited).unwrap();
     std::fs::remove_file(completion_receipt_path(&fixture.context)).unwrap();
     std::fs::remove_file(&fixture.destination).unwrap();
-    let mut state = state_for(&fixture, opened);
-    let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+    let state = state_for(&fixture, opened);
+    let (state, result) = claim_for_test(state);
+    let transfer = result.unwrap().unwrap();
     assert!(transfer.recovery_only);
     let control = transfer.control.clone();
     let state = Arc::new(Mutex::new(state));
@@ -411,7 +420,7 @@ fn a_receipt_removed_while_queued_never_turns_recovery_into_a_download() {
             .contains("pending completion receipt disappeared")
     );
     assert!(state.core.scheduler.next_queued_task().is_none());
-    assert!(state.active_destinations.is_empty());
+    assert!(state.namespace.http_idle() && state.worker_leases.is_empty());
     assert!(state.active_http.is_empty());
     assert!(control.is_finished());
     assert!(!fixture.destination.exists());
@@ -422,11 +431,15 @@ fn state_for(fixture: &RecoveryFixture, opened: OpenedCore) -> ServerState {
         origins: origin_credentials::Coordinator::production(&opened.core.repository).unwrap(),
         core: opened.core,
         pending_completions: opened.pending_completions,
+        namespace: opened.namespace,
+        worker_leases: HashMap::new(),
+        queued_namespace_errors: HashMap::new(),
+        ftp_candidates: opened.ftp_candidates,
+        completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: lock_data_dir(&fixture.data).unwrap(),
         data_dir: fixture.data.clone(),
         active_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,
-        active_destinations: HashSet::new(),
         events: EventHub::default(),
         authentication: AuthenticationConfig {
             required: false,
@@ -446,8 +459,9 @@ fn deferred_digest_failure_keeps_evidence_and_does_not_requeue() {
     receipt["file"]["sha256"] = json!("0".repeat(64));
     std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
     let opened = open_core(&fixture.data, BandwidthPolicyKind::Unlimited).unwrap();
-    let mut state = state_for(&fixture, opened);
-    let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+    let state = state_for(&fixture, opened);
+    let (state, result) = claim_for_test(state);
+    let transfer = result.unwrap().unwrap();
     let control = transfer.control.clone();
     let state = Arc::new(Mutex::new(state));
     run_http_transfer(Arc::clone(&state), transfer);
@@ -499,8 +513,9 @@ fn queued_recovery_with_a_missing_receipt_and_symlink_fails_visibly() {
     let original = fixture.root.join("original");
     std::fs::rename(&fixture.destination, &original).unwrap();
     std::os::unix::fs::symlink(&original, &fixture.destination).unwrap();
-    let mut state = state_for(&fixture, opened);
-    let transfer = claim_next_http_transfer(&mut state)
+    let state = state_for(&fixture, opened);
+    let (state, result) = claim_for_test(state);
+    let transfer = result
         .unwrap()
         .expect("known recovery must reach its verifier despite a replaced destination");
     assert!(transfer.recovery_only);
@@ -531,8 +546,9 @@ fn assert_fresh_completed_response_is_not_retried(reject_failure_save: bool) {
 
     let fixture = RecoveryFixture::new();
     let opened = open_core(&fixture.data, BandwidthPolicyKind::Unlimited).unwrap();
-    let mut state = state_for(&fixture, opened);
-    let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+    let state = state_for(&fixture, opened);
+    let (mut state, result) = claim_for_test(state);
+    let transfer = result.unwrap().unwrap();
     let id = TaskId::from("recover");
     // A fresh transfer has not yet registered pending recovery when its
     // Engine returns the first completed response and receipt.
@@ -561,17 +577,8 @@ fn assert_fresh_completed_response_is_not_retried(reject_failure_save: bool) {
     // The real Engine already supplied complete bytes and a durable receipt.
     // Exercise the fresh-download branch synchronously, stopping precisely
     // after finalization and before run_http_transfer could dispatch anything.
-    let (outcome, dispatch_next) = complete_http_transfer(
-        &state,
-        &id,
-        &transfer.destination_path,
-        &transfer.source,
-        &transfer.destination,
-        &transfer.partial_path,
-        &transfer.completion_context,
-        false,
-        Ok(Progress::new(14, Some(14))),
-    );
+    let (outcome, dispatch_next) =
+        complete_http_transfer(&state, &transfer, false, Ok(Progress::new(14, Some(14))));
     assert_eq!(outcome, HttpWorkerOutcome::Failed);
     assert!(dispatch_next);
     let mut state = state.lock().unwrap();
@@ -754,6 +761,9 @@ mod session_routing {
         state_for(
             fixture,
             OpenedCore {
+                namespace: DownloadNamespace::new(Default::default()),
+                ftp_candidates: vec![],
+                completed_cleanup: HashSet::new(),
                 core,
                 pending_completions: HashSet::new(),
             },
@@ -889,7 +899,8 @@ mod session_routing {
             .engines
             .register(Box::new(FactoryAdapter(Arc::new(factory))));
         let id = TaskId::from("routed");
-        let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+        let (mut state, result) = claim_for_test(state);
+        let transfer = result.unwrap().unwrap();
         let control = transfer.control.clone();
         let partial = transfer.partial_path.clone();
         let initial = state.core.repository.get(&id).unwrap().unwrap();
@@ -1053,7 +1064,8 @@ mod session_routing {
             .core
             .engines
             .register(Box::new(FactoryAdapter(factory.clone())));
-        let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+        let (state, result) = claim_for_test(state);
+        let transfer = result.unwrap().unwrap();
         let state = Arc::new(Mutex::new(state));
         let worker_state = Arc::clone(&state);
         let worker = std::thread::spawn(move || run_http_transfer(worker_state, transfer));
@@ -1090,7 +1102,7 @@ mod session_routing {
         );
         assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
         assert!(state.active_http.is_empty());
-        assert!(state.active_destinations.is_empty());
+        assert!(state.namespace.http_idle() && state.worker_leases.is_empty());
         assert_eq!(state.core.scheduler.active_len(), 0);
         assert!(
             !completion_receipt_path(&CompletionContext::new("routed", &fixture.data)).exists()
@@ -1107,7 +1119,8 @@ mod session_routing {
             .core
             .engines
             .register(Box::new(FactoryAdapter(factory.clone())));
-        let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+        let (state, result) = claim_for_test(state);
+        let transfer = result.unwrap().unwrap();
         let control = transfer.control.clone();
         let state = Arc::new(Mutex::new(state));
         let worker_state = Arc::clone(&state);
@@ -1144,7 +1157,7 @@ mod session_routing {
         );
         assert!(control.is_finished());
         assert!(state.active_http.is_empty());
-        assert!(state.active_destinations.is_empty());
+        assert!(state.namespace.http_idle() && state.worker_leases.is_empty());
         assert_eq!(state.core.scheduler.active_len(), 0);
         assert!(!fixture.root.join("routed").exists());
         assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
@@ -1160,7 +1173,8 @@ mod session_routing {
             .core
             .engines
             .register(Box::new(FactoryAdapter(factory.clone())));
-        let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+        let (state, result) = claim_for_test(state);
+        let transfer = result.unwrap().unwrap();
         let control = transfer.control.clone();
         let state = Arc::new(Mutex::new(state));
         let worker_state = Arc::clone(&state);
@@ -1180,7 +1194,7 @@ mod session_routing {
         assert!(state.core.scheduler.next_queued_task().is_none());
         assert_eq!(state.core.scheduler.active_len(), 0);
         assert!(state.active_http.is_empty());
-        assert!(state.active_destinations.is_empty());
+        assert!(state.namespace.http_idle() && state.worker_leases.is_empty());
         assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
         assert!(control.is_finished());
         assert!(!fixture.root.join("routed").exists());
@@ -1196,7 +1210,8 @@ mod session_routing {
                 state.core.engines.register(Box::new(HttpEngine::new()));
                 state.core.engines.register(Box::new(HttpEngine::new()));
             }
-            assert!(claim_next_http_transfer(&mut state).is_err());
+            let (state, result) = claim_for_test(state);
+            assert!(result.is_err());
             assert_eq!(
                 state.core.tasks.get(&TaskId::from("routed")).unwrap().state,
                 TaskState::Queued
@@ -1207,7 +1222,7 @@ mod session_routing {
             );
             assert_eq!(state.core.scheduler.active_len(), 0);
             assert!(state.active_http.is_empty());
-            assert!(state.active_destinations.is_empty());
+            assert!(state.namespace.http_idle() && state.worker_leases.is_empty());
             assert!(!fixture.root.join("routed").exists());
         }
     }
@@ -1223,7 +1238,8 @@ mod session_routing {
                 state.core.engines.register(Box::new(HttpEngine::new()));
                 state.core.engines.register(Box::new(HttpEngine::new()));
             }
-            let transfer = claim_next_http_transfer(&mut state).unwrap().unwrap();
+            let (state, result) = claim_for_test(state);
+            let transfer = result.unwrap().unwrap();
             assert!(transfer.recovery_only);
             assert!(transfer.session_factory.is_none());
             let state = Arc::new(Mutex::new(state));

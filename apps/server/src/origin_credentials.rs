@@ -112,13 +112,20 @@ impl Coordinator {
                 revision: 1,
             });
         }
-        let reservation = state
-            .lock()
-            .expect("server state mutex poisoned")
-            .core
-            .repository
-            .reserve_origin(&record)
-            .map_err(|_| internal())?;
+        let reservation = {
+            let mut locked = state.lock().expect("server state mutex poisoned");
+            if locked
+                .namespace
+                .mutation_busy(&TaskId::from(record.task_id.clone()))
+            {
+                return Err(namespace_error(NamespaceConflict::Busy));
+            }
+            locked
+                .core
+                .repository
+                .reserve_origin(&record)
+                .map_err(|_| internal())?
+        };
         match reservation {
             Reservation::Existing(existing) => {
                 if !record.same_input(&existing) {
@@ -286,16 +293,26 @@ impl Coordinator {
     ) -> Option<RpcResponse> {
         // A live legacy task already prevents typed reservation of its ID.
         // Keep unrelated HTTP controls independent of a waiting provider.
-        let legacy_task = {
-            let locked = state.lock().expect("server state mutex poisoned");
+        {
+            let mut locked = state.lock().expect("server state mutex poisoned");
             match locked.core.repository.has_origin(id) {
-                Ok(false) => locked.core.tasks.get(id).is_some(),
-                Ok(true) => false,
+                Ok(false) => {
+                    if locked.core.tasks.get(id).is_none() {
+                        return reply_error(
+                            request,
+                            RpcErrorObject::task_not_found("task not found"),
+                        );
+                    }
+                    let mutation = match begin_legacy_http_mutation(&mut locked, id) {
+                        Ok(m) => m,
+                        Err(e) => return reply_error(request, e),
+                    };
+                    drop(locked);
+                    return remove_active_http_task(state, request, mutation);
+                }
+                Ok(true) => {}
                 Err(_) => return reply_error(request, internal()),
             }
-        };
-        if legacy_task {
-            return remove_active_http_task(state, request, id);
         }
         let _mutation = self
             .mutation
@@ -304,21 +321,31 @@ impl Coordinator {
         let result = {
             let mut locked = state.lock().expect("server state mutex poisoned");
             match locked.core.repository.active_origin(id) {
-                Ok(Some(_)) => locked
+                Ok(Some(origin)) => locked
                     .core
                     .remove_task(id)
-                    .map(|_| true)
+                    .map(|_| {
+                        locked
+                            .namespace
+                            .end_prepared_parent_exclusion(&origin.operation_id);
+                        locked
+                            .ftp_candidates
+                            .retain(|candidate| candidate.operation_id() != origin.operation_id);
+                    })
                     .map_err(|_| internal()),
-                Ok(None) => Ok(false),
+                Ok(None) => Err(RpcErrorObject::invalid_params(
+                    "typed task changed during removal",
+                )),
                 Err(_) => Err(internal()),
             }
         };
         match result {
-            Ok(true) => {
+            Ok(()) => {
                 self.cleanup(state);
+                drop(_mutation);
+                dispatch_available_http_tasks(state);
                 reply_bool(request, true)
             }
-            Ok(false) => remove_active_http_task(state, request, id),
             Err(error) => reply_error(request, error),
         }
     }

@@ -12,7 +12,7 @@ use nexum_protocol::managed::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ServerConfig as TlsServerConfig, ServerConnection, StreamOwned};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, TcpListener};
 use std::path::PathBuf;
@@ -210,11 +210,15 @@ pub(super) fn run_with(
         origins,
         core: opened.core,
         pending_completions: opened.pending_completions,
+        namespace: opened.namespace,
+        worker_leases: HashMap::new(),
+        queued_namespace_errors: HashMap::new(),
+        ftp_candidates: opened.ftp_candidates,
+        completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
         active_http: HashMap::new(),
         reconcile_completion,
-        active_destinations: HashSet::new(),
         events: EventHub::default(),
         authentication,
         rate_limiter: None,

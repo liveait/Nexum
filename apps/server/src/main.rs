@@ -1,5 +1,6 @@
 //! Nexum TCP server with configuration support.
 
+mod download_namespace;
 mod managed;
 mod origin_credentials;
 #[cfg(test)]
@@ -7,8 +8,13 @@ mod recovery_readiness_tests;
 mod request_framing;
 mod torrent_inspection;
 
+use download_namespace::{
+    DownloadNamespace, FtpProtectionSnapshot, HttpNamespaceLease, HttpNamespaceProbe,
+    LegacyHttpMutation, NamespaceConflict,
+};
 use nexum_core::{
     Core,
+    ftp_publication::FtpRecoveryCandidate,
     nexum_domain::TaskId,
     nexum_engine::{
         CompletionContext, cleanup_completion_partial, clear_completion, completion_receipt_path,
@@ -21,6 +27,7 @@ use nexum_core::{
     nexum_resolver::ResolveKind,
     nexum_scheduler::{BandwidthPolicyKind, SchedulerConfig},
     nexum_storage::SqliteRepository,
+    nexum_storage::StoredTask,
     nexum_task::TaskState,
 };
 use nexum_protocol::{
@@ -130,6 +137,11 @@ const DATABASE_FILE: &str = "nexum.sqlite";
 const LOCK_FILE: &str = "nexum.lock";
 
 struct ServerState {
+    namespace: DownloadNamespace,
+    worker_leases: HashMap<TaskId, HttpNamespaceLease>,
+    queued_namespace_errors: HashMap<TaskId, String>,
+    ftp_candidates: Vec<FtpRecoveryCandidate>,
+    completed_cleanup: HashSet<TaskId>,
     core: ServerCore,
     origins: Arc<origin_credentials::Coordinator>,
     // Workers retain the lock along with the database until process termination.
@@ -138,7 +150,6 @@ struct ServerState {
     active_http: HashMap<TaskId, HttpTransfer>,
     reconcile_completion: CompletionReconciler,
     pending_completions: HashSet<TaskId>,
-    active_destinations: HashSet<PathBuf>,
     events: EventHub,
     authentication: AuthenticationConfig,
     rate_limiter: Option<RateLimiter>,
@@ -638,7 +649,17 @@ fn run_http_transfer(state: Arc<Mutex<ServerState>>, transfer: HttpTransfer) {
     // Every source uses the session's validated resume and completion-receipt
     // path. Segment execution must satisfy the same safety and control
     // invariants before the server can enable it (see M4 in the plan).
-    let (outcome, dispatch_next) = if transfer.recovery_only {
+    let (outcome, dispatch_next) = if !transfer.recovery_only
+        && let Err(error) =
+            std::fs::create_dir_all(transfer.destination_path.parent().expect("download parent"))
+    {
+        complete_http_transfer(
+            &state,
+            &transfer,
+            false,
+            Err(EngineError::Failed(error.to_string())),
+        )
+    } else if transfer.recovery_only {
         // Copy the dependency while holding the lock, then release it before
         // any file reads, hashing or cooperative pause/cancellation waits.
         let reconcile = state
@@ -646,17 +667,7 @@ fn run_http_transfer(state: Arc<Mutex<ServerState>>, transfer: HttpTransfer) {
             .expect("server state mutex poisoned")
             .reconcile_completion;
         let result = reconcile(&transfer);
-        complete_http_transfer(
-            &state,
-            &transfer.id,
-            &transfer.destination_path,
-            &transfer.source,
-            &transfer.destination,
-            &transfer.partial_path,
-            &transfer.completion_context,
-            true,
-            result,
-        )
+        complete_http_transfer(&state, &transfer, true, result)
     } else {
         run_session_download(&state, &transfer)
     };
@@ -685,10 +696,6 @@ fn run_session_download(
     transfer: &HttpTransfer,
 ) -> (HttpWorkerOutcome, bool) {
     let id = transfer.id.clone();
-    let partial_path = transfer.partial_path.clone();
-    let completion_context = transfer.completion_context.clone();
-    let source = transfer.source.clone();
-    let destination = transfer.destination.clone();
 
     // Factory selection happened before the scheduler claim. Startup and
     // protocol-specific partial validation run outside the Core lock.
@@ -700,23 +707,18 @@ fn run_session_download(
             .expect("network transfer has a selected factory")
             .as_ref(),
         TransferSessionRequest {
-            source: source.clone(),
-            destination: destination.clone(),
-            partial_path: partial_path.clone(),
+            source: transfer.source.clone(),
+            destination: transfer.destination.clone(),
+            partial_path: transfer.partial_path.clone(),
             control: transfer.control.clone(),
-            completion_context: Some(completion_context.clone()),
+            completion_context: Some(transfer.completion_context.clone()),
         },
     ) {
         Ok(session) => session,
         Err(error) => {
             return complete_http_transfer(
                 state,
-                &id,
-                &transfer.destination_path,
-                &source,
-                &destination,
-                &partial_path,
-                &completion_context,
+                transfer,
                 false,
                 Err(
                     if control_clone.is_cancelled()
@@ -786,12 +788,7 @@ fn run_session_download(
 
     complete_http_transfer(
         state,
-        &id,
-        &transfer.destination_path,
-        &source,
-        &destination,
-        &partial_path,
-        &completion_context,
+        transfer,
         false,
         if cancelled {
             Err(EngineError::Cancelled)
@@ -809,18 +806,14 @@ fn run_session_download(
 
 /// Completes an HTTP transfer: remove from active list, update task state,
 /// handle the completion journal, and refresh bandwidth caps.
-#[allow(clippy::too_many_arguments)]
 fn complete_http_transfer(
     state: &Arc<Mutex<ServerState>>,
-    id: &TaskId,
-    destination_path: &Path,
-    source: &str,
-    destination: &str,
-    partial_path: &Path,
-    completion_context: &CompletionContext,
+    transfer: &HttpTransfer,
     recovery_only: bool,
     result: Result<nexum_core::nexum_domain::Progress, EngineError>,
 ) -> (HttpWorkerOutcome, bool) {
+    let id = &transfer.id;
+    let completion_context = &transfer.completion_context;
     let cancelled = matches!(result, Err(EngineError::Cancelled));
     let mut outcome = if cancelled {
         HttpWorkerOutcome::Cancelled
@@ -831,10 +824,10 @@ fn complete_http_transfer(
     };
     let dispatch_next = !cancelled;
 
+    let mut cleanup = false;
     {
         let mut state = state.lock().expect("server state mutex poisoned");
-        state.active_http.remove(id);
-        state.active_destinations.remove(destination_path);
+
         if !cancelled {
             match result {
                 Ok(progress) => {
@@ -855,19 +848,7 @@ fn complete_http_transfer(
                             );
                         }
                     } else {
-                        match cleanup_completion_partial(
-                            completion_context,
-                            source,
-                            destination,
-                            partial_path,
-                        )
-                        .and_then(|()| clear_completion(completion_context))
-                        {
-                            Ok(()) => {
-                                state.pending_completions.remove(id);
-                            }
-                            Err(error) => eprintln!("task {id} completion cleanup failed: {error}"),
-                        }
+                        cleanup = true;
                     }
                 }
                 Err(error) => {
@@ -884,63 +865,102 @@ fn complete_http_transfer(
         }
     }
 
+    let cleaned = cleanup
+        && match cleanup_completion_partial(
+            completion_context,
+            &transfer.source,
+            &transfer.destination,
+            &transfer.partial_path,
+        )
+        .and_then(|()| clear_completion(completion_context))
+        {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("task {id} completion cleanup failed: {error}");
+                false
+            }
+        };
+    let mut locked = state.lock().expect("server state mutex poisoned");
+    if cleaned {
+        locked.pending_completions.remove(id);
+    }
+    locked.active_http.remove(id);
+    if let Some(lease) = locked.worker_leases.remove(id) {
+        locked.namespace.release_http(lease);
+    }
     (outcome, dispatch_next)
 }
 
-fn checked_destination(destination: &str, data_dir: &Path) -> io::Result<PathBuf> {
-    let path = normalized_destination(destination, data_dir)?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "download destination cannot be a symbolic link",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    Ok(path)
+// Resolve only the parent; the Engine observes the leaf without following it.
+fn normalize_http_destination_without_creation(
+    destination: &str,
+    data_dir: &Path,
+) -> io::Result<PathBuf> {
+    resolve_download_path(destination, data_dir, false)
 }
-
-// Canonicalize only the parent. Pending completion work must reach the worker
-// even when a conflicting symlink or special file now occupies the leaf.
-fn normalized_destination(destination: &str, data_dir: &Path) -> io::Result<PathBuf> {
+fn resolve_download_path(
+    destination: &str,
+    data_dir: &Path,
+    allow_missing: bool,
+) -> io::Result<PathBuf> {
     let destination = Path::new(destination);
-    if !matches!(
-        destination.components().next_back(),
-        Some(Component::Normal(_))
-    ) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "download destination must name a file",
-        ));
-    }
-    let parent = destination
+    let Some(Component::Normal(name)) = destination.components().next_back() else {
+        return Err(io::Error::other("download destination must name a file"));
+    };
+    let absolute = std::path::absolute(destination)?;
+    let mut parent = absolute
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let path = std::fs::canonicalize(parent)?.join(
-        destination
-            .file_name()
-            .expect("validated destination has a file name"),
-    );
+        .ok_or_else(|| io::Error::other("download destination has no parent"))?;
+    let mut missing = Vec::new();
+    let mut path = loop {
+        match std::fs::canonicalize(parent) {
+            Ok(path) => break path,
+            Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => {
+                // Reject a dangling symlink or an ambiguous traversal; creating
+                // directories must not reinterpret the path after admission.
+                if std::fs::symlink_metadata(parent).is_ok() {
+                    return Err(e);
+                }
+                let Some(Component::Normal(component)) = parent.components().next_back() else {
+                    return Err(e);
+                };
+                missing.push(component);
+                parent = parent.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    for component in missing.into_iter().rev() {
+        path.push(component);
+    }
+    path.push(name);
     if path.starts_with(data_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(io::Error::other(
             "download destination cannot be inside the server data directory",
         ));
     }
     if path.to_str().is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(io::Error::other(
             "download destination path must be valid UTF-8",
         ));
     }
     Ok(path)
 }
 
+fn probe_http_paths(
+    destination: Option<&Path>,
+    context: &CompletionContext,
+    snapshot: &FtpProtectionSnapshot,
+) -> Result<HttpNamespaceProbe, NamespaceConflict> {
+    let entries = destination
+        .map(|path| {
+            let partial = resumable_partial_path(path);
+            let metadata = nexum_core::nexum_engine::resumable_metadata_path(&partial);
+            vec![path.to_owned(), partial, metadata]
+        })
+        .unwrap_or_default();
+    HttpNamespaceProbe::probe(&entries, Some(&completion_receipt_path(context)), snapshot)
+}
 fn reply_error(request: &RpcRequest, error: RpcErrorObject) -> Option<RpcResponse> {
     request
         .id
@@ -948,139 +968,249 @@ fn reply_error(request: &RpcRequest, error: RpcErrorObject) -> Option<RpcRespons
         .map(|id| RpcResponse::error(Some(id), error))
 }
 
-fn transfer_destination(
-    task: &nexum_core::nexum_task::DownloadTask,
-    data_dir: &Path,
-    pending_completion: bool,
-) -> io::Result<PathBuf> {
-    if pending_completion {
-        return normalized_destination(task.destination.as_str(), data_dir);
+fn namespace_error(error: NamespaceConflict) -> RpcErrorObject {
+    RpcErrorObject::invalid_params(error.to_string())
+}
+
+fn begin_legacy_http_mutation(
+    state: &mut ServerState,
+    id: &TaskId,
+) -> Result<LegacyHttpMutation, RpcErrorObject> {
+    if state.core.repository.has_origin(id).map_err(|e| {
+        RpcErrorObject::internal_error(format!("origin storage operation failed: {e}"))
+    })? {
+        return Err(RpcErrorObject::invalid_params(
+            "task id reserved by transfer",
+        ));
     }
-    let context = CompletionContext::new(task.id.clone(), data_dir);
-    match std::fs::symlink_metadata(completion_receipt_path(&context)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            checked_destination(task.destination.as_str(), data_dir)
-        }
-        _ => normalized_destination(task.destination.as_str(), data_dir),
+    if state.core.repository.has_ftp_provenance(id).map_err(|e| {
+        RpcErrorObject::internal_error(format!("transfer provenance unavailable: {e}"))
+    })? {
+        return Err(RpcErrorObject::invalid_params(
+            "task id reserved by transfer",
+        ));
     }
+    state.namespace.begin_mutation(id).map_err(namespace_error)
+}
+fn finish_legacy_http_mutation(state: &mut ServerState, mutation: LegacyHttpMutation) {
+    state.namespace.finish_mutation(mutation);
+}
+
+fn record_queued_http_diagnostic(
+    core: &mut ServerCore,
+    id: &TaskId,
+    error: &NamespaceConflict,
+) -> Result<(), RpcErrorObject> {
+    use nexum_core::nexum_storage::TaskRepository;
+    let message = error.to_string();
+    if core
+        .tasks
+        .get(id)
+        .is_some_and(|task| task.last_error.as_deref() == Some(&message))
+    {
+        return Ok(());
+    }
+    let mut tasks = core.tasks.clone();
+    tasks
+        .set_error(id, Some(message))
+        .map_err(|e| RpcErrorObject::internal_error(e.to_string()))?;
+    core.repository
+        .update(tasks.get(id).expect("selected task").clone().into())
+        .map_err(|e| {
+            RpcErrorObject::internal_error(format!("could not save HTTP namespace diagnostic: {e}"))
+        })?;
+    core.tasks = tasks;
+    Ok(())
 }
 
 fn claim_next_http_transfer(
-    state: &mut ServerState,
+    state: &Arc<Mutex<ServerState>>,
 ) -> Result<Option<HttpTransfer>, RpcErrorObject> {
-    let Some(next_id) = state
-        .core
-        .scheduler
-        .next_queued_task_matching(|id| {
-            state.core.tasks.get(id).is_some_and(|task| {
-                matches!(
-                    state.core.resolve_source(task.source.as_str()),
-                    Ok(result) if matches!(result.kind, ResolveKind::Http | ResolveKind::Https)
-                ) && transfer_destination(
-                    task,
-                    &state.data_dir,
-                    state.pending_completions.contains(&task.id),
-                )
-                .is_ok_and(|path| !state.active_destinations.contains(&path))
-            })
-        })
-        .cloned()
-    else {
-        return Ok(None);
-    };
-    let task = state
-        .core
-        .tasks
-        .get(&next_id)
-        .expect("queued task exists")
-        .clone();
-    let source = task.source.as_str().to_owned();
-    let destination_path = transfer_destination(
-        &task,
-        &state.data_dir,
-        state.pending_completions.contains(&task.id),
-    )
-    .expect("matching queued task has a permitted destination");
-    let destination = destination_path
-        .to_str()
-        .expect("RPC destination path is valid UTF-8")
-        .to_owned();
-    let partial_path = resumable_partial_path(&destination_path);
-    // A pending receipt owns this attempt even if it disappears before the
-    // worker starts. Never turn a failed reconciliation into a network retry.
-    let completion_context = CompletionContext::new(next_id.clone(), &state.data_dir);
-    let recovery_only = state.pending_completions.contains(&next_id)
-        || !matches!(
-            std::fs::symlink_metadata(completion_receipt_path(&completion_context)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-        );
-    let session_factory = if recovery_only {
-        None
-    } else {
-        let protocol = match state
-            .core
-            .resolve_source(&source)
-            .expect("matching queued task has a valid HTTP source")
-            .kind
-        {
-            ResolveKind::Http => "http",
-            ResolveKind::Https => "https",
-            _ => unreachable!("matching queued task has an HTTP source"),
-        };
-        Some(
-            state
+    let mut skipped = HashSet::new();
+    let mut blocked = None;
+    loop {
+        let (id, task, protocol, data, pending, snapshot, mutation) = {
+            let mut locked = state.lock().expect("server state mutex poisoned");
+            let Some(id) = locked
                 .core
-                .engines
-                .session_factory_for_protocol(protocol)
-                .map_err(|error| RpcErrorObject::internal_error(error.to_string()))?,
-        )
-    };
-    let resume_progress = if recovery_only {
-        None
-    } else {
-        resumable_partial_progress(&source, &destination, &partial_path)
-            .ok()
-            .flatten()
-    };
-    let id = match state.core.claim_queued(&next_id) {
-        Ok(true) => next_id,
-        Ok(false) => return Ok(None),
-        Err(error) => return Err(RpcErrorObject::internal_error(format!("{error:?}"))),
-    };
-    if recovery_only {
-        state.pending_completions.insert(id.clone());
+                .scheduler
+                .next_queued_task_matching(|id| {
+                    !skipped.contains(id)
+                        && !locked.namespace.mutation_busy(id)
+                        && !locked.active_http.contains_key(id)
+                })
+                .cloned()
+            else {
+                return match blocked {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
+            };
+            skipped.insert(id.clone());
+            if locked
+                .core
+                .repository
+                .has_ftp_provenance(&id)
+                .map_err(|e| {
+                    RpcErrorObject::internal_error(format!("transfer provenance unavailable: {e}"))
+                })?
+            {
+                continue;
+            }
+            let task = locked
+                .core
+                .tasks
+                .get(&id)
+                .expect("queued task exists")
+                .clone();
+            let protocol = match locked
+                .core
+                .resolve_source(task.source.as_str())
+                .map(|source| source.kind)
+            {
+                Ok(ResolveKind::Http) => "http",
+                Ok(ResolveKind::Https) => "https",
+                _ => continue,
+            };
+            let mutation = begin_legacy_http_mutation(&mut locked, &id)?;
+            (
+                id.clone(),
+                task,
+                protocol,
+                locked.data_dir.clone(),
+                locked.pending_completions.contains(&id),
+                locked.namespace.protection_snapshot(),
+                mutation,
+            )
+        };
+        let context = CompletionContext::new(id.clone(), &data);
+        let observation = observe_http_receipt(&task.clone().into(), &data);
+        let recovery_only = pending || !matches!(observation, HttpReceiptObservation::Absent);
+        let outcome = (|| {
+            if let HttpReceiptObservation::ObservedInvalid(error) = observation {
+                return Err(NamespaceConflict::Unavailable(format!(
+                    "HTTP completion reconciliation: {error}"
+                )));
+            }
+            let path = resolve_download_path(task.destination.as_str(), &data, !recovery_only)
+                .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
+            if !recovery_only && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+                return Err(NamespaceConflict::Unavailable(
+                    "download destination cannot be a symbolic link".into(),
+                ));
+            }
+            let probe = probe_http_paths(Some(&path), &context, &snapshot)?;
+            let lease = state
+                .lock()
+                .expect("server state mutex poisoned")
+                .namespace
+                .reserve_http(&probe)?;
+            Ok((path, lease))
+        })();
+        let (destination_path, lease) = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                let mut locked = state.lock().expect("server state mutex poisoned");
+                if recovery_only {
+                    locked.pending_completions.insert(id.clone());
+                }
+                if locked.namespace.retry_after(&snapshot, &error) {
+                    finish_legacy_http_mutation(&mut locked, mutation);
+                    skipped.remove(&id);
+                    continue;
+                }
+                if !snapshot.is_empty() {
+                    locked
+                        .queued_namespace_errors
+                        .insert(id.clone(), error.to_string());
+                }
+                let diagnostic = record_queued_http_diagnostic(&mut locked.core, &id, &error);
+                finish_legacy_http_mutation(&mut locked, mutation);
+                diagnostic?;
+                blocked = Some(namespace_error(error));
+                continue;
+            }
+        };
+        let destination = destination_path
+            .to_str()
+            .expect("normalized UTF-8 path")
+            .to_owned();
+        let partial_path = resumable_partial_path(&destination_path);
+        let source = task.source.as_str().to_owned();
+        let progress = if recovery_only {
+            None
+        } else {
+            resumable_partial_progress(&source, &destination, &partial_path)
+                .ok()
+                .flatten()
+        };
+        let mut locked = state.lock().expect("server state mutex poisoned");
+        let selected = (|| {
+            if locked
+                .core
+                .tasks
+                .get(&id)
+                .is_none_or(|t| t.state != TaskState::Queued)
+            {
+                return Ok(None);
+            }
+            let session_factory = if recovery_only {
+                None
+            } else {
+                Some(
+                    locked
+                        .core
+                        .engines
+                        .session_factory_for_protocol(protocol)
+                        .map_err(|e| RpcErrorObject::internal_error(e.to_string()))?,
+                )
+            };
+            if !locked
+                .core
+                .claim_queued(&id)
+                .map_err(|e| RpcErrorObject::internal_error(format!("{e:?}")))?
+            {
+                return Ok(None);
+            }
+            if recovery_only {
+                locked.pending_completions.insert(id.clone());
+            }
+            if let Some(progress) = progress.clone()
+                && let Err(e) = locked.core.update_progress(&id, progress)
+            {
+                let message = format!("could not restore HTTP resume progress: {e:?}");
+                let _ = locked.core.fail_task_without_retry(&id, &message);
+                return Err(RpcErrorObject::internal_error(message));
+            }
+            let transfer = HttpTransfer {
+                id: id.clone(),
+                source,
+                destination,
+                destination_path: destination_path.clone(),
+                partial_path,
+                completion_context: context,
+                control: HttpTransferControl::new(),
+                completion: Arc::new(HttpWorkerCompletion::default()),
+                fallback_progress: Arc::new(Mutex::new(progress.unwrap_or(task.progress))),
+                pause_resume: Arc::new(Mutex::new(0)),
+                remove_requested: Arc::new(AtomicBool::new(false)),
+                recovery_only,
+                session_factory,
+            };
+            locked.queued_namespace_errors.remove(&id);
+            locked.active_http.insert(id.clone(), transfer.clone());
+            refresh_http_bandwidth(&locked);
+            Ok(Some(transfer))
+        })();
+        finish_legacy_http_mutation(&mut locked, mutation);
+        if matches!(&selected, Ok(Some(_))) {
+            locked.worker_leases.insert(id, lease);
+        } else {
+            locked.namespace.release_http(lease);
+        }
+        return selected;
     }
-    if let Some(progress) = resume_progress.clone()
-        && let Err(error) = state.core.update_progress(&id, progress)
-    {
-        return Err(RpcErrorObject::internal_error(format!(
-            "could not restore HTTP resume progress: {error:?}"
-        )));
-    }
-    let active_destination = destination_path.clone();
-    let fallback_progress = resume_progress.unwrap_or_else(|| task.progress.clone());
-    let transfer = HttpTransfer {
-        id: id.clone(),
-        source,
-        destination,
-        destination_path,
-        partial_path,
-        completion_context,
-        control: HttpTransferControl::new(),
-        completion: Arc::new(HttpWorkerCompletion::default()),
-        fallback_progress: Arc::new(Mutex::new(fallback_progress)),
-        pause_resume: Arc::new(Mutex::new(0)),
-        remove_requested: Arc::new(AtomicBool::new(false)),
-        recovery_only,
-        session_factory,
-    };
-    state.active_http.insert(id, transfer.clone());
-    state.active_destinations.insert(active_destination);
-    refresh_http_bandwidth(state);
-
-    Ok(Some(transfer))
 }
-
 /// Re-apply the scheduler's per-connection bandwidth cap to every active HTTP
 /// transfer. The scheduler derives the per-task cap from the live active count
 /// (`Scheduler::bandwidth_limit_bytes_per_second`), so this is called whenever
@@ -1116,9 +1246,9 @@ fn handle_http_spawn_failure(
 ) {
     let mut locked = state.lock().expect("server state mutex poisoned");
     locked.active_http.remove(&transfer.id);
-    locked
-        .active_destinations
-        .remove(&transfer.destination_path);
+    if let Some(lease) = locked.worker_leases.remove(&transfer.id) {
+        locked.namespace.release_http(lease);
+    }
     if let Err(finish_error) = record_http_failure(
         &mut locked.core,
         &transfer.id,
@@ -1130,13 +1260,16 @@ fn handle_http_spawn_failure(
             transfer.id
         );
     }
+    refresh_http_bandwidth(&locked);
+    drop(locked);
+    transfer.completion.finish(HttpWorkerOutcome::Failed);
 }
 
 fn dispatch_available_http_tasks(state: &Arc<Mutex<ServerState>>) {
+    cleanup_completed_receipts(state);
     loop {
         let transfer = {
-            let mut locked = state.lock().expect("server state mutex poisoned");
-            match claim_next_http_transfer(&mut locked) {
+            match claim_next_http_transfer(state) {
                 Ok(Some(transfer)) => transfer,
                 Ok(None) => break,
                 Err(error) => {
@@ -1159,11 +1292,17 @@ fn dispatch_available_http_tasks(state: &Arc<Mutex<ServerState>>) {
 
 fn start_http_task(state: &Arc<Mutex<ServerState>>, request: &RpcRequest) -> Option<RpcResponse> {
     let transfer = {
-        let mut locked = state.lock().expect("server state mutex poisoned");
-        match claim_next_http_transfer(&mut locked) {
+        match claim_next_http_transfer(state) {
             Ok(Some(transfer)) => transfer,
             Ok(None) => {
-                let error = if locked.core.scheduler.next_queued_task().is_some() {
+                let error = if state
+                    .lock()
+                    .unwrap()
+                    .core
+                    .scheduler
+                    .next_queued_task()
+                    .is_some()
+                {
                     RpcErrorObject::invalid_params(
                         "no queued HTTP/HTTPS task has an available, permitted destination",
                     )
@@ -1329,144 +1468,278 @@ fn resume_active_http_task(
     }
 }
 
+fn cleanup_removed_http(
+    task: &nexum_core::nexum_task::DownloadTask,
+    context: &CompletionContext,
+    destination: Option<&Path>,
+) -> Result<(), EngineError> {
+    let has_receipt = match std::fs::symlink_metadata(completion_receipt_path(context)) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(EngineError::Failed(format!(
+                "completion receipt could not be inspected: {e}"
+            )));
+        }
+    };
+    if has_receipt {
+        if let Some(destination) = destination {
+            cleanup_completion_partial(
+                context,
+                task.source.as_str(),
+                destination.to_str().expect("normalized UTF-8 destination"),
+                resumable_partial_path(destination),
+            )?;
+        }
+        clear_completion(context)
+    } else {
+        clear_completion(context)?;
+        if let Some(destination) = destination {
+            remove_resumable_files(resumable_partial_path(destination));
+        }
+        Ok(())
+    }
+}
+
 fn remove_active_http_task(
     state: &Arc<Mutex<ServerState>>,
     request: &RpcRequest,
-    id: &TaskId,
+    mutation: LegacyHttpMutation,
 ) -> Option<RpcResponse> {
-    let mut destination_path = None;
-    let mut partial_path = None;
-    loop {
-        let active = {
-            let locked = state.lock().expect("server state mutex poisoned");
-            let active = locked.active_http.get(id).cloned();
-            if let Some(active) = &active {
-                active.remove_requested.store(true, Ordering::Release);
-            }
-            active
-        };
-        let Some(active) = active else {
-            break;
-        };
+    remove_legacy_http_with_cleanup(state, request, mutation, cleanup_removed_http)
+}
 
-        destination_path = Some(active.destination_path.clone());
-        partial_path = Some(active.partial_path.clone());
-        active.control.cancel();
-        if active.completion.wait(HTTP_CONTROL_WAIT_TIMEOUT).is_none() {
-            return reply_error(
-                request,
-                RpcErrorObject::internal_error("timed out waiting for the HTTP worker to stop"),
-            );
-        }
-    }
-
-    let mut cleanup_error = None;
-    let result = {
+fn remove_legacy_http_with_cleanup(
+    state: &Arc<Mutex<ServerState>>,
+    request: &RpcRequest,
+    mutation: LegacyHttpMutation,
+    cleanup: impl FnOnce(
+        &nexum_core::nexum_task::DownloadTask,
+        &CompletionContext,
+        Option<&Path>,
+    ) -> Result<(), EngineError>,
+) -> Option<RpcResponse> {
+    let id = &mutation.id;
+    let (task, active, data, snapshot, mut inherited) = {
         let mut locked = state.lock().expect("server state mutex poisoned");
-        if let Some(active) = locked.active_http.get(id).cloned() {
-            Some(active)
-        } else {
-            // A second removal may have deleted the legacy task while this
-            // request waited for its worker. Never clean a newly typed task's
-            // HTTP sidecars when its ID has been reused in the meantime.
-            match locked.core.repository.has_origin(id) {
-                Ok(true) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::invalid_params(
-                            "task id now belongs to a typed transfer, retry removal",
-                        ),
-                    );
-                }
-                Err(_) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::internal_error("origin storage operation failed"),
-                    );
-                }
-                Ok(false) => {}
-            }
-            match locked.core.remove_task(id) {
-                Ok(task) => {
-                    locked.pending_completions.remove(id);
-                    if destination_path.is_none() {
-                        destination_path =
-                            normalized_destination(task.destination.as_str(), &locked.data_dir)
-                                .ok();
-                    }
-                    if partial_path.is_none()
-                        && let Some(path) = destination_path.as_ref()
-                    {
-                        partial_path = Some(resumable_partial_path(path));
-                    }
-                    let context = CompletionContext::new(id.clone(), &locked.data_dir);
-                    if let Some(path) = destination_path.as_ref() {
-                        locked.active_destinations.remove(path);
-                    }
-                    let cleanup_result = (|| {
-                        let has_receipt =
-                            match std::fs::symlink_metadata(completion_receipt_path(&context)) {
-                                Ok(_) => true,
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                                Err(error) => {
-                                    return Err(EngineError::Failed(format!(
-                                        "completion receipt could not be inspected: {error}"
-                                    )));
-                                }
-                            };
-                        if has_receipt {
-                            if let (Some(destination), Some(partial)) =
-                                (&destination_path, &partial_path)
-                            {
-                                cleanup_completion_partial(
-                                    &context,
-                                    task.source.as_str(),
-                                    destination
-                                        .to_str()
-                                        .expect("normalized destination is UTF-8"),
-                                    partial,
-                                )?;
-                            }
-                            clear_completion(&context)?;
-                        } else {
-                            clear_completion(&context)?;
-                            if let Some(path) = partial_path.as_ref() {
-                                remove_resumable_files(path);
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = cleanup_result {
-                        // The database removal is durable. Retain the receipt
-                        // on cleanup failure, and still dispatch queued work
-                        // after releasing the cancelled task's scheduler slot.
-                        cleanup_error = Some(RpcErrorObject::internal_error(format!(
-                            "task removed, but completion cleanup failed: {error}"
-                        )));
-                    }
-                    None
-                }
-                Err(error) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::internal_error(format!("{error:?}")),
-                    );
-                }
+        let task = locked
+            .core
+            .tasks
+            .get(id)
+            .expect("remove captured a live task")
+            .clone();
+        let active = locked.active_http.get(id).cloned();
+        if let Some(active) = &active {
+            active.remove_requested.store(true, Ordering::Release);
+        }
+        (
+            task,
+            active,
+            locked.data_dir.clone(),
+            locked.namespace.protection_snapshot(),
+            locked.worker_leases.remove(id),
+        )
+    };
+    let result = (|| {
+        if let Some(active) = &active {
+            active.control.cancel();
+            if active.completion.wait(HTTP_CONTROL_WAIT_TIMEOUT).is_none() {
+                return Err(RpcErrorObject::internal_error(
+                    "timed out waiting for the HTTP worker to stop",
+                ));
             }
         }
-    };
-    if result.is_some() {
-        return remove_active_http_task(state, request, id);
-    }
-
+        let context = CompletionContext::new(id.clone(), &data);
+        // A forbidden destination (including Server data) has no admitted
+        // download paths. Removal can still clean its own private receipt.
+        let destination = match resolve_download_path(task.destination.as_str(), &data, true) {
+            Ok(path) => Some(path),
+            Err(_) if snapshot.is_empty() => None,
+            Err(e) => {
+                return Err(namespace_error(NamespaceConflict::Unavailable(
+                    e.to_string(),
+                )));
+            }
+        };
+        let probe = probe_http_paths(destination.as_deref(), &context, &snapshot)
+            .map_err(namespace_error)?;
+        let lease = {
+            let mut locked = state.lock().expect("server state mutex poisoned");
+            if let Some(inherited) = inherited.take() {
+                locked.namespace.release_http(inherited);
+            }
+            let lease = locked
+                .namespace
+                .reserve_http(&probe)
+                .map_err(namespace_error)?;
+            if let Err(error) = locked.core.remove_task(id) {
+                locked.namespace.release_http(lease);
+                return Err(RpcErrorObject::internal_error(format!("{error:?}")));
+            }
+            locked.pending_completions.remove(id);
+            locked.completed_cleanup.remove(id);
+            locked.queued_namespace_errors.remove(id);
+            refresh_http_bandwidth(&locked);
+            lease
+        };
+        let result = cleanup(&task, &context, destination.as_deref()).map_err(|error| {
+            RpcErrorObject::internal_error(format!(
+                "task removed, but completion cleanup failed: {error}"
+            ))
+        });
+        state.lock().unwrap().namespace.release_http(lease);
+        result
+    })();
     {
-        let locked = state.lock().expect("server state mutex poisoned");
-        refresh_http_bandwidth(&locked);
+        let mut locked = state.lock().unwrap();
+        if let Some(inherited) = inherited {
+            if locked.active_http.contains_key(id) {
+                locked.worker_leases.insert(id.clone(), inherited);
+            } else {
+                locked.namespace.release_http(inherited);
+            }
+        }
+        finish_legacy_http_mutation(&mut locked, mutation);
     }
     dispatch_available_http_tasks(state);
-    match cleanup_error {
-        Some(error) => reply_error(request, error),
-        None => reply_bool(request, true),
+    match result {
+        Ok(()) => reply_bool(request, true),
+        Err(error) => reply_error(request, error),
+    }
+}
+
+// Orphan receipt cleanup, including the gap after deleting the old database
+// row, belongs to exactly one create/remove operation for this ID.
+fn create_legacy_task(
+    state: &Arc<Mutex<ServerState>>,
+    request: &RpcRequest,
+    id: TaskId,
+) -> Option<RpcResponse> {
+    let (mutation, data, snapshot) = {
+        let mut locked = state.lock().unwrap();
+        let mutation = match begin_legacy_http_mutation(&mut locked, &id) {
+            Ok(m) => m,
+            Err(e) => return reply_error(request, e),
+        };
+        if locked.core.tasks.get(&id).is_some() {
+            finish_legacy_http_mutation(&mut locked, mutation);
+            return RpcDispatcher::dispatch(&mut locked.core, request);
+        }
+        (
+            mutation,
+            locked.data_dir.clone(),
+            locked.namespace.protection_snapshot(),
+        )
+    };
+    let context = CompletionContext::new(id, &data);
+    let mut released = false;
+    let result = (|| {
+        let path = completion_receipt_path(&context);
+        if matches!(std::fs::symlink_metadata(&path),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+        let probe = probe_http_paths(None, &context, &snapshot).map_err(namespace_error)?;
+        let lease = state
+            .lock()
+            .unwrap()
+            .namespace
+            .reserve_http(&probe)
+            .map_err(namespace_error)?;
+        let result = clear_completion(&context).map_err(|error| {
+            RpcErrorObject::internal_error(format!(
+                "could not clear completion receipt before creating task: {error}"
+            ))
+        });
+        state.lock().unwrap().namespace.release_http(lease);
+        released = true;
+        result
+    })();
+    let mut locked = state.lock().unwrap();
+    finish_legacy_http_mutation(&mut locked, mutation);
+    let response = match result {
+        Ok(()) => RpcDispatcher::dispatch(&mut locked.core, request),
+        Err(e) => reply_error(request, e),
+    };
+    drop(locked);
+    if released {
+        dispatch_available_http_tasks(state);
+    }
+    response
+}
+
+fn cleanup_completed_receipts(state: &Arc<Mutex<ServerState>>) {
+    let mut ids = state
+        .lock()
+        .unwrap()
+        .completed_cleanup
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    while let Some(id) = ids.pop() {
+        let (task, mutation, data, snapshot) = {
+            let mut locked = state.lock().unwrap();
+            if !locked.completed_cleanup.contains(&id) || locked.active_http.contains_key(&id) {
+                continue;
+            }
+            let Some(task) = locked.core.tasks.get(&id).cloned() else {
+                continue;
+            };
+            if task.state != TaskState::Completed {
+                locked.completed_cleanup.remove(&id);
+                continue;
+            }
+            let Ok(mutation) = begin_legacy_http_mutation(&mut locked, &id) else {
+                continue;
+            };
+            (
+                task,
+                mutation,
+                locked.data_dir.clone(),
+                locked.namespace.protection_snapshot(),
+            )
+        };
+        let context = CompletionContext::new(id.clone(), &data);
+        let result = (|| {
+            let path =
+                normalize_http_destination_without_creation(task.destination.as_str(), &data)
+                    .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
+            let probe = probe_http_paths(Some(&path), &context, &snapshot)?;
+            let lease = state.lock().unwrap().namespace.reserve_http(&probe)?;
+            let result = match observe_http_receipt(&task.clone().into(), &data) {
+                HttpReceiptObservation::Absent => Ok(()),
+                HttpReceiptObservation::ObservedInvalid(e) => {
+                    Err(NamespaceConflict::Unavailable(e))
+                }
+                HttpReceiptObservation::BoundPending => cleanup_completion_partial(
+                    &context,
+                    task.source.as_str(),
+                    path.to_str().unwrap(),
+                    resumable_partial_path(&path),
+                )
+                .and_then(|()| clear_completion(&context))
+                .map_err(|e| NamespaceConflict::Unavailable(e.to_string())),
+            };
+            state.lock().unwrap().namespace.release_http(lease);
+            result
+        })();
+        let mut locked = state.lock().unwrap();
+        if let Err(error) = &result
+            && locked.namespace.retry_after(&snapshot, error)
+        {
+            ids.push(id.clone());
+        }
+        if !matches!(
+            result,
+            Err(NamespaceConflict::Busy
+                | NamespaceConflict::PreparedParent
+                | NamespaceConflict::ProtectionChanged)
+        ) {
+            locked.completed_cleanup.remove(&id);
+        }
+        finish_legacy_http_mutation(&mut locked, mutation);
+        if let Err(error) = result {
+            eprintln!("task {id} completed receipt cleanup: {error}");
+        }
     }
 }
 
@@ -1567,11 +1840,19 @@ fn dispatch_transport_request(
         });
     }
 
+    if request.method == "task.create"
+        && let Some(id) = request_task_id(request)
+    {
+        return create_legacy_task(state, request, id);
+    }
     let response = {
         let mut locked = state.lock().expect("server state mutex poisoned");
         if matches!(request.method.as_str(), "task.queue" | "task.resume")
             && let Some(id) = request_task_id(request)
         {
+            if locked.namespace.mutation_busy(&id) {
+                return reply_error(request, namespace_error(NamespaceConflict::Busy));
+            }
             match locked.core.repository.active_origin(&id) {
                 Ok(Some(_)) => {
                     return reply_error(
@@ -1590,42 +1871,16 @@ fn dispatch_transport_request(
                 Ok(None) => {}
             }
         }
-        if request.method == "task.create"
-            && let Some(id) = request_task_id(request)
-        {
-            match locked.core.repository.has_origin(&id) {
-                Ok(true) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::invalid_params("task id reserved by transfer"),
-                    );
-                }
-                Err(_) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::internal_error("origin storage operation failed"),
-                    );
-                }
-                Ok(false) => {}
-            }
-        }
-        if request.method == "task.create"
-            && let Some(id) = request_task_id(request)
-            && locked.core.tasks.get(&id).is_none()
-            && let Err(error) = clear_completion(&CompletionContext::new(id, &locked.data_dir))
-        {
-            return reply_error(
-                request,
-                RpcErrorObject::internal_error(format!(
-                    "could not clear completion receipt before creating task: {error}"
-                )),
-            );
-        }
         RpcDispatcher::dispatch(&mut locked.core, request)
     };
 
     if request.method == "task.queue" {
         dispatch_available_http_tasks(state);
+        if let Some(id) = request_task_id(request)
+            && let Some(error) = state.lock().unwrap().queued_namespace_errors.get(&id)
+        {
+            return reply_error(request, RpcErrorObject::invalid_params(error.clone()));
+        }
     }
     response
 }
@@ -2418,6 +2673,9 @@ fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
 }
 
 struct OpenedCore {
+    namespace: DownloadNamespace,
+    ftp_candidates: Vec<FtpRecoveryCandidate>,
+    completed_cleanup: HashSet<TaskId>,
     core: ServerCore,
     // Remember observed receipts until task removal, including while a task
     // waits for a scheduler slot. Disappearance must never permit a fresh GET.
@@ -2431,6 +2689,8 @@ fn is_http_source(source: &str) -> bool {
 }
 
 fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Result<OpenedCore> {
+    let canonical = std::fs::canonicalize(data_dir)?;
+    let data_dir = canonical.as_path();
     let database_path = data_dir.join(DATABASE_FILE);
     let repository = SqliteRepository::open(&database_path)
         .map_err(|error| io::Error::other(format!("{}: {error}", database_path.display())))?;
@@ -2442,122 +2702,103 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
         repository,
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
-    core.recover_with_pending_completion(|task| {
-        if !is_http_source(task.source.as_str()) {
-            return false;
-        }
-        let context = CompletionContext::new(task.id.clone(), data_dir);
-        let Ok(destination) = normalized_destination(task.destination.as_str(), data_dir) else {
-            return false;
-        };
-        let partial = resumable_partial_path(&destination);
-        match has_pending_completion(
-            &context,
-            task.source.as_str(),
-            destination
-                .to_str()
-                .expect("normalized destination is UTF-8"),
-            &partial,
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                eprintln!(
-                    "task {} completion receipt could not be inspected: {error}",
-                    task.id
-                );
+    let mut pending_completions = HashSet::new();
+    let mut invalid_receipts = HashMap::new();
+    let recovered = core
+        .recover_server_publications(|task| match observe_http_receipt(task, data_dir) {
+            HttpReceiptObservation::Absent => false,
+            HttpReceiptObservation::ObservedInvalid(error) => {
+                pending_completions.insert(task.id.clone());
+                invalid_receipts.insert(task.id.clone(), error);
                 false
             }
-        }
-    })
-    .map_err(|error| io::Error::other(format!("task recovery failed: {error:?}")))?;
-
-    // Only bounded receipt metadata is inspected before readiness. Large-file
-    // identity/digest validation belongs to the claimed HTTP worker; a bad
-    // receipt still becomes a visible failure without ordinary network retries.
-    let recovered_tasks: Vec<_> = core.tasks.list().cloned().collect();
-    let mut pending_completions = HashSet::new();
-    for task in recovered_tasks {
-        if !is_http_source(task.source.as_str()) {
+            HttpReceiptObservation::BoundPending => {
+                pending_completions.insert(task.id.clone());
+                true
+            }
+        })
+        .map_err(|error| io::Error::other(format!("task recovery failed: {error:?}")))?;
+    for diagnostic in recovered.protections.diagnostics() {
+        eprintln!("FTP publication recovery: {diagnostic}");
+    }
+    let mut completed_cleanup = HashSet::new();
+    for task in core.tasks.list().cloned().collect::<Vec<_>>() {
+        if core
+            .repository
+            .has_ftp_provenance(&task.id)
+            .map_err(io::Error::other)?
+        {
             continue;
         }
+        let observation = invalid_receipts
+            .remove(&task.id)
+            .map(HttpReceiptObservation::ObservedInvalid)
+            .unwrap_or_else(|| observe_http_receipt(&task.clone().into(), data_dir));
         if task.state == TaskState::Completed {
+            if !matches!(observation, HttpReceiptObservation::Absent) {
+                completed_cleanup.insert(task.id);
+            }
             continue;
         }
-        let context = CompletionContext::new(task.id.clone(), data_dir);
-        match std::fs::symlink_metadata(completion_receipt_path(&context)) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
+        match observation {
+            HttpReceiptObservation::Absent => {}
+            HttpReceiptObservation::BoundPending => {
+                pending_completions.insert(task.id);
+            }
+            HttpReceiptObservation::ObservedInvalid(error) => {
+                pending_completions.insert(task.id.clone());
                 mark_recovery_failed(
                     &mut core,
                     &task.id,
                     format!("HTTP completion reconciliation: {error}"),
                 )?;
-                continue;
             }
-        }
-        pending_completions.insert(task.id.clone());
-        let pending = normalized_destination(task.destination.as_str(), data_dir)
-            .map_err(|error| EngineError::Failed(error.to_string()))
-            .and_then(|destination| {
-                has_pending_completion(
-                    &context,
-                    task.source.as_str(),
-                    destination
-                        .to_str()
-                        .expect("normalized destination is UTF-8"),
-                    resumable_partial_path(&destination),
-                )
-            });
-        if let Err(error) = pending {
-            mark_recovery_failed(
-                &mut core,
-                &task.id,
-                format!("HTTP completion reconciliation: {error}"),
-            )?;
-        }
-    }
-
-    // These tasks already have a durable Completed snapshot. Cleanup compares
-    // staging identity and only hashes a small validator sidecar at startup.
-    for task in core.tasks.list() {
-        if !is_http_source(task.source.as_str()) {
-            continue;
-        }
-        if task.state != TaskState::Completed {
-            continue;
-        }
-        let context = CompletionContext::new(task.id.clone(), data_dir);
-        let Ok(destination) = normalized_destination(task.destination.as_str(), data_dir) else {
-            continue;
-        };
-        if matches!(
-            has_pending_completion(
-                &context,
-                task.source.as_str(),
-                destination
-                    .to_str()
-                    .expect("normalized destination is UTF-8"),
-                resumable_partial_path(&destination),
-            ),
-            Ok(true)
-        ) && let Err(error) = cleanup_completion_partial(
-            &context,
-            task.source.as_str(),
-            destination
-                .to_str()
-                .expect("normalized destination is UTF-8"),
-            resumable_partial_path(&destination),
-        )
-        .and_then(|()| clear_completion(&context))
-        {
-            eprintln!("task {} completed receipt cleanup failed: {error}", task.id);
         }
     }
     Ok(OpenedCore {
         core,
         pending_completions,
+        namespace: DownloadNamespace::new(recovered.protections),
+        ftp_candidates: recovered.candidates,
+        completed_cleanup,
     })
+}
+
+enum HttpReceiptObservation {
+    Absent,
+    BoundPending,
+    ObservedInvalid(String),
+}
+
+fn observe_http_receipt(task: &StoredTask, data_dir: &Path) -> HttpReceiptObservation {
+    if !is_http_source(task.source.as_str()) {
+        return HttpReceiptObservation::Absent;
+    }
+    let context = CompletionContext::new(task.id.clone(), data_dir);
+    match std::fs::symlink_metadata(completion_receipt_path(&context)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return HttpReceiptObservation::Absent,
+        Err(e) => return HttpReceiptObservation::ObservedInvalid(e.to_string()),
+        Ok(_) => {}
+    }
+    let inspected = (|| {
+        let destination =
+            normalize_http_destination_without_creation(task.destination.as_str(), data_dir)
+                .map_err(|e| format!("download parent: {e}"))?;
+        has_pending_completion(
+            &context,
+            task.source.as_str(),
+            destination.to_str().expect("normalized UTF-8 destination"),
+            resumable_partial_path(&destination),
+        )
+        .map_err(|e| e.to_string())
+    })();
+    match inspected {
+        Ok(true) => HttpReceiptObservation::BoundPending,
+        Ok(false) => HttpReceiptObservation::ObservedInvalid(
+            "observed completion receipt disappeared".into(),
+        ),
+        Err(e) => HttpReceiptObservation::ObservedInvalid(e),
+    }
 }
 
 fn record_http_failure(
@@ -2660,11 +2901,15 @@ fn main() -> io::Result<()> {
         origins,
         core: opened.core,
         pending_completions: opened.pending_completions,
+        namespace: opened.namespace,
+        worker_leases: HashMap::new(),
+        queued_namespace_errors: HashMap::new(),
+        ftp_candidates: opened.ftp_candidates,
+        completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
         active_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,
-        active_destinations: HashSet::new(),
         events: EventHub::default(),
         authentication,
         rate_limiter: config
