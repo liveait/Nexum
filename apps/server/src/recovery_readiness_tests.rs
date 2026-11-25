@@ -32,7 +32,13 @@ impl RecoveryFixture {
             std::process::id(),
             NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&root).unwrap();
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let data = root.join("data");
         std::fs::create_dir(&data).unwrap();
@@ -439,6 +445,7 @@ fn state_for(fixture: &RecoveryFixture, opened: OpenedCore) -> ServerState {
         _data_dir_lock: lock_data_dir(&fixture.data).unwrap(),
         data_dir: fixture.data.clone(),
         active_http: HashMap::new(),
+        stopped_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,
         events: EventHub::default(),
         authentication: AuthenticationConfig {
@@ -1163,6 +1170,268 @@ mod session_routing {
         assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
     }
 
+    // A real HTTP session holds an incomplete response. Tests choose the
+    // point at which the server-side progress loop may observe cancellation.
+    struct OpenResponse {
+        url: String,
+        receiving: Receiver<()>,
+        release: SyncSender<()>,
+        origin: std::thread::JoinHandle<()>,
+    }
+    impl OpenResponse {
+        fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/body", listener.local_addr().unwrap());
+            let (connected, receiving) = mpsc::sync_channel(1);
+            let (release, go) = mpsc::sync_channel(1);
+            let origin = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\npart").unwrap();
+                connected.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(8)).unwrap();
+                let _ = stream.write_all(b"done");
+            });
+            Self {
+                url,
+                receiving,
+                release,
+                origin,
+            }
+        }
+        fn finish(self) {
+            self.release.send(()).unwrap();
+            self.origin.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum RemovalCase {
+        RedirectedParent,
+        ConcurrentPeer,
+        RejectedDelete,
+    }
+    #[cfg(unix)]
+    fn active_remove_case(case: RemovalCase) {
+        let peer_during_cancel = case != RemovalCase::RedirectedParent;
+        use std::fs;
+        let fixture = RecoveryFixture::new();
+        let owner_dir = fixture.root.join("owner");
+        let neighbor_dir = fixture.root.join("neighbor");
+        let alias = fixture.root.join("selected");
+        fs::create_dir(&owner_dir).unwrap();
+        fs::create_dir(&neighbor_dir).unwrap();
+        std::os::unix::fs::symlink(&owner_dir, &alias).unwrap();
+        let destination = owner_dir.join("output");
+        let partial = resumable_partial_path(&destination);
+        let metadata = nexum_core::nexum_engine::resumable_metadata_path(&partial);
+        let other_partial = neighbor_dir.join(partial.file_name().unwrap());
+        let other_metadata = neighbor_dir.join(metadata.file_name().unwrap());
+        let sentinel = neighbor_dir.join("output");
+        for (path, bytes) in [
+            (&other_partial, "neighbor partial"),
+            (&other_metadata, "neighbor metadata"),
+            (&sentinel, "neighbor final"),
+        ] {
+            fs::write(path, bytes).unwrap();
+        }
+        let body = OpenResponse::new();
+        let mut state = routing_state(&fixture, &body.url, 0);
+        let id = TaskId::from("routed");
+        state.core.remove_task(&id).unwrap();
+        state
+            .core
+            .create_task(
+                "routed",
+                DownloadSource::new(&body.url),
+                Destination::new(alias.join("output").to_str().unwrap()),
+            )
+            .unwrap();
+        state.core.queue_task(&id, Priority::NORMAL).unwrap();
+        let delegate = state
+            .core
+            .engines
+            .session_factory_for_protocol("http")
+            .unwrap();
+        let (entered, poll) = mpsc::sync_channel(1);
+        let (release, go) = mpsc::sync_channel(1);
+        state.core.engines = EngineRegistry::new();
+        state
+            .core
+            .engines
+            .register(Box::new(FactoryAdapter(Arc::new(PollGatedFactory {
+                delegate,
+                entered,
+                release: Mutex::new(Some(go)),
+            }))));
+        let state = Arc::new(Mutex::new(state));
+        let transfer = claim_next_http_transfer(&state).unwrap().unwrap();
+        assert_eq!(transfer.destination_path, destination);
+        let control = transfer.control.clone();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || run_http_transfer(worker_state, transfer));
+        body.receiving.recv_timeout(Duration::from_secs(5)).unwrap();
+        poll.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::metadata(&partial).is_err() || !metadata.is_file() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        if !peer_during_cancel {
+            // The UI input no longer resolves to the claimed owner. Check
+            // the output of the removal admission before invoking any unlink.
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&neighbor_dir, &alias).unwrap();
+        }
+        let remove_state = state.clone();
+        let expected = destination.clone();
+        let remove_id = id.clone();
+        let remove = std::thread::spawn(move || {
+            let request = RpcRequest::new(1, "task.remove", Some(json!({"id":"routed"})));
+            if peer_during_cancel {
+                return dispatch_server_request(&remove_state, &request).unwrap();
+            }
+            let token =
+                begin_legacy_http_mutation(&mut remove_state.lock().unwrap(), &remove_id).unwrap();
+            remove_legacy_http_with_cleanup(
+                &remove_state,
+                &request,
+                token,
+                |task, context, path| {
+                    assert_eq!(
+                        path.map(|(destination, _)| destination),
+                        Some(expected.as_path()),
+                        "cleanup must use the worker binding"
+                    );
+                    assert_eq!(path.unwrap().1, resumable_partial_path(&expected));
+                    cleanup_removed_http(task, context, path)
+                },
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !control.is_cancelled() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let peer = peer_during_cancel.then(|| {
+            let peer = OpenResponse::new();
+            let mut locked = state.lock().unwrap();
+            locked
+                .core
+                .create_task(
+                    "peer",
+                    DownloadSource::new(&peer.url),
+                    Destination::new(fixture.root.join("peer-output").to_str().unwrap()),
+                )
+                .unwrap();
+            locked
+                .core
+                .queue_task(&TaskId::from("peer"), Priority::NORMAL)
+                .unwrap();
+            drop(locked);
+            dispatch_available_http_tasks(&state);
+            peer.receiving.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(state.lock().unwrap().core.scheduler.active_len(), 2);
+            peer
+        });
+        let db = rusqlite::Connection::open(fixture.data.join("routing.sqlite")).unwrap();
+        if case == RemovalCase::RejectedDelete {
+            db.execute_batch("CREATE TRIGGER reject_http_remove BEFORE DELETE ON tasks WHEN OLD.id='routed' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+        }
+        body.finish();
+        release.send(()).unwrap();
+        let response = remove.join().unwrap();
+        worker.join().unwrap();
+        if case == RemovalCase::RejectedDelete {
+            let error = response.error.unwrap();
+            assert_eq!(error.code, -32603);
+            assert!(
+                error.message.contains("origin database operation failed"),
+                "{error:?}"
+            );
+            {
+                let locked = state.lock().unwrap();
+                let row = locked.core.repository.get(&id).unwrap().unwrap();
+                assert_eq!(row.state, TaskState::Failed);
+                assert!(row.last_error.unwrap().contains("retry task.remove"));
+                assert_eq!(locked.core.scheduler.active_len(), 1);
+                assert_eq!(locked.active_http.len(), 1);
+                assert!(
+                    locked.stopped_http.contains_key(&id) && locked.worker_leases.contains_key(&id)
+                );
+            }
+            db.execute_batch("DROP TRIGGER reject_http_remove").unwrap();
+            let retry = dispatch_server_request(
+                &state,
+                &RpcRequest::new(3, "task.remove", Some(json!({"id":"routed"}))),
+            )
+            .unwrap();
+            assert_eq!(retry.result, Some(json!(true)), "{retry:?}");
+        } else {
+            assert_eq!(response.result, Some(json!(true)), "{response:?}");
+        }
+        assert!(!partial.exists() && !metadata.exists());
+        assert_eq!(fs::read(&other_partial).unwrap(), b"neighbor partial");
+        assert_eq!(fs::read(&other_metadata).unwrap(), b"neighbor metadata");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"neighbor final");
+        {
+            let locked = state.lock().unwrap();
+            assert!(locked.core.repository.get(&id).unwrap().is_none());
+            assert_eq!(
+                locked.core.scheduler.active_len(),
+                usize::from(peer_during_cancel)
+            );
+            assert_eq!(locked.active_http.len(), usize::from(peer_during_cancel));
+            if peer_during_cancel {
+                assert_eq!(
+                    locked.core.tasks.get(&TaskId::from("peer")).unwrap().state,
+                    TaskState::Downloading
+                );
+            }
+        }
+        if let Some(peer) = peer {
+            peer.finish();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.lock().unwrap().active_http.is_empty() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                fs::read(fixture.root.join("peer-output")).unwrap(),
+                b"partdone"
+            );
+            assert_eq!(state.lock().unwrap().core.scheduler.active_len(), 0);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn active_remove_uses_claimed_paths_after_parent_alias_changes() {
+        active_remove_case(RemovalCase::RedirectedParent);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn active_remove_keeps_lease_when_disjoint_peer_starts_during_cancel() {
+        active_remove_case(RemovalCase::ConcurrentPeer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_remove_rejected_delete_settles_slot_and_retains_binding_for_retry() {
+        active_remove_case(RemovalCase::RejectedDelete);
+    }
     #[test]
     fn cancelled_factory_start_failure_does_not_retry() {
         let fixture = RecoveryFixture::new();

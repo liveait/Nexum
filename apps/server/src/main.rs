@@ -148,6 +148,9 @@ struct ServerState {
     _data_dir_lock: File,
     data_dir: PathBuf,
     active_http: HashMap<TaskId, HttpTransfer>,
+    // A stopped worker retains its original cleanup binding until removal
+    // commits. Its scheduler slot is settled independently on rejection.
+    stopped_http: HashMap<TaskId, HttpTransfer>,
     reconcile_completion: CompletionReconciler,
     pending_completions: HashSet<TaskId>,
     events: EventHub,
@@ -673,7 +676,19 @@ fn run_http_transfer(state: Arc<Mutex<ServerState>>, transfer: HttpTransfer) {
     };
 
     completion.finish(outcome);
-    if dispatch_next {
+    let mut released_capacity = false;
+    if transfer.remove_requested.load(Ordering::Acquire) {
+        let mut locked = state.lock().unwrap();
+        // The remove RPC settles post-stop errors. If its wait timed out
+        // first, the completing worker owns this remaining settlement.
+        if !locked.namespace.mutation_busy(&transfer.id) {
+            match settle_stopped_http(&mut locked, &transfer, "removal wait ended") {
+                Ok(released) => released_capacity = released,
+                Err(error) => eprintln!("task {}: {}", transfer.id, error.message),
+            }
+        }
+    }
+    if dispatch_next || released_capacity {
         dispatch_available_http_tasks(&state);
     }
 }
@@ -885,7 +900,9 @@ fn complete_http_transfer(
         locked.pending_completions.remove(id);
     }
     locked.active_http.remove(id);
-    if let Some(lease) = locked.worker_leases.remove(id) {
+    if transfer.remove_requested.load(Ordering::Acquire) {
+        locked.stopped_http.insert(id.clone(), transfer.clone());
+    } else if let Some(lease) = locked.worker_leases.remove(id) {
         locked.namespace.release_http(lease);
     }
     (outcome, dispatch_next)
@@ -952,11 +969,22 @@ fn probe_http_paths(
     context: &CompletionContext,
     snapshot: &FtpProtectionSnapshot,
 ) -> Result<HttpNamespaceProbe, NamespaceConflict> {
-    let entries = destination
-        .map(|path| {
-            let partial = resumable_partial_path(path);
-            let metadata = nexum_core::nexum_engine::resumable_metadata_path(&partial);
-            vec![path.to_owned(), partial, metadata]
+    let partial = destination.map(resumable_partial_path);
+    probe_bound_http_paths(destination.zip(partial.as_deref()), context, snapshot)
+}
+
+fn probe_bound_http_paths(
+    paths: Option<(&Path, &Path)>,
+    context: &CompletionContext,
+    snapshot: &FtpProtectionSnapshot,
+) -> Result<HttpNamespaceProbe, NamespaceConflict> {
+    let entries = paths
+        .map(|(destination, partial)| {
+            vec![
+                destination.to_owned(),
+                partial.to_owned(),
+                nexum_core::nexum_engine::resumable_metadata_path(partial),
+            ]
         })
         .unwrap_or_default();
     HttpNamespaceProbe::probe(&entries, Some(&completion_receipt_path(context)), snapshot)
@@ -1038,6 +1066,7 @@ fn claim_next_http_transfer(
                     !skipped.contains(id)
                         && !locked.namespace.mutation_busy(id)
                         && !locked.active_http.contains_key(id)
+                        && !locked.stopped_http.contains_key(id)
                 })
                 .cloned()
             else {
@@ -1471,7 +1500,7 @@ fn resume_active_http_task(
 fn cleanup_removed_http(
     task: &nexum_core::nexum_task::DownloadTask,
     context: &CompletionContext,
-    destination: Option<&Path>,
+    paths: Option<(&Path, &Path)>,
 ) -> Result<(), EngineError> {
     let has_receipt = match std::fs::symlink_metadata(completion_receipt_path(context)) {
         Ok(_) => true,
@@ -1483,19 +1512,19 @@ fn cleanup_removed_http(
         }
     };
     if has_receipt {
-        if let Some(destination) = destination {
+        if let Some((destination, partial)) = paths {
             cleanup_completion_partial(
                 context,
                 task.source.as_str(),
                 destination.to_str().expect("normalized UTF-8 destination"),
-                resumable_partial_path(destination),
+                partial,
             )?;
         }
         clear_completion(context)
     } else {
         clear_completion(context)?;
-        if let Some(destination) = destination {
-            remove_resumable_files(resumable_partial_path(destination));
+        if let Some((_, partial)) = paths {
+            remove_resumable_files(partial);
         }
         Ok(())
     }
@@ -1516,11 +1545,11 @@ fn remove_legacy_http_with_cleanup(
     cleanup: impl FnOnce(
         &nexum_core::nexum_task::DownloadTask,
         &CompletionContext,
-        Option<&Path>,
+        Option<(&Path, &Path)>,
     ) -> Result<(), EngineError>,
 ) -> Option<RpcResponse> {
     let id = &mutation.id;
-    let (task, active, data, snapshot, mut inherited) = {
+    let (task, active, data, mut lease) = {
         let mut locked = state.lock().expect("server state mutex poisoned");
         let task = locked
             .core
@@ -1528,7 +1557,11 @@ fn remove_legacy_http_with_cleanup(
             .get(id)
             .expect("remove captured a live task")
             .clone();
-        let active = locked.active_http.get(id).cloned();
+        let active = locked
+            .active_http
+            .get(id)
+            .or_else(|| locked.stopped_http.get(id))
+            .cloned();
         if let Some(active) = &active {
             active.remove_requested.store(true, Ordering::Release);
         }
@@ -1536,10 +1569,10 @@ fn remove_legacy_http_with_cleanup(
             task,
             active,
             locked.data_dir.clone(),
-            locked.namespace.protection_snapshot(),
             locked.worker_leases.remove(id),
         )
     };
+    let deadline = Instant::now() + HTTP_CONTROL_WAIT_TIMEOUT;
     let result = (|| {
         if let Some(active) = &active {
             active.control.cancel();
@@ -1549,63 +1582,147 @@ fn remove_legacy_http_with_cleanup(
                 ));
             }
         }
-        let context = CompletionContext::new(id.clone(), &data);
-        // A forbidden destination (including Server data) has no admitted
-        // download paths. Removal can still clean its own private receipt.
-        let destination = match resolve_download_path(task.destination.as_str(), &data, true) {
-            Ok(path) => Some(path),
-            Err(_) if snapshot.is_empty() => None,
-            Err(e) => {
-                return Err(namespace_error(NamespaceConflict::Unavailable(
-                    e.to_string(),
-                )));
+        let context = active
+            .as_ref()
+            .map(|t| t.completion_context.clone())
+            .unwrap_or_else(|| CompletionContext::new(id.clone(), &data));
+        let snapshot = state.lock().unwrap().namespace.protection_snapshot();
+        let paths = if let Some(active) = &active {
+            Some((active.destination_path.clone(), active.partial_path.clone()))
+        } else {
+            match resolve_download_path(task.destination.as_str(), &data, true) {
+                Ok(path) => {
+                    let partial = resumable_partial_path(&path);
+                    Some((path, partial))
+                }
+                Err(_) if snapshot.is_empty() => None,
+                Err(e) => {
+                    return Err(namespace_error(NamespaceConflict::Unavailable(
+                        e.to_string(),
+                    )));
+                }
             }
         };
-        let probe = probe_http_paths(destination.as_deref(), &context, &snapshot)
-            .map_err(namespace_error)?;
-        let lease = {
+        let mut snapshot = snapshot;
+        let paths = paths
+            .as_ref()
+            .map(|(destination, partial)| (destination.as_path(), partial.as_path()));
+        loop {
+            if let Some(owned) = &lease {
+                snapshot
+                    .verify_http_parents(owned)
+                    .map_err(namespace_error)?;
+            }
+            let probe =
+                probe_bound_http_paths(paths, &context, &snapshot).map_err(namespace_error)?;
             let mut locked = state.lock().expect("server state mutex poisoned");
-            if let Some(inherited) = inherited.take() {
-                locked.namespace.release_http(inherited);
+            let admission = match &lease {
+                Some(owned) => locked.namespace.revalidate_http(owned, &probe),
+                None => locked
+                    .namespace
+                    .reserve_http(&probe)
+                    .map(|fresh| lease = Some(fresh)),
+            };
+            match admission {
+                Err(NamespaceConflict::ProtectionChanged)
+                    if active.is_some() && Instant::now() < deadline =>
+                {
+                    // Retain this incarnation and lease while observing owners
+                    // admitted since the last probe. Never resolve the input again.
+                    snapshot = locked.namespace.protection_snapshot();
+                    continue;
+                }
+                other => other.map_err(namespace_error)?,
             }
-            let lease = locked
-                .namespace
-                .reserve_http(&probe)
-                .map_err(namespace_error)?;
-            if let Err(error) = locked.core.remove_task(id) {
-                locked.namespace.release_http(lease);
-                return Err(RpcErrorObject::internal_error(format!("{error:?}")));
-            }
+            locked
+                .core
+                .remove_task(id)
+                .map_err(|error| RpcErrorObject::internal_error(format!("{error:?}")))?;
+            locked.stopped_http.remove(id);
             locked.pending_completions.remove(id);
             locked.completed_cleanup.remove(id);
             locked.queued_namespace_errors.remove(id);
             refresh_http_bandwidth(&locked);
-            lease
-        };
-        let result = cleanup(&task, &context, destination.as_deref()).map_err(|error| {
+            break;
+        }
+        cleanup(&task, &context, paths).map_err(|error| {
             RpcErrorObject::internal_error(format!(
                 "task removed, but completion cleanup failed: {error}"
             ))
-        });
-        state.lock().unwrap().namespace.release_http(lease);
-        result
+        })
     })();
-    {
-        let mut locked = state.lock().unwrap();
-        if let Some(inherited) = inherited {
-            if locked.active_http.contains_key(id) {
-                locked.worker_leases.insert(id.clone(), inherited);
-            } else {
-                locked.namespace.release_http(inherited);
-            }
+    let mut locked = state.lock().unwrap();
+    if let Some(owned) = lease {
+        if active.is_some() && locked.core.tasks.get(id).is_some() {
+            // A timeout or a rejected write retains the captured paths and
+            // exclusive owner for the same task's removal retry.
+            locked.worker_leases.insert(id.clone(), owned);
+        } else {
+            locked.namespace.release_http(owned);
         }
-        finish_legacy_http_mutation(&mut locked, mutation);
     }
+    finish_legacy_http_mutation(&mut locked, mutation);
+    let result = match (&active, &result) {
+        (Some(active), Err(error)) if active.completion.outcome.lock().unwrap().is_some() => {
+            settle_stopped_http(&mut locked, active, &error.message).and(result)
+        }
+        _ => result,
+    };
+    drop(locked);
     dispatch_available_http_tasks(state);
     match result {
         Ok(()) => reply_bool(request, true),
         Err(error) => reply_error(request, error),
     }
+}
+
+// Only the original removal registration can settle a stopped worker. Keep
+// its paths and lease available for retry, including on storage rejection.
+fn settle_stopped_http(
+    state: &mut ServerState,
+    transfer: &HttpTransfer,
+    reason: &str,
+) -> Result<bool, RpcErrorObject> {
+    use nexum_core::nexum_storage::TaskRepository;
+    let id = &transfer.id;
+    if state
+        .stopped_http
+        .get(id)
+        .is_none_or(|a| !Arc::ptr_eq(&a.completion, &transfer.completion))
+    {
+        return Ok(false);
+    }
+    let diagnostic = format!("HTTP worker stopped during removal: {reason}; retry task.remove");
+    match state.core.tasks.get(id).map(|task| task.state) {
+        Some(TaskState::Downloading) => state
+            .core
+            .fail_task_without_retry(id, &diagnostic)
+            .map_err(|e| {
+                RpcErrorObject::internal_error(format!(
+                    "{diagnostic}; could not save failure: {e:?}"
+                ))
+            })?,
+        Some(TaskState::Paused) => {
+            let mut tasks = state.core.tasks.clone();
+            tasks
+                .fail_parked_recovery(id)
+                .and_then(|()| tasks.set_error(id, Some(diagnostic.clone())).map(|_| ()))
+                .map_err(|e| RpcErrorObject::internal_error(format!("{diagnostic}; {e}")))?;
+            state
+                .core
+                .repository
+                .update(tasks.get(id).expect("parked HTTP task").clone().into())
+                .map_err(|e| {
+                    RpcErrorObject::internal_error(format!(
+                        "{diagnostic}; could not save failure: {e}"
+                    ))
+                })?;
+            state.core.tasks = tasks;
+        }
+        _ => return Ok(false),
+    }
+    refresh_http_bandwidth(state);
+    Ok(true)
 }
 
 // Orphan receipt cleanup, including the gap after deleting the old database
@@ -1850,7 +1967,13 @@ fn dispatch_transport_request(
         if matches!(request.method.as_str(), "task.queue" | "task.resume")
             && let Some(id) = request_task_id(request)
         {
-            if locked.namespace.mutation_busy(&id) {
+            if locked.namespace.mutation_busy(&id)
+                || locked.stopped_http.contains_key(&id)
+                || locked
+                    .active_http
+                    .get(&id)
+                    .is_some_and(|t| t.remove_requested.load(Ordering::Acquire))
+            {
                 return reply_error(request, namespace_error(NamespaceConflict::Busy));
             }
             match locked.core.repository.active_origin(&id) {
@@ -2909,6 +3032,7 @@ fn main() -> io::Result<()> {
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
         active_http: HashMap::new(),
+        stopped_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,
         events: EventHub::default(),
         authentication,

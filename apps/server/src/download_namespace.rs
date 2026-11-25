@@ -52,6 +52,25 @@ pub(super) struct FtpProtectionSnapshot {
 }
 
 impl FtpProtectionSnapshot {
+    pub(super) fn verify_http_parents(
+        &self,
+        lease: &HttpNamespaceLease,
+    ) -> Result<(), NamespaceConflict> {
+        let (_, entries) = self
+            .occupied
+            .iter()
+            .find(|(owner, _)| *owner == lease.0)
+            .ok_or(NamespaceConflict::Busy)?;
+        for parent in entries.iter().filter_map(|entry| entry.parent.as_ref()) {
+            if FtpNamespaceIdentity::of_directory(&open_parent(&parent.path)?)
+                .map_err(unavailable)?
+                != parent.identity
+            {
+                return Err(unavailable("owned HTTP parent identity changed"));
+            }
+        }
+        Ok(())
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.catalog.is_empty()
     }
@@ -66,6 +85,7 @@ fn open_parent(path: &Path) -> Result<File, NamespaceConflict> {
 
 #[derive(Clone)]
 struct Parent {
+    path: PathBuf,
     _handle: Arc<File>,
     identity: FtpNamespaceIdentity,
 }
@@ -104,6 +124,7 @@ impl Entry {
             let identity = FtpNamespaceIdentity::of_directory(&handle).map_err(unavailable)?;
             Some(Parent {
                 _handle: handle,
+                path: existing.to_owned(),
                 identity,
             })
         } else {
@@ -341,13 +362,23 @@ impl DownloadNamespace {
         &mut self,
         probe: &HttpNamespaceProbe,
     ) -> Result<HttpNamespaceLease, NamespaceConflict> {
+        self.check_http(probe, None)?;
+        let owner = self.owner();
+        self.http.insert(owner, Arc::from(probe.entries.clone()));
+        Ok(HttpNamespaceLease(owner))
+    }
+    fn check_http(
+        &self,
+        probe: &HttpNamespaceProbe,
+        owned: Option<u64>,
+    ) -> Result<(), NamespaceConflict> {
         if probe.version != self.version || !Arc::ptr_eq(&self.catalog, &probe.catalog) {
             return Err(NamespaceConflict::ProtectionChanged);
         }
         if probe
             .colliding_owners
             .iter()
-            .any(|owner| self.http.contains_key(owner))
+            .any(|owner| Some(*owner) != owned && self.http.contains_key(owner))
         {
             return Err(NamespaceConflict::Busy);
         }
@@ -369,8 +400,9 @@ impl DownloadNamespace {
             }
             if self
                 .http
-                .values()
-                .flat_map(|entries| entries.iter())
+                .iter()
+                .filter(|(owner, _)| Some(**owner) != owned)
+                .flat_map(|(_, entries)| entries.iter())
                 .any(|occupied| entry.collides(occupied))
             {
                 return Err(NamespaceConflict::Busy);
@@ -381,9 +413,29 @@ impl DownloadNamespace {
         if self.http.keys().any(|owner| *owner > probe.last_owner) {
             return Err(NamespaceConflict::ProtectionChanged);
         }
-        let owner = self.owner();
-        self.http.insert(owner, Arc::from(probe.entries.clone()));
-        Ok(HttpNamespaceLease(owner))
+        Ok(())
+    }
+
+    pub(super) fn revalidate_http(
+        &mut self,
+        lease: &HttpNamespaceLease,
+        probe: &HttpNamespaceProbe,
+    ) -> Result<(), NamespaceConflict> {
+        let original = self.http.get(&lease.0).ok_or(NamespaceConflict::Busy)?;
+        let writes = |entry: &&Entry| !entry.shared_directory;
+        if !original.iter().filter(writes).map(|e| &e.path).eq(probe
+            .entries
+            .iter()
+            .filter(writes)
+            .map(|e| &e.path))
+        {
+            return Err(unavailable(
+                "HTTP cleanup targets differ from the original lease",
+            ));
+        }
+        self.check_http(probe, Some(lease.0))?;
+        self.http.insert(lease.0, Arc::from(probe.entries.clone()));
+        Ok(())
     }
     pub(super) fn release_http(&mut self, lease: HttpNamespaceLease) {
         if self.http.remove(&lease.0).is_some() {
@@ -562,32 +614,45 @@ mod tests {
     #[test]
     fn absent_http_names_reserve_filesystem_aliases_and_allow_disjoint_writers() {
         let root = Root::new();
-        let mut collisions = Vec::new();
+        let mut misses = Vec::new();
         for (first, second) in [
             ("Ascii", "ascii"),
             ("Café", "Cafe\u{301}"),
             ("École", "école"),
         ] {
-            let left = root.0.join(first);
-            let right = root.0.join(second);
-            fs::write(&left, b"equivalence probe").unwrap();
-            let equivalent = fs::read(&right).is_ok_and(|bytes| bytes == b"equivalence probe");
-            fs::remove_file(&left).unwrap();
-            if !equivalent {
-                continue;
-            } // Case-sensitive volumes differ for some pairs.
-            let mut namespace = DownloadNamespace::new(Default::default());
-            for (a, b) in [
-                (left.clone(), right.clone()),
-                (left.join("sub/output"), right.join("SUB/OUTPUT")),
-            ] {
-                let snapshot = namespace.protection_snapshot();
-                let a = HttpNamespaceProbe::probe(&[a], None, &snapshot).unwrap();
-                let b = HttpNamespaceProbe::probe(&[b], None, &snapshot).unwrap();
-                let lease = namespace.reserve_http(&a).unwrap();
-                if let Ok(missed) = namespace.reserve_http(&b) {
-                    collisions.push((first, second));
-                    namespace.release_http(missed);
+            for nested in [false, true] {
+                let left = root.0.join(first);
+                let right = root.0.join(second);
+                let (a, b) = if nested {
+                    fs::create_dir_all(left.join("sub")).unwrap();
+                    (left.join("sub/output"), right.join("SUB/OUTPUT"))
+                } else {
+                    (left.clone(), right)
+                };
+                fs::write(&a, b"equivalence probe").unwrap();
+                let equivalent = fs::read(&b).is_ok_and(|data| data == b"equivalence probe");
+                if nested {
+                    fs::remove_dir_all(&left).unwrap();
+                } else {
+                    fs::remove_file(&a).unwrap();
+                }
+                if !equivalent {
+                    continue;
+                }
+                let mut namespace = DownloadNamespace::new(Default::default());
+                let initial =
+                    HttpNamespaceProbe::probe(&[a], None, &namespace.protection_snapshot())
+                        .unwrap();
+                let lease = namespace.reserve_http(&initial).unwrap();
+                let current = namespace.protection_snapshot();
+                let alias = HttpNamespaceProbe::probe(&[b], None, &current).unwrap();
+                match namespace.reserve_http(&alias) {
+                    Err(NamespaceConflict::Busy) => {}
+                    Err(error) => misses.push((first, second, nested, error.to_string())),
+                    Ok(missed) => {
+                        misses.push((first, second, nested, "admitted".into()));
+                        namespace.release_http(missed);
+                    }
                 }
                 let distinct = HttpNamespaceProbe::probe(
                     &[root.0.join("other")],
@@ -601,8 +666,8 @@ mod tests {
             }
         }
         assert!(
-            collisions.is_empty(),
-            "admitted filesystem-equivalent names {collisions:?}"
+            misses.is_empty(),
+            "filesystem-equivalent names must return Busy: {misses:?}"
         );
     }
 
@@ -672,6 +737,7 @@ mod tests {
             completed_cleanup: opened.completed_cleanup,
             pending_completions: opened.pending_completions,
             active_http: HashMap::new(),
+            stopped_http: HashMap::new(),
             worker_leases: HashMap::new(),
             queued_namespace_errors: HashMap::new(),
             reconcile_completion: reconcile_http_transfer,

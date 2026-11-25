@@ -307,6 +307,9 @@ impl Coordinator {
                         Ok(m) => m,
                         Err(e) => return reply_error(request, e),
                     };
+                    if let Some(active) = locked.active_http.get(id) {
+                        active.remove_requested.store(true, Ordering::Release);
+                    }
                     drop(locked);
                     return remove_active_http_task(state, request, mutation);
                 }

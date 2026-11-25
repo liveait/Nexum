@@ -218,6 +218,7 @@ pub(super) fn run_with(
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
         active_http: HashMap::new(),
+        stopped_http: HashMap::new(),
         reconcile_completion,
         events: EventHub::default(),
         authentication,

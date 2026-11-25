@@ -102,6 +102,7 @@ impl Fixture {
             _data_dir_lock: lock_data_dir(&root).unwrap(),
             data_dir: root.clone(),
             active_http: HashMap::new(),
+            stopped_http: HashMap::new(),
             reconcile_completion: reconcile_http_transfer,
             events: EventHub::default(),
             authentication: AuthenticationConfig {
