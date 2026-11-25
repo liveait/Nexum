@@ -652,17 +652,7 @@ fn run_http_transfer(state: Arc<Mutex<ServerState>>, transfer: HttpTransfer) {
     // Every source uses the session's validated resume and completion-receipt
     // path. Segment execution must satisfy the same safety and control
     // invariants before the server can enable it (see M4 in the plan).
-    let (outcome, dispatch_next) = if !transfer.recovery_only
-        && let Err(error) =
-            std::fs::create_dir_all(transfer.destination_path.parent().expect("download parent"))
-    {
-        complete_http_transfer(
-            &state,
-            &transfer,
-            false,
-            Err(EngineError::Failed(error.to_string())),
-        )
-    } else if transfer.recovery_only {
+    let (outcome, dispatch_next) = if transfer.recovery_only {
         // Copy the dependency while holding the lock, then release it before
         // any file reads, hashing or cooperative pause/cancellation waits.
         let reconcile = state
@@ -1054,6 +1044,13 @@ fn record_queued_http_diagnostic(
 fn claim_next_http_transfer(
     state: &Arc<Mutex<ServerState>>,
 ) -> Result<Option<HttpTransfer>, RpcErrorObject> {
+    claim_http_with_parent_creation(state, |parent| std::fs::create_dir_all(parent))
+}
+
+fn claim_http_with_parent_creation(
+    state: &Arc<Mutex<ServerState>>,
+    create_parent: impl Fn(&Path) -> io::Result<()>,
+) -> Result<Option<HttpTransfer>, RpcErrorObject> {
     let mut skipped = HashSet::new();
     let mut blocked = None;
     loop {
@@ -1115,6 +1112,18 @@ fn claim_next_http_transfer(
         let context = CompletionContext::new(id.clone(), &data);
         let observation = observe_http_receipt(&task.clone().into(), &data);
         let recovery_only = pending || !matches!(observation, HttpReceiptObservation::Absent);
+        let session_factory = if recovery_only {
+            None
+        } else {
+            let mut locked = state.lock().expect("server state mutex poisoned");
+            match locked.core.engines.session_factory_for_protocol(protocol) {
+                Ok(factory) => Some(factory),
+                Err(error) => {
+                    finish_legacy_http_mutation(&mut locked, mutation);
+                    return Err(RpcErrorObject::internal_error(error.to_string()));
+                }
+            }
+        };
         let outcome = (|| {
             if let HttpReceiptObservation::ObservedInvalid(error) = observation {
                 return Err(NamespaceConflict::Unavailable(format!(
@@ -1166,34 +1175,60 @@ fn claim_next_http_transfer(
             .to_owned();
         let partial_path = resumable_partial_path(&destination_path);
         let source = task.source.as_str().to_owned();
-        let progress = if recovery_only {
-            None
+        // The incarnation gate and initial namespace lease retain the physical
+        // creation point while mkdir and inspection run outside ServerState.
+        let initialized = if recovery_only {
+            Ok(None)
         } else {
+            let current = state.lock().unwrap().namespace.protection_snapshot();
+            (|| {
+                current.verify_http_parents(&lease)?;
+                create_parent(destination_path.parent().expect("download parent"))
+                    .map_err(|error| NamespaceConflict::Unavailable(error.to_string()))?;
+                current.verify_http_parents(&lease)?;
+                let probe = probe_http_paths(Some(&destination_path), &context, &current)?;
+                probe.require_actual_parent(&destination_path)?;
+                Ok(Some(probe))
+            })()
+        };
+        let progress = if !recovery_only && initialized.is_ok() {
             resumable_partial_progress(&source, &destination, &partial_path)
                 .ok()
                 .flatten()
+        } else {
+            None
         };
         let mut locked = state.lock().expect("server state mutex poisoned");
+        let admission = initialized.and_then(|probe| match probe {
+            Some(probe) => locked.namespace.revalidate_http(&lease, &probe),
+            None => Ok(()),
+        });
+        if let Err(error) = admission {
+            // Nothing has consumed a slot or opened staging. Retain the queue
+            // row, release this incarnation and lease, and report the reason.
+            locked.namespace.release_http(lease);
+            finish_legacy_http_mutation(&mut locked, mutation);
+            if matches!(error, NamespaceConflict::ProtectionChanged) {
+                skipped.remove(&id);
+                continue;
+            }
+            locked
+                .queued_namespace_errors
+                .insert(id.clone(), error.to_string());
+            record_queued_http_diagnostic(&mut locked.core, &id, &error)?;
+            blocked = Some(namespace_error(error));
+            continue;
+        }
         let selected = (|| {
-            if locked
-                .core
-                .tasks
-                .get(&id)
-                .is_none_or(|t| t.state != TaskState::Queued)
+            if !locked.namespace.owns_mutation(&mutation)
+                || locked.core.tasks.get(&id).is_none_or(|current| {
+                    current.state != TaskState::Queued
+                        || current.source != task.source
+                        || current.destination != task.destination
+                })
             {
                 return Ok(None);
             }
-            let session_factory = if recovery_only {
-                None
-            } else {
-                Some(
-                    locked
-                        .core
-                        .engines
-                        .session_factory_for_protocol(protocol)
-                        .map_err(|e| RpcErrorObject::internal_error(e.to_string()))?,
-                )
-            };
             if !locked
                 .core
                 .claim_queued(&id)
@@ -1964,6 +1999,12 @@ fn dispatch_transport_request(
     }
     let response = {
         let mut locked = state.lock().expect("server state mutex poisoned");
+        if request.method == "task.pause"
+            && let Some(id) = request_task_id(request)
+            && locked.namespace.mutation_busy(&id)
+        {
+            return reply_error(request, namespace_error(NamespaceConflict::Busy));
+        }
         if matches!(request.method.as_str(), "task.queue" | "task.resume")
             && let Some(id) = request_task_id(request)
         {

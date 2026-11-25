@@ -216,6 +216,22 @@ pub(super) struct HttpNamespaceProbe {
     version: u64,
 }
 impl HttpNamespaceProbe {
+    /// The nearest existing creation point is sufficient to authorize mkdir.
+    /// A fresh worker needs the immediate directory before it may open staging.
+    pub(super) fn require_actual_parent(&self, target: &Path) -> Result<(), NamespaceConflict> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.path == target && entry.relative.components().count() == 1)
+        {
+            Ok(())
+        } else {
+            Err(unavailable(
+                "HTTP output parent disappeared during initialization",
+            ))
+        }
+    }
+
     pub(super) fn probe(
         download_entries: &[PathBuf],
         private_receipt: Option<&Path>,
@@ -423,12 +439,21 @@ impl DownloadNamespace {
     ) -> Result<(), NamespaceConflict> {
         let original = self.http.get(&lease.0).ok_or(NamespaceConflict::Busy)?;
         let writes = |entry: &&Entry| !entry.shared_directory;
-        if !original.iter().filter(writes).map(|e| &e.path).eq(probe
-            .entries
-            .iter()
-            .filter(writes)
-            .map(|e| &e.path))
-        {
+        let mut observed = probe.entries.iter().filter(writes);
+        for prior in original.iter().filter(writes) {
+            let Some(current) = observed.next().filter(|current| current.path == prior.path) else {
+                return Err(unavailable(
+                    "HTTP cleanup targets differ from the original lease",
+                ));
+            };
+            // A creation-point reservation may narrow to a newly created child.
+            // Once the immediate parent is bound, its physical identity is immutable.
+            if prior.relative.components().count() == 1 && prior.parent_id() != current.parent_id()
+            {
+                return Err(unavailable("owned HTTP parent identity changed"));
+            }
+        }
+        if observed.next().is_some() {
             return Err(unavailable(
                 "HTTP cleanup targets differ from the original lease",
             ));
@@ -462,8 +487,11 @@ impl DownloadNamespace {
             owner,
         })
     }
+    pub(super) fn owns_mutation(&self, mutation: &LegacyHttpMutation) -> bool {
+        self.mutations.get(&mutation.id) == Some(&mutation.owner)
+    }
     pub(super) fn finish_mutation(&mut self, mutation: LegacyHttpMutation) {
-        if self.mutations.get(&mutation.id) == Some(&mutation.owner) {
+        if self.owns_mutation(&mutation) {
             self.mutations.remove(&mutation.id);
         }
     }

@@ -1216,24 +1216,136 @@ mod session_routing {
         }
     }
 
+    #[test]
+    fn fresh_parent_initialization_fences_controls_and_unwinds_a_failed_creation() {
+        let fixture = RecoveryFixture::new();
+        let body = OpenResponse::new();
+        let mut state = routing_state(&fixture, &body.url, 0);
+        let id = TaskId::from("routed");
+        state.core.remove_task(&id).unwrap();
+        let parent = fixture.root.join("missing/nested");
+        let output = parent.join("file");
+        state
+            .core
+            .create_task(
+                "routed",
+                DownloadSource::new(&body.url),
+                Destination::new(output.to_str().unwrap()),
+            )
+            .unwrap();
+        state.core.queue_task(&id, Priority::NORMAL).unwrap();
+        let shared = Arc::new(Mutex::new(state));
+        let (entered, inside) = mpsc::sync_channel(1);
+        let (release, go) = mpsc::sync_channel(1);
+        let claimant = shared.clone();
+        let expected = parent.clone();
+        let blocked = std::thread::spawn(move || {
+            claim_http_with_parent_creation(&claimant, |path| {
+                assert_eq!(path, expected);
+                entered.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "test directory creation denied",
+                ))
+            })
+        });
+        inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = |method| RpcRequest::new(1, method, Some(json!({"id":"routed"})));
+        assert_eq!(
+            dispatch_server_request(&shared, &request("task.get"))
+                .unwrap()
+                .result
+                .unwrap()["state"],
+            "Queued"
+        );
+        for method in ["task.pause", "task.remove", "task.queue"] {
+            assert!(
+                dispatch_server_request(&shared, &request(method))
+                    .unwrap()
+                    .error
+                    .unwrap()
+                    .message
+                    .contains("busy")
+            );
+        }
+        {
+            let state = shared.lock().unwrap();
+            assert!(state.active_http.is_empty() && state.worker_leases.is_empty());
+            assert_eq!(state.core.scheduler.active_len(), 0);
+            assert!(state.namespace.mutation_busy(&id) && !state.namespace.http_idle());
+        }
+        release.send(()).unwrap();
+        let Err(error) = blocked.join().unwrap() else {
+            panic!("initialization should fail")
+        };
+        assert!(error.message.contains("test directory creation denied"));
+        {
+            let state = shared.lock().unwrap();
+            assert!(state.namespace.http_idle() && !state.namespace.mutation_busy(&id));
+            let row = state.core.repository.get(&id).unwrap().unwrap();
+            assert_eq!(row.state, TaskState::Queued);
+            assert!(
+                row.last_error
+                    .unwrap()
+                    .contains("test directory creation denied")
+            );
+            assert_eq!(state.core.scheduler.active_len(), 0);
+        }
+        assert!(!parent.exists());
+        assert!(matches!(
+            body.receiving.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let transfer = claim_next_http_transfer(&shared).unwrap().unwrap();
+        let worker_state = shared.clone();
+        let worker = std::thread::spawn(move || run_http_transfer(worker_state, transfer));
+        body.receiving.recv_timeout(Duration::from_secs(5)).unwrap();
+        body.finish();
+        worker.join().unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"partdone");
+        let state = shared.lock().unwrap();
+        assert_eq!(
+            state.core.repository.get(&id).unwrap().unwrap().state,
+            TaskState::Completed
+        );
+        assert!(state.namespace.http_idle());
+        assert_eq!(state.core.scheduler.active_len(), 0);
+    }
+
     #[cfg(unix)]
     #[derive(Clone, Copy, PartialEq)]
     enum RemovalCase {
         RedirectedParent,
         ConcurrentPeer,
         RejectedDelete,
+        #[cfg(target_os = "macos")]
+        ReplacedCreatedParent,
     }
     #[cfg(unix)]
     fn active_remove_case(case: RemovalCase) {
         let peer_during_cancel = case != RemovalCase::RedirectedParent;
         use std::fs;
         let fixture = RecoveryFixture::new();
-        let owner_dir = fixture.root.join("owner");
+        #[cfg(target_os = "macos")]
+        let created = case == RemovalCase::ReplacedCreatedParent;
+        #[cfg(not(target_os = "macos"))]
+        let created = false;
+        let owner_dir = fixture
+            .root
+            .join(if created { "missing/nested" } else { "owner" });
         let neighbor_dir = fixture.root.join("neighbor");
         let alias = fixture.root.join("selected");
-        fs::create_dir(&owner_dir).unwrap();
+        if !created {
+            fs::create_dir(&owner_dir).unwrap();
+        }
         fs::create_dir(&neighbor_dir).unwrap();
-        std::os::unix::fs::symlink(&owner_dir, &alias).unwrap();
+        let input = if created {
+            owner_dir.join("output")
+        } else {
+            std::os::unix::fs::symlink(&owner_dir, &alias).unwrap();
+            alias.join("output")
+        };
         let destination = owner_dir.join("output");
         let partial = resumable_partial_path(&destination);
         let metadata = nexum_core::nexum_engine::resumable_metadata_path(&partial);
@@ -1256,7 +1368,7 @@ mod session_routing {
             .create_task(
                 "routed",
                 DownloadSource::new(&body.url),
-                Destination::new(alias.join("output").to_str().unwrap()),
+                Destination::new(input.to_str().unwrap()),
             )
             .unwrap();
         state.core.queue_task(&id, Priority::NORMAL).unwrap();
@@ -1288,6 +1400,101 @@ mod session_routing {
         while fs::metadata(&partial).is_err() || !metadata.is_file() {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
+        }
+        #[cfg(target_os = "macos")]
+        if created {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while control
+                .session_progress()
+                .is_none_or(|p| p.downloaded_bytes != 4)
+            {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let original_metadata = fs::read(&metadata).unwrap();
+            let saved = fixture.root.join("saved-owner");
+            fs::rename(&owner_dir, &saved).unwrap();
+            fs::rename(&neighbor_dir, &owner_dir).unwrap();
+            // Check the read-only boundary first. A broken binding fails this
+            // assertion before any removal can touch a replacement entry.
+            {
+                let locked = state.lock().unwrap();
+                let snapshot = locked.namespace.protection_snapshot();
+                let lease = locked.worker_leases.get(&id).unwrap();
+                assert!(
+                    snapshot.verify_http_parents(lease).is_err(),
+                    "a live writer must already hold its actual newly-created parent"
+                );
+            }
+            let remove_state = state.clone();
+            let remove = std::thread::spawn(move || {
+                dispatch_server_request(
+                    &remove_state,
+                    &RpcRequest::new(1, "task.remove", Some(json!({"id":"routed"}))),
+                )
+                .unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !control.is_cancelled() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            body.finish();
+            release.send(()).unwrap();
+            let response = remove.join().unwrap();
+            worker.join().unwrap();
+            assert!(
+                response
+                    .error
+                    .unwrap()
+                    .message
+                    .contains("parent identity changed")
+            );
+            assert_eq!(
+                fs::read(saved.join(partial.file_name().unwrap())).unwrap(),
+                b"part"
+            );
+            assert_eq!(
+                fs::read(saved.join(metadata.file_name().unwrap())).unwrap(),
+                original_metadata
+            );
+            assert_eq!(fs::read(&partial).unwrap(), b"neighbor partial");
+            assert_eq!(fs::read(&metadata).unwrap(), b"neighbor metadata");
+            assert_eq!(fs::read(&destination).unwrap(), b"neighbor final");
+            {
+                let locked = state.lock().unwrap();
+                let row = locked.core.repository.get(&id).unwrap().unwrap();
+                assert_eq!(row.state, TaskState::Failed);
+                assert!(row.last_error.unwrap().contains("parent identity changed"));
+                assert!(locked.active_http.is_empty());
+                assert_eq!(locked.core.scheduler.active_len(), 0);
+                assert!(
+                    locked.stopped_http.contains_key(&id) && locked.worker_leases.contains_key(&id)
+                );
+            }
+            let request = RpcRequest::new(2, "task.remove", Some(json!({"id":"routed"})));
+            assert!(
+                dispatch_server_request(&state, &request)
+                    .unwrap()
+                    .error
+                    .unwrap()
+                    .message
+                    .contains("parent identity changed")
+            );
+            fs::rename(&owner_dir, &neighbor_dir).unwrap();
+            fs::rename(&saved, &owner_dir).unwrap();
+            assert_eq!(
+                dispatch_server_request(&state, &request).unwrap().result,
+                Some(json!(true))
+            );
+            assert!(!partial.exists() && !metadata.exists());
+            assert_eq!(fs::read(other_partial).unwrap(), b"neighbor partial");
+            assert_eq!(fs::read(other_metadata).unwrap(), b"neighbor metadata");
+            assert_eq!(fs::read(sentinel).unwrap(), b"neighbor final");
+            let locked = state.lock().unwrap();
+            assert!(locked.core.repository.get(&id).unwrap().is_none());
+            assert!(locked.namespace.http_idle() && locked.stopped_http.is_empty());
+            return;
         }
         if !peer_during_cancel {
             // The UI input no longer resolves to the claimed owner. Check
@@ -1415,6 +1622,11 @@ mod session_routing {
             );
             assert_eq!(state.lock().unwrap().core.scheduler.active_len(), 0);
         }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn active_remove_refuses_replacement_of_worker_created_parent() {
+        active_remove_case(RemovalCase::ReplacedCreatedParent);
     }
     #[cfg(unix)]
     #[test]
