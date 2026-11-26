@@ -2,8 +2,8 @@
 
 use super::{
     AuthenticationConfig, CompletionReconciler, ConnectionLimiter, EventHub, ServerConfig,
-    ServerState, SharedStream, dispatch_available_http_tasks, handle_connection, lock_data_dir,
-    open_core, reconcile_http_transfer, spawn_event_pump,
+    ServerState, SharedStream, handle_connection, kick_transfer_dispatch, lock_data_dir, open_core,
+    reconcile_http_transfer, spawn_event_pump,
 };
 use nexum_protocol::RpcDispatcher;
 use nexum_protocol::managed::{
@@ -213,7 +213,7 @@ pub(super) fn run_with(
         namespace: opened.namespace,
         worker_leases: HashMap::new(),
         queued_namespace_errors: HashMap::new(),
-        ftp_candidates: opened.ftp_candidates,
+        ftp: opened.ftp,
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
@@ -225,6 +225,8 @@ pub(super) fn run_with(
         rate_limiter: None,
         inspections,
     }));
+    #[cfg(all(test, target_os = "macos"))]
+    crate::ftp_recovery::tests::configure_bootstrap(&state);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let endpoint = listener.local_addr()?;
     listener.set_nonblocking(true)?;
@@ -257,7 +259,7 @@ pub(super) fn run_with(
     }
     eprintln!("Nexum managed server is ready");
     crate::origin_credentials::spawn_recovery(&state);
-    dispatch_available_http_tasks(&state);
+    kick_transfer_dispatch(&state);
 
     loop {
         if should_stop(&controls, control_version)? {

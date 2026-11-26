@@ -138,6 +138,11 @@ impl FtpTransferControl {
         Ok(state.paused)
     }
 
+    /// A request can be visible before the worker acknowledges its checkpoint.
+    pub fn is_pause_requested(&self) -> bool {
+        self.0.worker.is_pause_requested()
+    }
+
     pub fn resume(&self) -> Result<(), FtpReceiveError> {
         self.0
             .worker

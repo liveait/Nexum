@@ -496,8 +496,6 @@ impl DownloadNamespace {
         }
     }
 
-    // Task 4 consumes these writer leases when FTP recovery dispatch is enabled.
-    #[cfg_attr(not(all(test, target_os = "macos")), allow(dead_code))]
     pub(super) fn reserve_ftp_parent(
         &mut self,
         parent: &FtpNamespaceIdentity,
@@ -524,7 +522,6 @@ impl DownloadNamespace {
             parent: parent.clone(),
         })
     }
-    #[cfg_attr(not(all(test, target_os = "macos")), allow(dead_code))]
     pub(super) fn activate_ftp_parent(
         &mut self,
         lease: &FtpParentLease,
@@ -548,7 +545,6 @@ impl DownloadNamespace {
         *active = true;
         Ok(())
     }
-    #[cfg_attr(not(all(test, target_os = "macos")), allow(dead_code))]
     pub(super) fn release_ftp_parent(&mut self, lease: FtpParentLease) {
         if self.ftp.remove(&lease.owner).is_some() {
             self.releases = self
@@ -560,7 +556,7 @@ impl DownloadNamespace {
 }
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../tests/support/ftp_protection.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -761,7 +757,7 @@ mod tests {
             origins: origin_credentials::Coordinator::production(&opened.core.repository).unwrap(),
             core: opened.core,
             namespace: opened.namespace,
-            ftp_candidates: opened.ftp_candidates,
+            ftp: opened.ftp,
             completed_cleanup: opened.completed_cleanup,
             pending_completions: opened.pending_completions,
             active_http: HashMap::new(),

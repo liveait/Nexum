@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_producer.rs"]
+mod ftp_producer;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nexum_core::nexum_domain::TaskId;
 use nexum_core::nexum_domain::{Destination, DownloadSource, Progress};
@@ -4235,6 +4239,10 @@ fn ftp_protection_prepared_parent_wakes_queued_http_only_after_typed_removal() {
         "source",
     );
     fs::rename(parent.join("source"), parent.join("final")).unwrap();
+    // With offline dispatch enabled, keep the journal prepared until typed
+    // removal by rejecting its terminal commit. The original final stays bound.
+    rusqlite::Connection::open(dir.path().join("nexum.sqlite")).unwrap()
+        .execute_batch("CREATE TRIGGER refuse_terminal BEFORE UPDATE OF phase ON ftp_publications WHEN NEW.phase='completed' BEGIN SELECT RAISE(ABORT,'retained intent'); END").unwrap();
     let http = HttpFixture::new(b"released");
     let server = ServerProcess::start(dir.path());
     let destination = parent.join("new/nested/output");
@@ -4264,4 +4272,145 @@ fn ftp_protection_prepared_parent_wakes_queued_http_only_after_typed_removal() {
     server.wait_for_state("waiting", "Completed");
     assert_eq!(fs::read(destination).unwrap(), b"released");
     assert_eq!(fs::read(parent.join("final")).unwrap(), b"firstend");
+}
+
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_recovery.rs"]
+mod ftp_recovery;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_recovery_standalone_converges_offline_after_producer_is_reaped() {
+    if ftp_recovery::child_mode() {
+        return;
+    }
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    // Row order establishes startup FIFO. Occupy the three real scheduler
+    // slots so the authenticated subscriber is present before any FTP claim.
+    let mut gates = Vec::new();
+    let mut repository = SqliteRepository::open(dir.data.join("nexum.sqlite")).unwrap();
+    for n in 0..3 {
+        let gate = HttpFixture::new(b"gate");
+        let id = format!("gate-{n}");
+        let mut task = DownloadTask::new(
+            TaskId::from(id.clone()),
+            DownloadSource::new(&gate.source),
+            Destination::new(dir.output_path(&id).to_string_lossy()),
+        );
+        task.state = TaskState::Queued;
+        repository.insert(task.into()).unwrap();
+        gates.push(gate);
+    }
+    drop(repository);
+    let mut seeds = Vec::new();
+    for (id, point) in [
+        ("source", "source"),
+        ("both", "both"),
+        ("final", "final"),
+        ("failed", "source"),
+        ("missing", "source"),
+        ("corrupt", "source"),
+        ("mislabelled", "source"),
+    ] {
+        let inode = ftp_recovery::prepare(
+            &dir.root,
+            "ftp_recovery_standalone_converges_offline_after_producer_is_reaped",
+            point,
+            id,
+            |cmd| cmd.spawn().unwrap(),
+        );
+        seeds.push((id, point, inode));
+    }
+    let db = rusqlite::Connection::open(dir.data.join("nexum.sqlite")).unwrap();
+    db.execute_batch(
+        "UPDATE tasks SET state='failed' WHERE id='failed';
+        DELETE FROM ftp_publications WHERE task_id='missing';
+        UPDATE ftp_publications SET plan=x'00' WHERE task_id='corrupt'",
+    )
+    .unwrap();
+    let false_http = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    false_http.set_nonblocking(true).unwrap();
+    db.execute(
+        "UPDATE tasks SET source=?1 WHERE id='mislabelled'",
+        [format!("http://{}/wrong", false_http.local_addr().unwrap())],
+    )
+    .unwrap();
+    let receipt = CompletionFixture::published(&dir, "http", b"offline HTTP receipt");
+    receipt.seed_task(&dir, "http", TaskState::Downloading);
+    let server = ServerProcess::start_with_auth(&dir.data, "ApiKey", "offline-test");
+    let auth = Credential::ApiKey {
+        key: "offline-test".into(),
+    };
+    for gate in &gates {
+        gate.wait_until_connected();
+    }
+    assert_eq!(
+        server.call_with_credential("task.get", Some(json!({"id":"source"})), auth.clone())["state"],
+        "Queued"
+    );
+    let (mut events, subscribed) = server.subscribe_events_with_credential(Some(auth.clone()));
+    assert_eq!(subscribed["result"]["subscribed"], true);
+    for gate in gates {
+        gate.finish();
+    }
+    for (id, point, inode) in seeds {
+        if matches!(id, "missing" | "corrupt" | "mislabelled") {
+            let task =
+                server.call_with_credential("task.get", Some(json!({"id":id})), auth.clone());
+            // A source that disagrees with a retained typed origin has no trustworthy
+            // task witness. Both the malformed and missing journal retain their files.
+            if id != "mislabelled" {
+                assert_eq!(task["state"], "Failed", "{task}");
+                assert!(task["error"].is_string());
+            } else {
+                assert_ne!(task["state"], "Completed");
+            }
+            assert!(!dir.root.join(id).join("final").exists());
+            assert_eq!(
+                fs::read(dir.root.join(id).join("source")).unwrap(),
+                b"firstend"
+            );
+            continue;
+        }
+        ftp_recovery::check_completed(&dir.root, id, inode, point != "final", || {
+            server.call_with_credential("task.get", Some(json!({"id":id})), auth.clone())
+        });
+        ftp_recovery::check_digest(&dir.root.join(id).join("final"), |cmd| cmd.spawn().unwrap());
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.call_with_credential("task.get", Some(json!({"id":"http"})), auth.clone())["state"]
+        != "Completed"
+    {
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    let expected: std::collections::HashSet<_> =
+        ["source", "both", "final", "failed"].into_iter().collect();
+    let mut completed = std::collections::HashSet::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while completed.len() < expected.len() {
+        let mut line = String::new();
+        assert!(events.read_line(&mut line).unwrap() > 0);
+        let event: Value = serde_json::from_str(&line).unwrap();
+        let params = &event["params"];
+        if params["event"] == "task.state_changed"
+            && params["data"]["to"] == "Completed"
+            && let Some(id) = params["data"]["task_id"].as_str()
+            && expected.contains(id)
+        {
+            assert_eq!(params["data"]["from"], "Downloading");
+            assert!(completed.insert(id.to_owned()));
+        }
+        assert!(Instant::now() < until);
+    }
+    assert!(matches!(false_http.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert_eq!(
+        server
+            .call_with_credential("task.list", None, auth)
+            .as_array()
+            .unwrap()
+            .len(),
+        11
+    );
 }

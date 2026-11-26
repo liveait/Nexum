@@ -1,12 +1,17 @@
 //! Nexum TCP server with configuration support.
 
 mod download_namespace;
+mod ftp_recovery;
 mod managed;
 mod origin_credentials;
 #[cfg(test)]
 mod recovery_readiness_tests;
 mod request_framing;
 mod torrent_inspection;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/support/ftp_producer.rs"]
+mod ftp_producer;
 
 use download_namespace::{
     DownloadNamespace, FtpProtectionSnapshot, HttpNamespaceLease, HttpNamespaceProbe,
@@ -140,7 +145,7 @@ struct ServerState {
     namespace: DownloadNamespace,
     worker_leases: HashMap<TaskId, HttpNamespaceLease>,
     queued_namespace_errors: HashMap<TaskId, String>,
-    ftp_candidates: Vec<FtpRecoveryCandidate>,
+    ftp: ftp_recovery::FtpRecoveryWorkers,
     completed_cleanup: HashSet<TaskId>,
     core: ServerCore,
     origins: Arc<origin_credentials::Coordinator>,
@@ -157,6 +162,36 @@ struct ServerState {
     authentication: AuthenticationConfig,
     rate_limiter: Option<RateLimiter>,
     inspections: Arc<torrent_inspection::Inspector>,
+}
+
+// Publication workers have independent SQLite reservations. Abort before
+// releasing authoritative state on unwind, even when the caller catches panic.
+struct ServerGuard<'a>(std::sync::MutexGuard<'a, ServerState>);
+impl std::ops::Deref for ServerGuard<'_> {
+    type Target = ServerState;
+    fn deref(&self) -> &ServerState {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for ServerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ServerState {
+        &mut self.0
+    }
+}
+impl Drop for ServerGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+trait LockServer {
+    fn lock_state(&self) -> ServerGuard<'_>;
+}
+impl LockServer for Mutex<ServerState> {
+    fn lock_state(&self) -> ServerGuard<'_> {
+        ServerGuard(self.lock().unwrap_or_else(|_| std::process::abort()))
+    }
 }
 
 #[derive(Default)]
@@ -655,10 +690,7 @@ fn run_http_transfer(state: Arc<Mutex<ServerState>>, transfer: HttpTransfer) {
     let (outcome, dispatch_next) = if transfer.recovery_only {
         // Copy the dependency while holding the lock, then release it before
         // any file reads, hashing or cooperative pause/cancellation waits.
-        let reconcile = state
-            .lock()
-            .expect("server state mutex poisoned")
-            .reconcile_completion;
+        let reconcile = state.lock_state().reconcile_completion;
         let result = reconcile(&transfer);
         complete_http_transfer(&state, &transfer, true, result)
     } else {
@@ -668,7 +700,7 @@ fn run_http_transfer(state: Arc<Mutex<ServerState>>, transfer: HttpTransfer) {
     completion.finish(outcome);
     let mut released_capacity = false;
     if transfer.remove_requested.load(Ordering::Acquire) {
-        let mut locked = state.lock().unwrap();
+        let mut locked = state.lock_state();
         // The remove RPC settles post-stop errors. If its wait timed out
         // first, the completing worker owns this remaining settlement.
         if !locked.namespace.mutation_busy(&transfer.id) {
@@ -762,7 +794,7 @@ fn run_session_download(
         };
         // Sample custom sessions without Core or the pause/resume lock.
         let progress = session.progress();
-        let mut locked = state.lock().expect("server state mutex poisoned");
+        let mut locked = state.lock_state();
         let Ok(current_revision) = transfer.pause_resume.try_lock() else {
             continue;
         };
@@ -831,7 +863,7 @@ fn complete_http_transfer(
 
     let mut cleanup = false;
     {
-        let mut state = state.lock().expect("server state mutex poisoned");
+        let mut state = state.lock_state();
 
         if !cancelled {
             match result {
@@ -885,7 +917,7 @@ fn complete_http_transfer(
                 false
             }
         };
-    let mut locked = state.lock().expect("server state mutex poisoned");
+    let mut locked = state.lock_state();
     if cleaned {
         locked.pending_completions.remove(id);
     }
@@ -994,6 +1026,11 @@ fn begin_legacy_http_mutation(
     state: &mut ServerState,
     id: &TaskId,
 ) -> Result<LegacyHttpMutation, RpcErrorObject> {
+    if state.ftp.observed(id) {
+        return Err(RpcErrorObject::invalid_params(
+            "task id reserved by FTP recovery",
+        ));
+    }
     if state.core.repository.has_origin(id).map_err(|e| {
         RpcErrorObject::internal_error(format!("origin storage operation failed: {e}"))
     })? {
@@ -1051,16 +1088,25 @@ fn claim_http_with_parent_creation(
     state: &Arc<Mutex<ServerState>>,
     create_parent: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<Option<HttpTransfer>, RpcErrorObject> {
+    claim_http_selected(state, None, create_parent)
+}
+
+fn claim_http_selected(
+    state: &Arc<Mutex<ServerState>>,
+    selected: Option<&TaskId>,
+    create_parent: impl Fn(&Path) -> io::Result<()>,
+) -> Result<Option<HttpTransfer>, RpcErrorObject> {
     let mut skipped = HashSet::new();
     let mut blocked = None;
     loop {
         let (id, task, protocol, data, pending, snapshot, mutation) = {
-            let mut locked = state.lock().expect("server state mutex poisoned");
+            let mut locked = state.lock_state();
             let Some(id) = locked
                 .core
                 .scheduler
                 .next_queued_task_matching(|id| {
-                    !skipped.contains(id)
+                    selected.is_none_or(|chosen| chosen == id)
+                        && !skipped.contains(id)
                         && !locked.namespace.mutation_busy(id)
                         && !locked.active_http.contains_key(id)
                         && !locked.stopped_http.contains_key(id)
@@ -1073,13 +1119,16 @@ fn claim_http_with_parent_creation(
                 };
             };
             skipped.insert(id.clone());
-            if locked
-                .core
-                .repository
-                .has_ftp_provenance(&id)
-                .map_err(|e| {
-                    RpcErrorObject::internal_error(format!("transfer provenance unavailable: {e}"))
-                })?
+            if locked.ftp.observed(&id)
+                || locked
+                    .core
+                    .repository
+                    .has_ftp_provenance(&id)
+                    .map_err(|e| {
+                        RpcErrorObject::internal_error(format!(
+                            "transfer provenance unavailable: {e}"
+                        ))
+                    })?
             {
                 continue;
             }
@@ -1115,7 +1164,7 @@ fn claim_http_with_parent_creation(
         let session_factory = if recovery_only {
             None
         } else {
-            let mut locked = state.lock().expect("server state mutex poisoned");
+            let mut locked = state.lock_state();
             match locked.core.engines.session_factory_for_protocol(protocol) {
                 Ok(factory) => Some(factory),
                 Err(error) => {
@@ -1138,17 +1187,13 @@ fn claim_http_with_parent_creation(
                 ));
             }
             let probe = probe_http_paths(Some(&path), &context, &snapshot)?;
-            let lease = state
-                .lock()
-                .expect("server state mutex poisoned")
-                .namespace
-                .reserve_http(&probe)?;
+            let lease = state.lock_state().namespace.reserve_http(&probe)?;
             Ok((path, lease))
         })();
         let (destination_path, lease) = match outcome {
             Ok(result) => result,
             Err(error) => {
-                let mut locked = state.lock().expect("server state mutex poisoned");
+                let mut locked = state.lock_state();
                 if recovery_only {
                     locked.pending_completions.insert(id.clone());
                 }
@@ -1180,7 +1225,7 @@ fn claim_http_with_parent_creation(
         let initialized = if recovery_only {
             Ok(None)
         } else {
-            let current = state.lock().unwrap().namespace.protection_snapshot();
+            let current = state.lock_state().namespace.protection_snapshot();
             (|| {
                 current.verify_http_parents(&lease)?;
                 create_parent(destination_path.parent().expect("download parent"))
@@ -1198,7 +1243,7 @@ fn claim_http_with_parent_creation(
         } else {
             None
         };
-        let mut locked = state.lock().expect("server state mutex poisoned");
+        let mut locked = state.lock_state();
         let admission = initialized.and_then(|probe| match probe {
             Some(probe) => locked.namespace.revalidate_http(&lease, &probe),
             None => Ok(()),
@@ -1308,7 +1353,7 @@ fn handle_http_spawn_failure(
     transfer: &HttpTransfer,
     error: &io::Error,
 ) {
-    let mut locked = state.lock().expect("server state mutex poisoned");
+    let mut locked = state.lock_state();
     locked.active_http.remove(&transfer.id);
     if let Some(lease) = locked.worker_leases.remove(&transfer.id) {
         locked.namespace.release_http(lease);
@@ -1329,19 +1374,53 @@ fn handle_http_spawn_failure(
     transfer.completion.finish(HttpWorkerOutcome::Failed);
 }
 
+fn kick_transfer_dispatch(state: &Arc<Mutex<ServerState>>) {
+    let state = state.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("transfer-dispatch".into())
+        .spawn(move || dispatch_available_http_tasks(&state))
+    {
+        eprintln!("could not start transfer dispatch: {e}");
+    }
+}
 fn dispatch_available_http_tasks(state: &Arc<Mutex<ServerState>>) {
     cleanup_completed_receipts(state);
+    let mut skipped = HashSet::new();
     loop {
-        let transfer = {
-            match claim_next_http_transfer(state) {
-                Ok(Some(transfer)) => transfer,
-                Ok(None) => break,
+        let id = {
+            let mut s = state.lock_state();
+            let Some(id) = s
+                .core
+                .scheduler
+                .next_queued_task_matching(|id| {
+                    !skipped.contains(id) && !s.namespace.mutation_busy(id)
+                })
+                .cloned()
+            else {
+                break;
+            };
+            skipped.insert(id.clone());
+            if s.ftp.pending(&id) {
+                let launch = ftp_recovery::claim(&mut s, &id);
+                drop(s);
+                match launch {
+                    Ok(Some(launch)) => launch.start(state),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("FTP publication recovery: {}", error.message),
+                }
+                continue;
+            }
+            id
+        };
+        let transfer =
+            match claim_http_selected(state, Some(&id), |parent| std::fs::create_dir_all(parent)) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
                 Err(error) => {
                     eprintln!("could not claim queued HTTP task: {}", error.message);
-                    break;
+                    continue;
                 }
-            }
-        };
+            };
 
         if let Err(error) = spawn_http_transfer(state, transfer) {
             let (transfer, error) = *error;
@@ -1360,8 +1439,7 @@ fn start_http_task(state: &Arc<Mutex<ServerState>>, request: &RpcRequest) -> Opt
             Ok(Some(transfer)) => transfer,
             Ok(None) => {
                 let error = if state
-                    .lock()
-                    .unwrap()
+                    .lock_state()
                     .core
                     .scheduler
                     .next_queued_task()
@@ -1413,11 +1491,8 @@ fn pause_active_http_task(
     state: &Arc<Mutex<ServerState>>,
     request: &RpcRequest,
     id: &TaskId,
+    transfer: HttpTransfer,
 ) -> Option<RpcResponse> {
-    let transfer = {
-        let locked = state.lock().expect("server state mutex poisoned");
-        locked.active_http.get(id).cloned()
-    }?;
     let mut operation = transfer.pause_resume.lock().unwrap();
     *operation = operation.wrapping_add(1);
 
@@ -1435,7 +1510,7 @@ fn pause_active_http_task(
     }
 
     let result = {
-        let mut locked = state.lock().expect("server state mutex poisoned");
+        let mut locked = state.lock_state();
         if !transfer.is_current(&locked) {
             Err(RpcErrorObject::invalid_params(
                 "HTTP transfer is being removed",
@@ -1463,7 +1538,7 @@ fn pause_active_http_task(
     match result {
         Ok(()) => {
             {
-                let locked = state.lock().expect("server state mutex poisoned");
+                let locked = state.lock_state();
                 refresh_http_bandwidth(&locked);
             }
             drop(operation);
@@ -1481,16 +1556,13 @@ fn resume_active_http_task(
     state: &Arc<Mutex<ServerState>>,
     request: &RpcRequest,
     id: &TaskId,
+    transfer: HttpTransfer,
 ) -> Option<RpcResponse> {
-    let transfer = {
-        let locked = state.lock().expect("server state mutex poisoned");
-        locked.active_http.get(id).cloned()
-    }?;
     let mut operation = transfer.pause_resume.lock().unwrap();
     *operation = operation.wrapping_add(1);
 
     let resumed = {
-        let mut locked = state.lock().expect("server state mutex poisoned");
+        let mut locked = state.lock_state();
         if !transfer.is_current(&locked) {
             return reply_error(
                 request,
@@ -1514,7 +1586,7 @@ fn resume_active_http_task(
             // Apply the (possibly lowered) per-task cap before waking the worker,
             // so it does not run ahead on the pre-resume cap.
             {
-                let locked = state.lock().expect("server state mutex poisoned");
+                let locked = state.lock_state();
                 refresh_http_bandwidth(&locked);
             }
             match transfer.control.resume() {
@@ -1585,7 +1657,7 @@ fn remove_legacy_http_with_cleanup(
 ) -> Option<RpcResponse> {
     let id = &mutation.id;
     let (task, active, data, mut lease) = {
-        let mut locked = state.lock().expect("server state mutex poisoned");
+        let mut locked = state.lock_state();
         let task = locked
             .core
             .tasks
@@ -1621,7 +1693,7 @@ fn remove_legacy_http_with_cleanup(
             .as_ref()
             .map(|t| t.completion_context.clone())
             .unwrap_or_else(|| CompletionContext::new(id.clone(), &data));
-        let snapshot = state.lock().unwrap().namespace.protection_snapshot();
+        let snapshot = state.lock_state().namespace.protection_snapshot();
         let paths = if let Some(active) = &active {
             Some((active.destination_path.clone(), active.partial_path.clone()))
         } else {
@@ -1650,7 +1722,7 @@ fn remove_legacy_http_with_cleanup(
             }
             let probe =
                 probe_bound_http_paths(paths, &context, &snapshot).map_err(namespace_error)?;
-            let mut locked = state.lock().expect("server state mutex poisoned");
+            let mut locked = state.lock_state();
             let admission = match &lease {
                 Some(owned) => locked.namespace.revalidate_http(owned, &probe),
                 None => locked
@@ -1686,7 +1758,7 @@ fn remove_legacy_http_with_cleanup(
             ))
         })
     })();
-    let mut locked = state.lock().unwrap();
+    let mut locked = state.lock_state();
     if let Some(owned) = lease {
         if active.is_some() && locked.core.tasks.get(id).is_some() {
             // A timeout or a rejected write retains the captured paths and
@@ -1768,7 +1840,7 @@ fn create_legacy_task(
     id: TaskId,
 ) -> Option<RpcResponse> {
     let (mutation, data, snapshot) = {
-        let mut locked = state.lock().unwrap();
+        let mut locked = state.lock_state();
         let mutation = match begin_legacy_http_mutation(&mut locked, &id) {
             Ok(m) => m,
             Err(e) => return reply_error(request, e),
@@ -1792,8 +1864,7 @@ fn create_legacy_task(
         }
         let probe = probe_http_paths(None, &context, &snapshot).map_err(namespace_error)?;
         let lease = state
-            .lock()
-            .unwrap()
+            .lock_state()
             .namespace
             .reserve_http(&probe)
             .map_err(namespace_error)?;
@@ -1802,11 +1873,11 @@ fn create_legacy_task(
                 "could not clear completion receipt before creating task: {error}"
             ))
         });
-        state.lock().unwrap().namespace.release_http(lease);
+        state.lock_state().namespace.release_http(lease);
         released = true;
         result
     })();
-    let mut locked = state.lock().unwrap();
+    let mut locked = state.lock_state();
     finish_legacy_http_mutation(&mut locked, mutation);
     let response = match result {
         Ok(()) => RpcDispatcher::dispatch(&mut locked.core, request),
@@ -1821,15 +1892,14 @@ fn create_legacy_task(
 
 fn cleanup_completed_receipts(state: &Arc<Mutex<ServerState>>) {
     let mut ids = state
-        .lock()
-        .unwrap()
+        .lock_state()
         .completed_cleanup
         .iter()
         .cloned()
         .collect::<Vec<_>>();
     while let Some(id) = ids.pop() {
         let (task, mutation, data, snapshot) = {
-            let mut locked = state.lock().unwrap();
+            let mut locked = state.lock_state();
             if !locked.completed_cleanup.contains(&id) || locked.active_http.contains_key(&id) {
                 continue;
             }
@@ -1856,7 +1926,7 @@ fn cleanup_completed_receipts(state: &Arc<Mutex<ServerState>>) {
                 normalize_http_destination_without_creation(task.destination.as_str(), &data)
                     .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
             let probe = probe_http_paths(Some(&path), &context, &snapshot)?;
-            let lease = state.lock().unwrap().namespace.reserve_http(&probe)?;
+            let lease = state.lock_state().namespace.reserve_http(&probe)?;
             let result = match observe_http_receipt(&task.clone().into(), &data) {
                 HttpReceiptObservation::Absent => Ok(()),
                 HttpReceiptObservation::ObservedInvalid(e) => {
@@ -1871,10 +1941,10 @@ fn cleanup_completed_receipts(state: &Arc<Mutex<ServerState>>) {
                 .and_then(|()| clear_completion(&context))
                 .map_err(|e| NamespaceConflict::Unavailable(e.to_string())),
             };
-            state.lock().unwrap().namespace.release_http(lease);
+            state.lock_state().namespace.release_http(lease);
             result
         })();
-        let mut locked = state.lock().unwrap();
+        let mut locked = state.lock_state();
         if let Err(error) = &result
             && locked.namespace.retry_after(&snapshot, error)
         {
@@ -1909,7 +1979,7 @@ fn dispatch_transport_request(
     tls: bool,
 ) -> Option<RpcResponse> {
     if request.method == "task.create_transfer" {
-        let origins = Arc::clone(&state.lock().expect("server state mutex poisoned").origins);
+        let origins = Arc::clone(&state.lock_state().origins);
         let result = origins.create(
             state,
             request.params.as_ref().unwrap_or(&serde_json::Value::Null),
@@ -1921,7 +1991,7 @@ fn dispatch_transport_request(
         });
     }
     if request.method == "task.get" || request.method == "task.list" {
-        let locked = state.lock().expect("server state mutex poisoned");
+        let locked = state.lock_state();
         let result = if request.method == "task.list" {
             let mut tasks: Vec<_> = locked.core.tasks.list().collect();
             tasks.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
@@ -1958,30 +2028,16 @@ fn dispatch_transport_request(
         return start_http_task(state, request);
     }
 
-    if let Some(id) = request_task_id(request) {
-        match request.method.as_str() {
-            "task.pause" => {
-                if let Some(response) = pause_active_http_task(state, request, &id) {
-                    return Some(response);
-                }
-            }
-            "task.resume" => {
-                if let Some(response) = resume_active_http_task(state, request, &id) {
-                    return Some(response);
-                }
-            }
-            "task.remove" => {
-                let origins =
-                    Arc::clone(&state.lock().expect("server state mutex poisoned").origins);
-                return origins.remove(state, request, &id);
-            }
-            _ => {}
-        }
+    if request.method == "task.remove"
+        && let Some(id) = request_task_id(request)
+    {
+        let origins = state.lock_state().origins.clone();
+        return origins.remove(state, request, &id);
     }
 
     if request.method == "server.auth" {
         let schemes = {
-            let locked = state.lock().expect("server state mutex poisoned");
+            let locked = state.lock_state();
             locked.authentication.schemes()
         };
         return request.id.clone().map(|id| {
@@ -1998,16 +2054,30 @@ fn dispatch_transport_request(
         return create_legacy_task(state, request, id);
     }
     let response = {
-        let mut locked = state.lock().expect("server state mutex poisoned");
-        if request.method == "task.pause"
-            && let Some(id) = request_task_id(request)
-            && locked.namespace.mutation_busy(&id)
+        let mut locked = state.lock_state();
+        if matches!(
+            request.method.as_str(),
+            "task.queue" | "task.pause" | "task.resume"
+        ) && let Some(id) = request_task_id(request)
         {
-            return reply_error(request, namespace_error(NamespaceConflict::Busy));
-        }
-        if matches!(request.method.as_str(), "task.queue" | "task.resume")
-            && let Some(id) = request_task_id(request)
-        {
+            match ftp_recovery::route_control(&locked, request, &id) {
+                ftp_recovery::FtpControlRoute::Handled(response) => return response,
+                ftp_recovery::FtpControlRoute::Execute(action) => {
+                    drop(locked);
+                    return action.execute(state);
+                }
+                ftp_recovery::FtpControlRoute::Legacy => {}
+            }
+            if let Some(transfer) = locked.active_http.get(&id).cloned() {
+                if request.method == "task.pause" {
+                    drop(locked);
+                    return pause_active_http_task(state, request, &id, transfer);
+                }
+                if request.method == "task.resume" {
+                    drop(locked);
+                    return resume_active_http_task(state, request, &id, transfer);
+                }
+            }
             if locked.namespace.mutation_busy(&id)
                 || locked.stopped_http.contains_key(&id)
                 || locked
@@ -2017,23 +2087,6 @@ fn dispatch_transport_request(
             {
                 return reply_error(request, namespace_error(NamespaceConflict::Busy));
             }
-            match locked.core.repository.active_origin(&id) {
-                Ok(Some(_)) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::invalid_params(
-                            "FTP transfer unavailable. Metadata creation only",
-                        ),
-                    );
-                }
-                Err(_) => {
-                    return reply_error(
-                        request,
-                        RpcErrorObject::internal_error("origin storage operation failed"),
-                    );
-                }
-                Ok(None) => {}
-            }
         }
         RpcDispatcher::dispatch(&mut locked.core, request)
     };
@@ -2041,7 +2094,7 @@ fn dispatch_transport_request(
     if request.method == "task.queue" {
         dispatch_available_http_tasks(state);
         if let Some(id) = request_task_id(request)
-            && let Some(error) = state.lock().unwrap().queued_namespace_errors.get(&id)
+            && let Some(error) = state.lock_state().queued_namespace_errors.get(&id)
         {
             return reply_error(request, RpcErrorObject::invalid_params(error.clone()));
         }
@@ -2057,7 +2110,7 @@ fn dispatch_inspection_request(
     // Only verified authentication configuration determines scope. Optional,
     // unverified credential fields never grant a separate principal.
     let (inspections, principal) = {
-        let locked = state.lock().expect("server state mutex poisoned");
+        let locked = state.lock_state();
         if let Err(error) = locked.authentication.authorize(request) {
             return reply_error(request, error);
         }
@@ -2114,7 +2167,7 @@ fn spawn_event_pump(state: Arc<Mutex<ServerState>>) {
         .spawn(move || {
             loop {
                 std::thread::sleep(EVENT_PUMP_INTERVAL);
-                let mut locked = state.lock().expect("server state mutex poisoned");
+                let mut locked = state.lock_state();
                 collect_core_events(&mut locked);
             }
         });
@@ -2255,7 +2308,7 @@ fn authorize_and_limit_request(
     state: &Arc<Mutex<ServerState>>,
     request: &RpcRequest,
 ) -> Result<(), RpcErrorObject> {
-    let mut locked = state.lock().expect("server state mutex poisoned");
+    let mut locked = state.lock_state();
     locked.authentication.authorize(request)?;
     if locked
         .rate_limiter
@@ -2494,7 +2547,7 @@ fn handle_event_subscription(
     request: RpcRequest,
 ) -> io::Result<()> {
     let (subscriber_id, receiver, mut last_delivered_sequence) = {
-        let mut locked = state.lock().expect("server state mutex poisoned");
+        let mut locked = state.lock_state();
         let (subscriber_id, receiver) = locked.events.subscribe();
         (subscriber_id, receiver, locked.events.current_sequence())
     };
@@ -2509,7 +2562,7 @@ fn handle_event_subscription(
         let encoded =
             serialize_response(&response).map_err(|error| io::Error::other(error.to_string()))?;
         if let Err(error) = write_json_line(&mut stream, &encoded) {
-            let mut locked = state.lock().expect("server state mutex poisoned");
+            let mut locked = state.lock_state();
             locked.events.unsubscribe(subscriber_id);
             return Err(error);
         }
@@ -2521,7 +2574,7 @@ fn handle_event_subscription(
                 let encoded = serde_json::to_string(&notification)
                     .map_err(|error| io::Error::other(error.to_string()))?;
                 if let Err(error) = write_json_line(&mut stream, &encoded) {
-                    let mut locked = state.lock().expect("server state mutex poisoned");
+                    let mut locked = state.lock_state();
                     locked.events.unsubscribe(subscriber_id);
                     return Err(error);
                 }
@@ -2535,7 +2588,7 @@ fn handle_event_subscription(
                 let encoded = serde_json::to_string(&heartbeat)
                     .map_err(|error| io::Error::other(error.to_string()))?;
                 if let Err(error) = write_json_line(&mut stream, &encoded) {
-                    let mut locked = state.lock().expect("server state mutex poisoned");
+                    let mut locked = state.lock_state();
                     locked.events.unsubscribe(subscriber_id);
                     return Err(error);
                 }
@@ -2544,7 +2597,7 @@ fn handle_event_subscription(
         }
     }
 
-    let mut locked = state.lock().expect("server state mutex poisoned");
+    let mut locked = state.lock_state();
     locked.events.unsubscribe(subscriber_id);
     Ok(())
 }
@@ -2838,7 +2891,7 @@ fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
 
 struct OpenedCore {
     namespace: DownloadNamespace,
-    ftp_candidates: Vec<FtpRecoveryCandidate>,
+    ftp: ftp_recovery::FtpRecoveryWorkers,
     completed_cleanup: HashSet<TaskId>,
     core: ServerCore,
     // Remember observed receipts until task removal, including while a task
@@ -2919,11 +2972,14 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
             }
         }
     }
+    let mut namespace = DownloadNamespace::new(recovered.protections);
+    let mut ftp = ftp_recovery::FtpRecoveryWorkers::from_candidates(recovered.candidates);
+    ftp.reserve(&mut namespace);
     Ok(OpenedCore {
         core,
         pending_completions,
-        namespace: DownloadNamespace::new(recovered.protections),
-        ftp_candidates: recovered.candidates,
+        namespace,
+        ftp,
         completed_cleanup,
     })
 }
@@ -3052,6 +3108,10 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    run_standalone(config)
+}
+
+fn run_standalone(config: ServerConfig) -> io::Result<()> {
     let authentication = AuthenticationConfig::from_server_config(&config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let tls_server = load_tls_server_config(&config)?;
@@ -3068,7 +3128,7 @@ fn main() -> io::Result<()> {
         namespace: opened.namespace,
         worker_leases: HashMap::new(),
         queued_namespace_errors: HashMap::new(),
-        ftp_candidates: opened.ftp_candidates,
+        ftp: opened.ftp,
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
@@ -3083,6 +3143,8 @@ fn main() -> io::Result<()> {
             .map(|limit| RateLimiter::new(limit, Instant::now())),
         inspections,
     }));
+    #[cfg(all(test, target_os = "macos"))]
+    ftp_recovery::tests::configure_bootstrap(&state);
     let address = format!("127.0.0.1:{}", config.port);
     let listener = TcpListener::bind(&address)?;
     let connection_limiter = ConnectionLimiter::new(config.max_connections);
@@ -3095,7 +3157,7 @@ fn main() -> io::Result<()> {
     );
 
     origin_credentials::spawn_recovery(&state);
-    dispatch_available_http_tasks(&state);
+    kick_transfer_dispatch(&state);
 
     for connection in listener.incoming() {
         match connection {

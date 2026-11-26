@@ -1,0 +1,133 @@
+//! Produce real Engine/Core publication evidence in a private test directory.
+#[path = "../../../../crates/core/tests/support/ftp_server.rs"]
+pub(super) mod ftp_server;
+
+use nexum_core::{
+    Core,
+    ftp_publication::PreparedFtpPublication,
+    ftp_resume::FtpResumeAttempt,
+    nexum_domain::{Destination, DownloadSource, TaskId},
+    nexum_engine::ftp::{self, FtpCompletionRequest, FtpCredentials, FtpTransferControl},
+    nexum_scheduler::{Priority, SchedulerConfig},
+    nexum_storage::{
+        SqliteRepository,
+        origin::{OriginRecord, Reservation, random_id},
+    },
+    nexum_task::DownloadTask,
+};
+use std::{fs::File, net::SocketAddr, path::Path};
+pub(super) type Owner = Core<SqliteRepository>;
+fn create(
+    id: &TaskId,
+    owner: &mut Owner,
+    destination: &Path,
+    endpoint: SocketAddr,
+) -> OriginRecord {
+    let origin = format!("ftp://{endpoint}");
+    let record = OriginRecord {
+        version: 1,
+        task_id: id.as_str().into(),
+        destination: destination.to_str().unwrap().into(),
+        canonical_url: format!("{origin}/pub/a.bin"),
+        origin,
+        command_path: "pub/a.bin".into(),
+        path_mode: "login_relative".into(),
+        security: "plain".into(),
+        authenticated: false,
+        operation_id: random_id().unwrap(),
+        credential: None,
+    };
+    assert_eq!(
+        owner.repository.reserve_origin(&record).unwrap(),
+        Reservation::New
+    );
+    owner
+        .repository
+        .activate_origin(
+            &record,
+            DownloadTask::new(
+                id.clone(),
+                DownloadSource::new(&record.canonical_url),
+                Destination::new(&record.destination),
+            )
+            .into(),
+        )
+        .unwrap();
+    record
+}
+fn receive(
+    id: &TaskId,
+    owner: &mut Owner,
+    destination: &Path,
+    leaf: &str,
+    endpoint: SocketAddr,
+) -> FtpResumeAttempt {
+    create(id, owner, destination, endpoint);
+    owner.recover().unwrap();
+    owner.queue_task(id, Priority::NORMAL).unwrap();
+    assert!(owner.claim_queued(id).unwrap());
+    let attempt = owner.claim_ftp_attempt(id, None).unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(destination.with_file_name(leaf))
+        .unwrap();
+    let dir = File::open(destination.parent().unwrap()).unwrap();
+    let source: SocketAddr = attempt
+        .binding()
+        .source_origin
+        .strip_prefix("ftp://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(source, endpoint);
+    let proof = ftp::receive_complete(
+        source,
+        FtpCredentials::Anonymous,
+        &mut file,
+        &dir,
+        FtpCompletionRequest {
+            binding: attempt.binding(),
+            attempt_generation: attempt.generation(),
+        },
+        &FtpTransferControl::default(),
+    )
+    .unwrap();
+    let saved = owner.save_ftp_completion(&attempt, &proof).unwrap();
+    assert_eq!(saved.completion_generation(), Some(attempt.generation()));
+    owner.drain_task_events();
+    owner.drain_scheduler_events();
+    saved
+}
+
+pub(super) fn with_prepared<T>(
+    database: &Path,
+    destination: &Path,
+    leaf: &str,
+    id: &TaskId,
+    endpoint: SocketAddr,
+    action: impl FnOnce(&mut Owner, &PreparedFtpPublication, &File) -> T,
+) -> (String, T) {
+    let destination = destination
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join(destination.file_name().unwrap());
+    let mut owner = Core::with_repository(
+        SchedulerConfig::default(),
+        SqliteRepository::open(database).unwrap(),
+    )
+    .unwrap();
+    let attempt = receive(id, &mut owner, &destination, leaf, endpoint);
+    let file = File::open(destination.with_file_name(leaf)).unwrap();
+    let dir = File::open(destination.parent().unwrap()).unwrap();
+    let prepared = owner
+        .prepare_ftp_publication(&attempt, &file, &dir, leaf)
+        .unwrap();
+    (
+        attempt.binding().operation_id.clone(),
+        action(&mut owner, &prepared, &dir),
+    )
+}

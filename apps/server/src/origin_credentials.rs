@@ -74,9 +74,16 @@ fn provider_error(error: ProviderError) -> RpcErrorObject {
 
 impl Coordinator {
     pub fn production(repository: &SqliteRepository) -> io::Result<Arc<Self>> {
+        Self::with_provider(repository, Arc::new(SystemProvider))
+    }
+
+    pub(super) fn with_provider(
+        repository: &SqliteRepository,
+        provider: Arc<dyn CredentialProvider>,
+    ) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             mutation: Mutex::new(()),
-            provider: Arc::new(SystemProvider),
+            provider,
             instance_id: repository
                 .instance_id()
                 .map_err(|_| io::Error::other("origin identity unavailable"))?,
@@ -113,7 +120,7 @@ impl Coordinator {
             });
         }
         let reservation = {
-            let mut locked = state.lock().expect("server state mutex poisoned");
+            let mut locked = state.lock_state();
             if locked
                 .namespace
                 .mutation_busy(&TaskId::from(record.task_id.clone()))
@@ -146,7 +153,7 @@ impl Coordinator {
                         return Err(conflict());
                     }
                 }
-                let locked = state.lock().expect("server state mutex poisoned");
+                let locked = state.lock_state();
                 let task = locked
                     .core
                     .tasks
@@ -162,16 +169,11 @@ impl Coordinator {
         {
             // Failed adds own no item. If this pending discard also fails, the
             // durable operation marker fences any later recovery deletion.
-            let _ = state
-                .lock()
-                .expect("server state mutex poisoned")
-                .core
-                .repository
-                .discard_pending(&record);
+            let _ = state.lock_state().core.repository.discard_pending(&record);
             return Err(provider_error(error));
         }
         let activation = (|| {
-            let mut locked = state.lock().expect("server state mutex poisoned");
+            let mut locked = state.lock_state();
             let mut candidate = locked.core.tasks.clone();
             let task = candidate
                 .create(
@@ -213,8 +215,7 @@ impl Coordinator {
 
     fn abandon(&self, state: &Arc<Mutex<ServerState>>, record: &OriginRecord) {
         let abandoned = state
-            .lock()
-            .expect("server state mutex poisoned")
+            .lock_state()
             .core
             .repository
             .abandon_origin(record)
@@ -225,12 +226,7 @@ impl Coordinator {
     }
 
     fn cleanup(&self, state: &Arc<Mutex<ServerState>>) {
-        let records = state
-            .lock()
-            .expect("server state mutex poisoned")
-            .core
-            .repository
-            .cleanup_records();
+        let records = state.lock_state().core.repository.cleanup_records();
         let Ok(records) = records else {
             return;
         };
@@ -249,12 +245,7 @@ impl Coordinator {
                 Err(_) => false,
             };
             if removed {
-                let _ = state
-                    .lock()
-                    .expect("server state mutex poisoned")
-                    .core
-                    .repository
-                    .ack_cleanup(&record);
+                let _ = state.lock_state().core.repository.ack_cleanup(&record);
             }
         }
     }
@@ -266,20 +257,10 @@ impl Coordinator {
             .expect("origin mutation mutex poisoned");
         // Fetch after acquiring the mutation gate. An earlier startup snapshot may
         // have become active while a request was committing.
-        let pending = state
-            .lock()
-            .expect("server state mutex poisoned")
-            .core
-            .repository
-            .pending_origins();
+        let pending = state.lock_state().core.repository.pending_origins();
         if let Ok(pending) = pending {
             for record in pending {
-                let _ = state
-                    .lock()
-                    .expect("server state mutex poisoned")
-                    .core
-                    .repository
-                    .abandon_origin(&record);
+                let _ = state.lock_state().core.repository.abandon_origin(&record);
             }
         }
         self.cleanup(state);
@@ -293,8 +274,8 @@ impl Coordinator {
     ) -> Option<RpcResponse> {
         // A live legacy task already prevents typed reservation of its ID.
         // Keep unrelated HTTP controls independent of a waiting provider.
-        {
-            let mut locked = state.lock().expect("server state mutex poisoned");
+        let original = {
+            let mut locked = state.lock_state();
             match locked.core.repository.has_origin(id) {
                 Ok(false) => {
                     if locked.core.tasks.get(id).is_none() {
@@ -313,44 +294,61 @@ impl Coordinator {
                     drop(locked);
                     return remove_active_http_task(state, request, mutation);
                 }
-                Ok(true) => {}
+                Ok(true) => match locked.core.repository.active_origin(id) {
+                    Ok(Some(origin)) if origin.task_id == id.as_str() => origin,
+                    Ok(_) => return reply_error(request, conflict()),
+                    Err(_) => return reply_error(request, internal()),
+                },
                 Err(_) => return reply_error(request, internal()),
             }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let fence = {
+            let _mutation = self
+                .mutation
+                .lock()
+                .expect("origin mutation mutex poisoned");
+            let mut s = state.lock_state();
+            match s.core.repository.active_origin(id) {
+                Ok(Some(current)) if current == original => {}
+                Ok(_) => return reply_error(request, conflict()),
+                Err(_) => return reply_error(request, internal()),
+            }
+            match ftp_recovery::begin_remove(&mut s, &original) {
+                Ok(fence) => fence,
+                Err(error) => return reply_error(request, error),
+            }
+        };
+        if let Err(error) = fence.cancel_and_wait(deadline) {
+            return reply_error(request, error);
         }
-        let _mutation = self
+        #[cfg(test)]
+        ftp_recovery::hook(state, "after-remove-join");
+        let mutation = self
             .mutation
             .lock()
             .expect("origin mutation mutex poisoned");
-        let result = {
-            let mut locked = state.lock().expect("server state mutex poisoned");
-            match locked.core.repository.active_origin(id) {
-                Ok(Some(origin)) => locked
-                    .core
-                    .remove_task(id)
-                    .map(|_| {
-                        locked
-                            .namespace
-                            .end_prepared_parent_exclusion(&origin.operation_id);
-                        locked
-                            .ftp_candidates
-                            .retain(|candidate| candidate.operation_id() != origin.operation_id);
-                    })
-                    .map_err(|_| internal()),
-                Ok(None) => Err(RpcErrorObject::invalid_params(
-                    "typed task changed during removal",
-                )),
-                Err(_) => Err(internal()),
+        {
+            let mut state = state.lock_state();
+            let s = &mut *state;
+            match s.core.repository.active_origin(id) {
+                Ok(Some(current)) if &current == fence.origin() => {}
+                Ok(_) => return reply_error(request, conflict()),
+                Err(_) => return reply_error(request, internal()),
             }
-        };
-        match result {
-            Ok(()) => {
-                self.cleanup(state);
-                drop(_mutation);
-                dispatch_available_http_tasks(state);
-                reply_bool(request, true)
+            if let Err(e) = s.core.remove_ftp_operation(fence.origin()) {
+                return reply_error(
+                    request,
+                    RpcErrorObject::internal_error(format!("FTP removal failed: {e:?}")),
+                );
             }
-            Err(error) => reply_error(request, error),
+            s.ftp.removed(&mut s.namespace, fence.origin());
+            refresh_http_bandwidth(s);
         }
+        self.cleanup(state);
+        drop(mutation);
+        dispatch_available_http_tasks(state);
+        reply_bool(request, true)
     }
 }
 
@@ -392,7 +390,7 @@ pub fn capabilities(tls: bool) -> Value {
 
 pub fn spawn_recovery(state: &Arc<Mutex<ServerState>>) {
     let state = Arc::clone(state);
-    let origins = Arc::clone(&state.lock().expect("server state mutex poisoned").origins);
+    let origins = Arc::clone(&state.lock_state().origins);
     if std::thread::Builder::new()
         .name("origin-cleanup".into())
         .spawn(move || origins.recover(&state))

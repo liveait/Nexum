@@ -97,7 +97,7 @@ impl Fixture {
             namespace: opened.namespace,
             worker_leases: HashMap::new(),
             queued_namespace_errors: HashMap::new(),
-            ftp_candidates: opened.ftp_candidates,
+            ftp: opened.ftp,
             completed_cleanup: opened.completed_cleanup,
             _data_dir_lock: lock_data_dir(&root).unwrap(),
             data_dir: root.clone(),

@@ -224,6 +224,7 @@ fn pause_and_cancel_during_hash_preserve_every_entry() {
                 .unwrap();
             let requested = state.pause_requested;
             drop(state);
+            assert!(control.is_pause_requested());
             release.send(()).unwrap();
             assert!(requested);
             assert_eq!(waiter.join().unwrap(), Ok(true));

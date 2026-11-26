@@ -440,7 +440,7 @@ fn state_for(fixture: &RecoveryFixture, opened: OpenedCore) -> ServerState {
         namespace: opened.namespace,
         worker_leases: HashMap::new(),
         queued_namespace_errors: HashMap::new(),
-        ftp_candidates: opened.ftp_candidates,
+        ftp: opened.ftp,
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: lock_data_dir(&fixture.data).unwrap(),
         data_dir: fixture.data.clone(),
@@ -769,7 +769,7 @@ mod session_routing {
             fixture,
             OpenedCore {
                 namespace: DownloadNamespace::new(Default::default()),
-                ftp_candidates: vec![],
+                ftp: Default::default(),
                 completed_cleanup: HashSet::new(),
                 core,
                 pending_completions: HashSet::new(),
