@@ -345,9 +345,9 @@ impl Coordinator {
             s.ftp.removed(&mut s.namespace, fence.origin());
             refresh_http_bandwidth(s);
         }
+        kick_transfer_dispatch(state);
         self.cleanup(state);
         drop(mutation);
-        dispatch_available_http_tasks(state);
         reply_bool(request, true)
     }
 }

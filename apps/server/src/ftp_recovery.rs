@@ -69,6 +69,7 @@ struct Registration {
     lease: Option<FtpParentLease>,
     joined: bool,
     terminal: bool,
+    unresolved_diagnostic: Option<String>,
 }
 
 struct Worker {
@@ -213,6 +214,7 @@ pub(super) fn claim(
                 lease: pending.lease.take(),
                 joined: false,
                 terminal: false,
+                unresolved_diagnostic: None,
             },
         );
         refresh_http_bandwidth(state);
@@ -312,6 +314,8 @@ impl Launch {
                         let _ = handoff.send(());
                         while let Ok(OwnerMessage::Cancel) = messages.recv() {
                             owner.control.cancel();
+                            #[cfg(test)]
+                            hook(&state_for_owner, "cancel-delivered");
                         }
                         handle.join().ok()
                     }
@@ -359,8 +363,10 @@ fn settle_join(
                     // exact surviving registration; rejected terminal writes stay owned.
                     persist_failure(
                         &mut s,
+                        &id,
                         &fence,
                         "FTP publication worker exited without settlement",
+                        None,
                     )
                 }
                 _ => false,
@@ -374,14 +380,84 @@ fn settle_join(
     kick_transfer_dispatch(state);
 }
 
-fn persist_failure(s: &mut ServerState, fence: &FtpRecoverySnapshot, diagnostic: &str) -> bool {
-    match s.core.fail_ftp_recovery(fence, diagnostic) {
+// Recovery may carry opaque storage text, paths or identifiers inside CoreError.
+// Only finite, public error classes enter the retained control response.
+fn retained_cause(error: &CoreError) -> &str {
+    use nexum_core::nexum_storage::StorageError;
+    match error {
+        CoreError::Storage(StorageError::Busy) => "database busy",
+        CoreError::Storage(StorageError::NotFound(_)) => "task no longer exists",
+        CoreError::Storage(StorageError::AlreadyExists(_)) => "task already exists",
+        CoreError::Storage(StorageError::Other(message)) => match message.as_str() {
+            "FTP attempt conflict" | "FTP publication task changed" => "publication fence changed",
+            _ => "storage rejected the operation",
+        },
+        CoreError::Engine(EngineError::Cancelled) => "worker cancelled",
+        CoreError::Engine(EngineError::UnsupportedOperation(_)) => {
+            "unsupported platform or operation"
+        }
+        CoreError::Engine(EngineError::Failed(message)) => match message.as_str() {
+            public @ ("FTP local file does not match proof"
+            | "FTP held file identity mismatch"
+            | "FTP publication authorization mismatch"
+            | "invalid FTP publication plan"
+            | "FTP publication decision panicked"
+            | "invalid FTP proof"
+            | "FTP resume binding mismatch") => public,
+            _ => {
+                // Compare against Engine's own bounded rendering of common local I/O failures.
+                use nexum_core::nexum_engine::ftp::FtpPublicationError;
+                for kind in [
+                    io::ErrorKind::NotFound,
+                    io::ErrorKind::AlreadyExists,
+                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::InvalidData,
+                    io::ErrorKind::NotADirectory,
+                ] {
+                    if *message == FtpPublicationError::Namespace(kind).to_string() {
+                        return message;
+                    }
+                }
+                "publication evidence or filesystem check failed"
+            }
+        },
+        CoreError::Engine(EngineError::TaskNotFound(_)) => "worker task no longer exists",
+        CoreError::Task(_) => "task state rejected the operation",
+        CoreError::Scheduler(_) => "scheduler rejected the operation",
+        CoreError::Resolver(_) | CoreError::Plugin(_) => "recovery operation failed",
+    }
+}
+
+fn persist_failure(
+    s: &mut ServerState,
+    id: &TaskId,
+    fence: &FtpRecoverySnapshot,
+    stage: &'static str,
+    primary: Option<&CoreError>,
+) -> bool {
+    let diagnostic = primary
+        .map(|error| format!("FTP publication recovery: {error:?}"))
+        .unwrap_or_else(|| stage.to_owned());
+    match s.core.fail_ftp_recovery(fence, &diagnostic) {
         Ok(()) => {
             refresh_http_bandwidth(s);
             true
         }
-        Err(error) => {
-            eprintln!("FTP publication failure could not be persisted: {error:?}");
+        Err(settlement) => {
+            let reason = primary.map(retained_cause).unwrap_or("worker unavailable");
+            let detail = format!(
+                "FTP recovery unresolved while {stage} ({reason}) and saving Failed ({})",
+                retained_cause(&settlement)
+            );
+            let registration = s
+                .ftp
+                .active
+                .get_mut(id)
+                .expect("worker retains its exact registration through settlement");
+            // Task IDs are caller supplied. Bind this detail to the live origin
+            // and expose it by task control without echoing a raw ID or URL.
+            eprintln!("{detail}");
+            registration.unresolved_diagnostic = Some(detail);
             false
         }
     }
@@ -404,24 +480,36 @@ pub(super) fn run_worker(
         };
         (id.clone(), r.worker.clone(), s.data_dir.clone())
     };
-    let result: Result<_, CoreError> = (|| {
+    let result: Result<_, (&'static str, CoreError)> = (|| {
         if !cfg!(target_os = "macos") {
-            return Err(EngineError::UnsupportedOperation(
-                "offline FTP publication recovery requires macOS",
-            )
-            .into());
+            return Err((
+                "checking platform support",
+                EngineError::UnsupportedOperation(
+                    "offline FTP publication recovery requires macOS",
+                )
+                .into(),
+            ));
         }
         hook(&state, "before-open");
-        let database = claim.open_worker(&data.join(DATABASE_FILE))?;
-        let objects = claim.locate(&data)?;
-        let rearm = claim.plan_rearm(&objects)?;
+        let database = claim
+            .open_worker(&data.join(DATABASE_FILE))
+            .map_err(|e| ("opening worker storage", e))?;
+        let objects = claim
+            .locate(&data)
+            .map_err(|e| ("locating publication files", e))?;
+        let rearm = claim
+            .plan_rearm(&objects)
+            .map_err(|e| ("planning publication rearm", e))?;
         hook(&state, "before-rearm");
         let prepared = {
             let mut s = state.lock_state();
             if s.ftp.removing.contains_key(&id) {
                 return Ok(FtpWorkerOutcome::Cancelled);
             }
-            let prepared = s.core.persist_ftp_recovery_rearm(&claim, rearm)?;
+            let prepared = s
+                .core
+                .persist_ftp_recovery_rearm(&claim, rearm)
+                .map_err(|e| ("saving publication rearm", e))?;
             s.ftp
                 .active
                 .get_mut(&id)
@@ -434,13 +522,17 @@ pub(super) fn run_worker(
         {
             let check = state.lock_state().ftp.check_decision.clone();
             if let Some(check) = check {
-                check(&control, &database, &objects)?;
+                check(&control, &database, &objects).map_err(|e| ("verifying publication", e))?;
             }
         }
-        let published = prepared.reconcile_on_worker(&database, &objects, &control)?;
+        let published = prepared
+            .reconcile_on_worker(&database, &objects, &control)
+            .map_err(|e| ("verifying publication", e))?;
         hook(&state, "before-complete");
         let mut s = state.lock_state();
-        s.core.complete_ftp_publication(&published)?;
+        s.core
+            .complete_ftp_publication(&published)
+            .map_err(|e| ("saving Completed", e))?;
         s.ftp.active.get_mut(&id).unwrap().terminal = true;
         s.namespace
             .end_prepared_parent_exclusion(&worker.origin.operation_id);
@@ -449,18 +541,14 @@ pub(super) fn run_worker(
     })();
     match result {
         Ok(outcome) => outcome,
-        Err(error) => {
+        Err((stage, error)) => {
             let mut s = state.lock_state();
             if s.ftp.removing.contains_key(&id) {
                 return FtpWorkerOutcome::Cancelled;
             }
             let r = s.ftp.active.get(&id).expect("unjoined claim");
             let fence = r.paused.as_ref().unwrap_or(&r.downloading).clone();
-            if persist_failure(
-                &mut s,
-                &fence,
-                &format!("FTP publication recovery: {error:?}"),
-            ) {
+            if persist_failure(&mut s, &id, &fence, stage, Some(&error)) {
                 s.ftp.active.get_mut(&id).unwrap().terminal = true;
                 FtpWorkerOutcome::Failed
             } else {

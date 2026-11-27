@@ -43,14 +43,18 @@ pub(crate) fn route_control(s: &ServerState, request: &RpcRequest, id: &TaskId) 
             };
             return Err(RpcErrorObject::invalid_params(reason));
         };
+        if origin != registration.worker.origin {
+            return Err(busy());
+        }
+        if let Some(detail) = &registration.unresolved_diagnostic {
+            return Err(RpcErrorObject::internal_error(detail.clone()));
+        }
         if registration.joined {
             return Err(RpcErrorObject::internal_error(
                 "FTP recovery worker exited with an unresolved durable disposition",
             ));
         }
-        if registration.terminal
-            || origin != registration.worker.origin
-            || !matches!(request.method.as_str(), "task.pause" | "task.resume")
+        if registration.terminal || !matches!(request.method.as_str(), "task.pause" | "task.resume")
         {
             return Err(busy());
         }

@@ -1,4 +1,5 @@
 mod decisions;
+mod removal_cleanup;
 use crate::*;
 use decisions::{concurrent_removals_recheck_after_recreation, decision_panic};
 use serde_json::json;
@@ -111,12 +112,41 @@ fn typed_routing_never_falls_through_between_claim_and_join() {
         &f,
         "ALTER TABLE task_origins RENAME TO missing_origin_table",
     );
+    assert_notification_inert(&stale, "task.pause");
     let error = rpc(&stale, "task.pause").error.unwrap();
     assert!(
         error.message.contains("provenance unavailable"),
         "{}",
         error.message
     );
+
+    let (f, original) = Fixture::new();
+    drop(original);
+    sql(
+        &f,
+        "UPDATE task_origins SET record='invalid encoded origin'; UPDATE tasks SET source='http://127.0.0.1:1/private-test' WHERE id='ftp'",
+    );
+    let malformed = Fixture::open(&f.0.join("data"));
+    assert!(
+        malformed
+            .lock_state()
+            .core
+            .repository
+            .active_origin(&"ftp".into())
+            .is_err()
+    );
+    assert_eq!(
+        malformed
+            .lock_state()
+            .core
+            .tasks
+            .get(&"ftp".into())
+            .unwrap()
+            .source
+            .as_str(),
+        "http://127.0.0.1:1/private-test"
+    );
+    assert_notification_inert(&malformed, "task.queue");
 }
 
 use super::{Worker, begin_remove, claim};
@@ -160,6 +190,50 @@ fn sql(f: &Fixture, query: &str) {
         .unwrap()
         .execute_batch(query)
         .unwrap();
+}
+// A silent generic notification can still mutate the task. Check the typed
+// disposition and then exercise the real dispatcher and HTTP admission.
+fn assert_notification_inert(state: &State, method: &str) {
+    use nexum_core::nexum_storage::TaskRepository;
+    let id = TaskId::from("ftp");
+    let snapshot = || {
+        let s = state.lock_state();
+        (
+            s.core.repository.get(&id).unwrap().unwrap(),
+            s.core.scheduler.active_len(),
+            s.core.scheduler.queued_len(),
+        )
+    };
+    let before = snapshot();
+    {
+        let mut s = state.lock_state();
+        s.core.drain_task_events();
+        s.core.drain_scheduler_events();
+    }
+    let request = RpcRequest::notification(method, Some(json!({"id":"ftp"})));
+    let route = super::route_control(&state.lock_state(), &request, &id);
+    assert!(matches!(route, super::FtpControlRoute::Handled(None)));
+    assert!(dispatch_server_request(state, &request).is_none());
+    assert!(!matches!(claim_next_http_transfer(state), Ok(Some(_))));
+    assert_eq!(snapshot(), before);
+    let mut s = state.lock_state();
+    assert!(!s.active_http.contains_key(&id));
+    assert!(s.core.drain_task_events().is_empty() && s.core.drain_scheduler_events().is_empty());
+}
+
+fn observe_hook(state: &State, point: &'static str) -> Receiver<()> {
+    let (seen, arrived) = channel();
+    let mut s = state.lock_state();
+    let previous = s.ftp.hook.take();
+    s.ftp.hook = Some(Arc::new(move |here| {
+        if here == point {
+            let _ = seen.send(());
+        }
+        if let Some(previous) = &previous {
+            previous(here);
+        }
+    }));
+    arrived
 }
 fn block(state: &State, point: &'static str) -> (Receiver<()>, SyncSender<()>) {
     let (entered, arrival) = channel();
@@ -335,42 +409,94 @@ fn pause_resume_failures_and_notifications_keep_exact_worker() {
 #[test]
 fn terminal_write_rejection_retains_exact_disposition() {
     decision_panic(false);
-    let (f, state) = Fixture::new();
-    let (entered, release) = block(&state, "before-complete");
-    let worker = launch(&state);
-    entered.recv_timeout(WAIT).unwrap();
-    assert!(worker.control.is_finished() && worker.control.is_committed());
-    sql(
+    let mut diagnostics = Vec::new();
+    for reject_completed in [true, false] {
+        let (f, state) = Fixture::new();
+        let (entered, release) = block(
+            &state,
+            if reject_completed {
+                "before-complete"
+            } else {
+                "before-reconcile"
+            },
+        );
+        let worker = launch(&state);
+        entered.recv_timeout(WAIT).unwrap();
+        if reject_completed {
+            assert!(worker.control.is_finished() && worker.control.is_committed());
+        } else {
+            fs::rename(f.0.join("downloads/source"), f.0.join("downloads/retained")).unwrap();
+        }
+        sql(
         &f,
-        "CREATE TRIGGER refuse BEFORE UPDATE ON tasks WHEN NEW.state IN ('failed','completed') BEGIN SELECT RAISE(ABORT,'no terminal'); END",
+        "CREATE TRIGGER refuse_completed BEFORE UPDATE ON tasks WHEN NEW.state='completed' BEGIN SELECT RAISE(ABORT,'private-completed-sentinel'); END;
+        CREATE TRIGGER refuse_failed BEFORE UPDATE ON tasks WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'private-failed-sentinel'); END",
     );
-    let fence = {
+        let fence = {
+            let mut s = state.lock_state();
+            s.core.drain_task_events();
+            s.core.drain_scheduler_events();
+            s.ftp.active[&"ftp".into()].downloading.clone()
+        };
+        release.send(()).unwrap();
+        joined(&worker);
         let mut s = state.lock_state();
-        s.core.drain_task_events();
-        s.core.drain_scheduler_events();
-        s.ftp.active[&"ftp".into()].downloading.clone()
-    };
-    release.send(()).unwrap();
-    joined(&worker);
-    let mut s = state.lock_state();
-    let reg = &s.ftp.active[&"ftp".into()];
-    assert!(reg.joined && reg.lease.is_none() && reg.downloading == fence);
-    assert_eq!(s.core.scheduler.active_len(), 1);
-    assert!(s.core.drain_task_events().is_empty() && s.core.drain_scheduler_events().is_empty());
-    let snapshot = s.namespace.protection_snapshot();
-    drop(s);
-    let probe =
-        HttpNamespaceProbe::probe(&[f.0.join("downloads/another")], None, &snapshot).unwrap();
-    assert!(matches!(
-        state.lock_state().namespace.reserve_http(&probe),
-        Err(NamespaceConflict::PreparedParent)
-    ));
-    assert_eq!(fs::read(f.0.join("downloads/final")).unwrap(), b"firstend");
-    assert_eq!(fs::read(f.0.join("downloads/source")).unwrap(), b"firstend");
-    assert!(!rpc(&state, "task.pause").is_success());
-    assert_eq!(view(&state), TaskState::Downloading);
-    sql(&f, "DROP TRIGGER refuse");
-    assert!(rpc(&state, "task.remove").is_success());
+        let reg = &s.ftp.active[&"ftp".into()];
+        assert!(reg.joined && reg.lease.is_none() && reg.downloading == fence);
+        assert_eq!(s.core.scheduler.active_len(), 1);
+        assert!(
+            s.core.drain_task_events().is_empty() && s.core.drain_scheduler_events().is_empty()
+        );
+        let snapshot = s.namespace.protection_snapshot();
+        drop(s);
+        let probe =
+            HttpNamespaceProbe::probe(&[f.0.join("downloads/another")], None, &snapshot).unwrap();
+        assert!(matches!(
+            state.lock_state().namespace.reserve_http(&probe),
+            Err(NamespaceConflict::PreparedParent)
+        ));
+        if reject_completed {
+            assert_eq!(fs::read(f.0.join("downloads/final")).unwrap(), b"firstend");
+            assert_eq!(fs::read(f.0.join("downloads/source")).unwrap(), b"firstend");
+        } else {
+            assert!(!f.0.join("downloads/final").exists());
+            assert_eq!(
+                fs::read(f.0.join("downloads/retained")).unwrap(),
+                b"firstend"
+            );
+        }
+        assert_notification_inert(&state, "task.pause");
+        let diagnostic = rpc(&state, "task.resume").error.unwrap().message;
+        let primary = if reject_completed {
+            "saving Completed (storage rejected the operation)".to_owned()
+        } else {
+            format!(
+                "verifying publication ({})",
+                nexum_core::nexum_engine::ftp::FtpPublicationError::Namespace(
+                    io::ErrorKind::NotFound
+                )
+            )
+        };
+        assert!(
+            diagnostic.contains(&primary)
+                && diagnostic.contains("saving Failed (storage rejected the operation)"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("sentinel")
+                && !diagnostic.contains(f.0.to_str().unwrap())
+                && diagnostic.len() <= 256
+        );
+        diagnostics.push(diagnostic);
+        assert!(!rpc(&state, "task.pause").is_success());
+        assert_eq!(view(&state), TaskState::Downloading);
+        sql(
+            &f,
+            "DROP TRIGGER refuse_completed; DROP TRIGGER refuse_failed",
+        );
+        assert!(rpc(&state, "task.remove").is_success());
+    }
+    assert_ne!(diagnostics[0], diagnostics[1]);
 }
 
 #[test]
@@ -386,6 +512,7 @@ fn cancel_remove_waits_for_join_and_fences_id_reuse() {
             assert!(worker.control.is_finished());
             assert_eq!(state.lock_state().core.scheduler.active_len(), 0);
         }
+        let accepted = observe_hook(&state, "cancel-delivered");
         let fence = begin_remove(&mut state.lock_state(), &worker.origin).unwrap();
         let fence2 = begin_remove(&mut state.lock_state(), &worker.origin).unwrap();
         assert!(
@@ -395,6 +522,10 @@ fn cancel_remove_waits_for_join_and_fences_id_reuse() {
         );
         assert!(state.lock_state().ftp.active[&"ftp".into()].lease.is_some());
         assert!(!rpc(&state, "task.resume").is_success());
+        assert_notification_inert(&state, "task.resume");
+        accepted
+            .recv_timeout(WAIT)
+            .expect("owner must deliver cancellation before the verifier is released");
         release.send(()).unwrap();
         fence2.cancel_and_wait(Instant::now() + WAIT).unwrap();
         assert_eq!(f.0.join("downloads/final").exists(), point == "before-exit");
@@ -473,12 +604,16 @@ fn ftp_slot_changes_refresh_existing_http_caps() {
         entered.recv_timeout(WAIT).unwrap();
         assert_eq!(cap.bytes_per_second(), Some(512));
         if disposition == "remove" {
+            let accepted = observe_hook(&state, "cancel-delivered");
             let fence = begin_remove(&mut state.lock_state(), &worker.origin).unwrap();
             assert!(
                 fence
                     .cancel_and_wait(Instant::now() + Duration::from_millis(25))
                     .is_err()
             );
+            accepted
+                .recv_timeout(WAIT)
+                .expect("owner did not deliver cancel");
             release.send(()).unwrap();
             joined(&worker);
             assert_eq!(cap.bytes_per_second(), Some(512));

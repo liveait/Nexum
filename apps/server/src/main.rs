@@ -1378,7 +1378,11 @@ fn kick_transfer_dispatch(state: &Arc<Mutex<ServerState>>) {
     let state = state.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("transfer-dispatch".into())
-        .spawn(move || dispatch_available_http_tasks(&state))
+        .spawn(move || {
+            dispatch_available_http_tasks(&state);
+            #[cfg(test)]
+            ftp_recovery::hook(&state, "after-background-dispatch");
+        })
     {
         eprintln!("could not start transfer dispatch: {e}");
     }
