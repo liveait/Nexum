@@ -17,7 +17,7 @@ use nexum_resolver::{ResolveRequest, ResolveResult, ResolverError, ResolverRegis
 use nexum_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, SchedulerEvent};
 use nexum_storage::{InMemoryRepository, StorageError, StoredTask, TaskRepository};
 use nexum_task::{DownloadTask, TaskService, TaskServiceError, TaskState};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum CoreError {
@@ -60,8 +60,16 @@ impl From<PluginError> for CoreError {
     }
 }
 
+/// Durable final state awaiting its owner's off-lock completion cleanup.
+#[must_use]
+pub struct PersistedTaskCompletion {
+    original: DownloadTask,
+    progress: nexum_domain::Progress,
+}
+
 /// Core orchestration with an injectable task repository.
 pub struct Core<R: TaskRepository = InMemoryRepository> {
+    deferred_completions: HashMap<TaskId, Arc<PersistedTaskCompletion>>,
     pub tasks: TaskService,
     pub scheduler: Scheduler,
     pub repository: R,
@@ -83,6 +91,7 @@ impl<R: TaskRepository> Core<R> {
         repository: R,
     ) -> Result<Self, SchedulerError> {
         Ok(Self {
+            deferred_completions: HashMap::new(),
             tasks: TaskService::new(),
             scheduler: Scheduler::new(scheduler_config)?,
             repository,
@@ -405,11 +414,78 @@ impl<R: TaskRepository> Core<R> {
         progress: nexum_domain::Progress,
     ) -> Result<(), CoreError> {
         self.commit_task_change(id, |tasks, scheduler| {
-            tasks.update_progress(id, progress)?;
-            tasks.set_error(id, None)?;
-            scheduler.mark_finished(tasks, id, TaskState::Completed)?;
-            Ok(())
+            Self::install_completion(tasks, scheduler, id, progress)
         })
+    }
+
+    fn install_completion(
+        tasks: &mut TaskService,
+        scheduler: &mut Scheduler,
+        id: &TaskId,
+        progress: nexum_domain::Progress,
+    ) -> Result<(), CoreError> {
+        tasks.update_progress(id, progress)?;
+        tasks.set_error(id, None)?;
+        scheduler.mark_finished(tasks, id, TaskState::Completed)?;
+        Ok(())
+    }
+
+    /// Commit the whole completed row before cleanup. Keep the active slot,
+    /// prior visible progress and events until the owner presents this ticket.
+    pub fn persist_task_completion(
+        &mut self,
+        id: &TaskId,
+        progress: nexum_domain::Progress,
+    ) -> Result<Arc<PersistedTaskCompletion>, CoreError> {
+        self.ensure_task_writable(id)?;
+        let original = self
+            .tasks
+            .get(id)
+            .ok_or_else(|| TaskServiceError::NotFound(id.clone()))?
+            .clone();
+        let mut completed = original.clone();
+        completed
+            .transition_to(TaskState::Completed)
+            .map_err(TaskServiceError::from)?;
+        completed.progress = progress.clone();
+        completed.last_error = None;
+        self.repository.update(completed.into())?;
+        let ticket = Arc::new(PersistedTaskCompletion { original, progress });
+        self.deferred_completions.insert(id.clone(), ticket.clone());
+        Ok(ticket)
+    }
+
+    /// Publish exactly the durable completion issued by this Core for the
+    /// surviving task. Apply only its delta to the live scheduler and events.
+    pub fn publish_task_completion(
+        &mut self,
+        ticket: Arc<PersistedTaskCompletion>,
+    ) -> Result<(), CoreError> {
+        let id = &ticket.original.id;
+        if !self
+            .deferred_completions
+            .get(id)
+            .is_some_and(|pending| Arc::ptr_eq(pending, &ticket))
+            || self.tasks.get(id) != Some(&ticket.original)
+        {
+            return Err(StorageError::Other("stale completion ticket".into()).into());
+        }
+        Self::install_completion(
+            &mut self.tasks,
+            &mut self.scheduler,
+            id,
+            ticket.progress.clone(),
+        )?;
+        self.deferred_completions.remove(id);
+        Ok(())
+    }
+
+    fn ensure_task_writable(&self, id: &TaskId) -> Result<(), CoreError> {
+        if self.deferred_completions.contains_key(id) {
+            Err(StorageError::Busy.into())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn finish_task_with_error(
@@ -443,6 +519,24 @@ impl<R: TaskRepository> Core<R> {
         })
     }
 
+    /// Settle known invalid receipt evidence without claiming a scheduler
+    /// slot or entering the transfer retry loop.
+    pub fn fail_queued_recovery(
+        &mut self,
+        expected: &DownloadTask,
+        error: String,
+    ) -> Result<(), CoreError> {
+        if self.tasks.get(&expected.id) != Some(expected) {
+            return Err(StorageError::Other("queued recovery task changed".into()).into());
+        }
+        self.commit_task_change(&expected.id, |tasks, scheduler| {
+            tasks.fail_queued_recovery(&expected.id)?;
+            tasks.set_error(&expected.id, Some(error))?;
+            scheduler.forget_task(&expected.id, TaskState::Queued);
+            Ok(())
+        })
+    }
+
     pub fn update_progress(
         &mut self,
         id: &TaskId,
@@ -455,6 +549,7 @@ impl<R: TaskRepository> Core<R> {
     }
 
     pub fn remove_task(&mut self, id: &TaskId) -> Result<DownloadTask, CoreError> {
+        self.ensure_task_writable(id)?;
         let mut tasks = self.tasks.clone();
         let mut scheduler = self.scheduler.clone();
         let previous_state = tasks
@@ -494,6 +589,7 @@ impl<R: TaskRepository> Core<R> {
         tasks: TaskService,
         scheduler: Scheduler,
     ) -> Result<(), CoreError> {
+        self.ensure_task_writable(id)?;
         let task = tasks
             .get(id)
             .ok_or_else(|| StorageError::NotFound(id.clone()))?
@@ -505,6 +601,7 @@ impl<R: TaskRepository> Core<R> {
     }
 
     pub fn persist_task(&mut self, id: &TaskId) -> Result<(), CoreError> {
+        self.ensure_task_writable(id)?;
         let task = self
             .tasks
             .get(id)
@@ -929,6 +1026,113 @@ mod tests {
         assert!(core.complete_task(&id, Progress::new(42, None)).is_err());
         assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Created);
         assert_eq!(core.tasks.get(&id).unwrap().progress.downloaded_bytes, 0);
+    }
+
+    #[test]
+    fn deferred_completion_is_bound_to_one_live_claim_and_core() {
+        let id = TaskId::from("repeat");
+        let seed = |c: &mut Core<WriteFailureRepository>| {
+            let (source, destination) = task_source();
+            c.create_task(id.clone(), source, destination).unwrap();
+            c.queue_task(&id, Priority::NORMAL).unwrap();
+            c.claim_queued(&id).unwrap();
+            c.drain_task_events();
+            c.drain_scheduler_events();
+        };
+        let mut core = Core::with_repository(config(), WriteFailureRepository::default()).unwrap();
+        let mut other = Core::with_repository(config(), WriteFailureRepository::default()).unwrap();
+        seed(&mut core);
+        seed(&mut other);
+        core.repository.fail_updates = true;
+        assert!(
+            core.persist_task_completion(&id, Progress::new(42, Some(42)))
+                .is_err()
+        );
+        assert_eq!(
+            core.repository.get(&id).unwrap().unwrap().state,
+            TaskState::Downloading
+        );
+        core.repository.fail_updates = false;
+        let progress = Progress::new(42, Some(42));
+        let ticket = core.persist_task_completion(&id, progress.clone()).unwrap();
+        let foreign = other
+            .persist_task_completion(&id, progress.clone())
+            .unwrap();
+        assert!(other.publish_task_completion(ticket.clone()).is_err());
+        assert!(core.publish_task_completion(foreign.clone()).is_err());
+        for result in [
+            core.persist_task(&id),
+            core.update_progress(&id, Progress::default()),
+            core.remove_task(&id).map(|_| ()),
+        ] {
+            assert_eq!(result, Err(CoreError::Storage(StorageError::Busy)));
+        }
+        let stored = core.repository.get(&id).unwrap().unwrap();
+        assert_eq!(
+            (stored.state, stored.progress),
+            (TaskState::Completed, progress.clone())
+        );
+        assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Downloading);
+        assert_eq!(core.scheduler.active_len(), 1);
+        assert!(core.drain_task_events().is_empty() && core.drain_scheduler_events().is_empty());
+        other.publish_task_completion(foreign).unwrap();
+        core.publish_task_completion(ticket.clone()).unwrap();
+        core.remove_task(&id).unwrap();
+        seed(&mut core);
+        let replacement = core.persist_task_completion(&id, progress).unwrap();
+        assert!(core.publish_task_completion(ticket).is_err());
+        assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Downloading);
+        assert!(core.drain_task_events().is_empty() && core.drain_scheduler_events().is_empty());
+        core.publish_task_completion(replacement).unwrap();
+        assert_eq!(core.scheduler.active_len(), 0);
+    }
+
+    #[test]
+    fn invalid_queued_recovery_commits_only_its_queued_snapshot() {
+        let mut core = Core::with_repository(config(), WriteFailureRepository::default()).unwrap();
+        let id = TaskId::from("invalid-receipt");
+        let (source, destination) = task_source();
+        let stale = core.create_task(id.clone(), source, destination).unwrap();
+        core.queue_task(&id, Priority::NORMAL).unwrap();
+        let queued = core.tasks.get(&id).unwrap().clone();
+        core.drain_task_events();
+        core.drain_scheduler_events();
+        assert!(core.fail_queued_recovery(&stale, "stale".into()).is_err());
+        core.repository.fail_updates = true;
+        assert!(
+            core.fail_queued_recovery(&queued, "bad binding".into())
+                .is_err()
+        );
+        assert_eq!(core.scheduler.queued_len(), 1);
+        assert_eq!(
+            core.repository.get(&id).unwrap().unwrap(),
+            queued.clone().into()
+        );
+        assert!(core.drain_task_events().is_empty() && core.drain_scheduler_events().is_empty());
+        core.repository.fail_updates = false;
+        core.fail_queued_recovery(&queued, "bad binding".into())
+            .unwrap();
+        assert_eq!(
+            (core.scheduler.queued_len(), core.scheduler.active_len()),
+            (0, 0)
+        );
+        assert_eq!(
+            core.tasks.get(&id).unwrap().last_error.as_deref(),
+            Some("bad binding")
+        );
+        assert_eq!(
+            core.repository.get(&id).unwrap().unwrap().state,
+            TaskState::Failed
+        );
+        assert!(matches!(
+            core.drain_task_events().as_slice(),
+            [nexum_task::TaskEvent::StateChanged {
+                from: TaskState::Queued,
+                to: TaskState::Failed,
+                ..
+            }]
+        ));
+        assert!(core.drain_scheduler_events().is_empty());
     }
 
     #[test]

@@ -1744,3 +1744,155 @@ mod session_routing {
         }
     }
 }
+
+#[test]
+fn durable_http_completion_is_visible_after_worker_cleanup() {
+    for damage_receipt in [false, true] {
+        check_http_completion_visibility(damage_receipt);
+    }
+}
+
+fn check_http_completion_visibility(damage_receipt: bool) {
+    let f = RecoveryFixture::new();
+    let id = TaskId::from("recover");
+    let db = f.data.join(DATABASE_FILE);
+    let mut repository = SqliteRepository::open(&db).unwrap();
+    let mut row = repository.get(&id).unwrap().unwrap();
+    row.progress = Default::default();
+    repository.update(row).unwrap();
+    let opened = open_core(&f.data, BandwidthPolicyKind::Unlimited).unwrap();
+    let state = Arc::new(Mutex::new(state_for(&f, opened)));
+    let transfer = claim_next_http_transfer(&state).unwrap().unwrap();
+    let rpc = |method, params| {
+        dispatch_server_request(&state, &RpcRequest::new(1, method, params))
+            .unwrap()
+            .result
+            .unwrap()
+    };
+    let events = {
+        let mut s = state.lock_state();
+        collect_core_events(&mut s);
+        s.events.subscribe().1
+    };
+    let (entered, after_commit) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    *transfer.completion.before_cleanup.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(5));
+    }));
+    let worker_state = state.clone();
+    let worker = std::thread::spawn(move || run_http_transfer(worker_state, transfer));
+    after_commit.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stored = repository.get(&id).unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Completed);
+    assert_eq!(stored.progress.downloaded_bytes, 14);
+    let receipt = completion_receipt_path(&f.context);
+    assert!(receipt.exists());
+    let view = rpc("task.get", Some(json!({"id":"recover"})));
+    let list = rpc("task.list", None);
+    rpc(
+        "task.create",
+        Some(
+            json!({"id":"other", "source":"http://localhost/other","destination":f.root.join("other")}),
+        ),
+    );
+    assert_eq!(
+        rpc("task.get", Some(json!({"id":"other"})))["state"],
+        "Created"
+    );
+    let (slots, leased) = {
+        let mut s = state.lock_state();
+        collect_core_events(&mut s);
+        (
+            s.core.scheduler.active_len(),
+            s.worker_leases.contains_key(&id),
+        )
+    };
+    let early: Vec<_> = events
+        .try_iter()
+        .filter(|e| e.params.data["task_id"] == "recover")
+        .collect();
+    if damage_receipt {
+        std::fs::write(&receipt, b"changed after durable completion").unwrap();
+    }
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(view["state"], "Downloading");
+    assert_eq!(view["downloaded_bytes"], 0);
+    assert_eq!(list[0], view);
+    assert_eq!(slots, 1);
+    assert!(leased && early.is_empty(), "{early:?}");
+    assert_eq!(
+        state.lock_state().pending_completions.contains(&id),
+        damage_receipt
+    );
+    if damage_receipt {
+        assert_eq!(
+            std::fs::read(&receipt).unwrap(),
+            b"changed after durable completion"
+        );
+    } else {
+        assert!(!receipt.exists());
+    }
+    assert_eq!(std::fs::read(&f.destination).unwrap(), b"complete bytes");
+    assert_eq!(
+        rpc("task.get", Some(json!({"id":"recover"})))["state"],
+        "Completed"
+    );
+    assert_eq!(
+        rpc("task.get", Some(json!({"id":"other"})))["state"],
+        "Created"
+    );
+    collect_core_events(&mut state.lock_state());
+    let delivered: Vec<_> = events
+        .try_iter()
+        .map(|e| (e.params.event, e.params.data))
+        .collect();
+    assert!(
+        delivered
+            .iter()
+            .any(|(e, d)| e == "task.progress" && d["downloaded_bytes"] == 14)
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|(e, d)| e == "task.state_changed" && d["to"] == "Completed")
+    );
+    assert!(delivered.iter().any(|(e, _)| e == "scheduler.completed"));
+}
+
+#[test]
+fn bound_http_receipt_keeps_queued_disposition_while_namespace_is_busy() {
+    let f = RecoveryFixture::new();
+    let opened = open_core(&f.data, BandwidthPolicyKind::Unlimited).unwrap();
+    let state = Arc::new(Mutex::new(state_for(&f, opened)));
+    let snapshot = state.lock_state().namespace.protection_snapshot();
+    let probe = probe_http_paths(Some(&f.destination), &f.context, &snapshot).unwrap();
+    let competing = state.lock_state().namespace.reserve_http(&probe).unwrap();
+    let refused = claim_next_http_transfer(&state).err().unwrap();
+    assert!(refused.message.contains("busy"), "{refused:?}");
+    let row = SqliteRepository::open(f.data.join(DATABASE_FILE))
+        .unwrap()
+        .get(&"recover".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, TaskState::Queued);
+    let mut s = state.lock_state();
+    assert_eq!(s.core.scheduler.queued_len(), 1);
+    assert_eq!(s.core.scheduler.active_len(), 0);
+    s.namespace.release_http(competing);
+    drop(s);
+    let transfer = claim_next_http_transfer(&state).unwrap().unwrap();
+    assert!(transfer.recovery_only);
+    run_http_transfer(state.clone(), transfer);
+    assert_eq!(
+        state
+            .lock_state()
+            .core
+            .tasks
+            .get(&"recover".into())
+            .unwrap()
+            .state,
+        TaskState::Completed
+    );
+}

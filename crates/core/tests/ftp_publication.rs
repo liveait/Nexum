@@ -1009,12 +1009,9 @@ fn ftp_recovery_catalog_covers_orphans_without_authority() {
     let proof = fresh.recover_server_publications(|_| false).unwrap();
     assert!(proof.candidates.is_empty());
     assert!(proof.protections.protects_file(&identity));
-    assert!(
-        proof
-            .protections
-            .bound_parents()
-            .any(|(path, id)| path == f.0.join("downloads") && id == &parent)
-    );
+    // A proof without a plan protects the physical file across a directory
+    // rename. It has neither named leaves nor a quarantined parent to refresh.
+    assert_eq!(proof.protections.bound_parents().count(), 0);
     assert_eq!(proof.protections.named_protections().count(), 0);
     assert!(!proof.protections.blocks_prepared_parent(&parent));
     owner

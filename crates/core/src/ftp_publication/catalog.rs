@@ -62,6 +62,7 @@ impl FtpProtectionCatalog {
     pub fn bound_parents(&self) -> impl Iterator<Item = (&Path, &FtpNamespaceIdentity)> {
         self.entries
             .iter()
+            .filter(|entry| entry.named || entry.quarantined)
             .map(|e| (e.parent.as_path(), e.protection.parent_identity()))
     }
     pub fn end_prepared_parent_exclusion(&mut self, operation_id: &str) {

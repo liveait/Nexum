@@ -404,6 +404,8 @@ enum HttpWorkerOutcome {
 
 #[derive(Default)]
 struct HttpWorkerCompletion {
+    #[cfg(test)]
+    before_cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     outcome: Mutex<Option<HttpWorkerOutcome>>,
     wake: Condvar,
 }
@@ -861,7 +863,7 @@ fn complete_http_transfer(
     };
     let dispatch_next = !cancelled;
 
-    let mut cleanup = false;
+    let mut completion = None;
     {
         let mut state = state.lock_state();
 
@@ -869,23 +871,23 @@ fn complete_http_transfer(
             match result {
                 Ok(progress) => {
                     state.pending_completions.insert(id.clone());
-                    let finish_result = state.core.complete_task(id, progress);
-                    if let Err(error) = finish_result {
-                        outcome = HttpWorkerOutcome::Failed;
-                        eprintln!("task {id} completion failed: {error:?}");
-                        // Bytes and their receipt are already complete. A
-                        // database failure must not enqueue another network
-                        // attempt, including on the initial fresh download.
-                        if let Err(finish_error) = state.core.fail_task_without_retry(
-                            id,
-                            format!("could not finalize HTTP transfer: {error:?}"),
-                        ) {
-                            eprintln!(
-                                "task {id} failure state could not be saved: {finish_error:?}"
-                            );
+                    match state.core.persist_task_completion(id, progress) {
+                        Err(error) => {
+                            outcome = HttpWorkerOutcome::Failed;
+                            eprintln!("task {id} completion failed: {error:?}");
+                            // Bytes and their receipt are already complete. A
+                            // database failure must not enqueue another network
+                            // attempt, including on the initial fresh download.
+                            if let Err(finish_error) = state.core.fail_task_without_retry(
+                                id,
+                                format!("could not finalize HTTP transfer: {error:?}"),
+                            ) {
+                                eprintln!(
+                                    "task {id} failure state could not be saved: {finish_error:?}"
+                                );
+                            }
                         }
-                    } else {
-                        cleanup = true;
+                        Ok(ticket) => completion = Some(ticket),
                     }
                 }
                 Err(error) => {
@@ -902,7 +904,13 @@ fn complete_http_transfer(
         }
     }
 
-    let cleaned = cleanup
+    #[cfg(test)]
+    if completion.is_some()
+        && let Some(barrier) = transfer.completion.before_cleanup.lock().unwrap().take()
+    {
+        barrier();
+    }
+    let cleaned = completion.is_some()
         && match cleanup_completion_partial(
             completion_context,
             &transfer.source,
@@ -918,6 +926,13 @@ fn complete_http_transfer(
             }
         };
     let mut locked = state.lock_state();
+    if let Some(ticket) = completion {
+        locked
+            .core
+            .publish_task_completion(ticket)
+            .expect("HTTP worker owns its committed completion through cleanup");
+        refresh_http_bandwidth(&locked);
+    }
     if cleaned {
         locked.pending_completions.remove(id);
     }
@@ -1160,6 +1175,21 @@ fn claim_http_selected(
         };
         let context = CompletionContext::new(id.clone(), &data);
         let observation = observe_http_receipt(&task.clone().into(), &data);
+        if let HttpReceiptObservation::ObservedInvalid(error) = observation {
+            let mut locked = state.lock_state();
+            // The owning legacy mutation spans the off-lock observation. A
+            // known invalid receipt is evidence for failure, never a fresh GET.
+            locked.pending_completions.insert(id.clone());
+            let result = locked
+                .core
+                .fail_queued_recovery(&task, format!("HTTP completion reconciliation: {error}"));
+            finish_legacy_http_mutation(&mut locked, mutation);
+            result.map_err(|e| {
+                RpcErrorObject::internal_error(format!("could not settle HTTP receipt: {e:?}"))
+            })?;
+            locked.queued_namespace_errors.remove(&id);
+            continue;
+        }
         let recovery_only = pending || !matches!(observation, HttpReceiptObservation::Absent);
         let session_factory = if recovery_only {
             None
@@ -1174,11 +1204,6 @@ fn claim_http_selected(
             }
         };
         let outcome = (|| {
-            if let HttpReceiptObservation::ObservedInvalid(error) = observation {
-                return Err(NamespaceConflict::Unavailable(format!(
-                    "HTTP completion reconciliation: {error}"
-                )));
-            }
             let path = resolve_download_path(task.destination.as_str(), &data, !recovery_only)
                 .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
             if !recovery_only && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {

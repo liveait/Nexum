@@ -55,7 +55,7 @@ fn create(
         .unwrap();
     record
 }
-fn receive(
+pub(super) fn receive(
     id: &TaskId,
     owner: &mut Owner,
     destination: &Path,

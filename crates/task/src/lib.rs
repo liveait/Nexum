@@ -210,11 +210,24 @@ impl TaskService {
 
     /// Record the terminal loss of an already parked recovery worker.
     pub fn fail_parked_recovery(&mut self, id: &TaskId) -> Result<(), TaskServiceError> {
+        self.fail_recovery_from(id, TaskState::Paused)
+    }
+
+    /// A queued recovery can lose its evidence before a worker claims it.
+    pub fn fail_queued_recovery(&mut self, id: &TaskId) -> Result<(), TaskServiceError> {
+        self.fail_recovery_from(id, TaskState::Queued)
+    }
+
+    fn fail_recovery_from(
+        &mut self,
+        id: &TaskId,
+        expected: TaskState,
+    ) -> Result<(), TaskServiceError> {
         let task = self
             .tasks
             .get_mut(id)
             .ok_or_else(|| TaskServiceError::NotFound(id.clone()))?;
-        if task.state != TaskState::Paused {
+        if task.state != expected {
             return Err(InvalidTransition {
                 from: task.state,
                 to: TaskState::Failed,
@@ -224,7 +237,7 @@ impl TaskService {
         task.state = TaskState::Failed;
         self.events.push(TaskEvent::StateChanged {
             task_id: id.clone(),
-            from: TaskState::Paused,
+            from: expected,
             to: TaskState::Failed,
         });
         Ok(())

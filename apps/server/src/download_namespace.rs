@@ -501,9 +501,9 @@ impl DownloadNamespace {
         parent: &FtpNamespaceIdentity,
         operation_id: &str,
     ) -> Result<FtpParentLease, NamespaceConflict> {
-        if let Some(error) = self.catalog.instance_error() {
-            return Err(unavailable(error));
-        }
+        // A full candidate independently binds this FTP writer. Unlocated
+        // orphan evidence bars HTTP writes; localized parent quarantine also
+        // applies to FTP writers.
         if self.catalog.quarantines_parent(parent) {
             return Err(NamespaceConflict::QuarantinedParent);
         }

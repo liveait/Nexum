@@ -4414,3 +4414,204 @@ fn ftp_recovery_standalone_converges_offline_after_producer_is_reaped() {
         11
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_healthy_publication_survives_damaged_orphan_in_server() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let parent = dir.output_path("ftp");
+    fs::create_dir(&parent).unwrap();
+    let database = dir.path().join("nexum.sqlite");
+    let (_, operation) =
+        ftp_publication_fixture::prepare(&database, &parent.join("final"), "partial");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch("INSERT INTO ftp_publications SELECT instance_id,'damaged',task_id,version,owner_generation,authorization,revision,phase,X'00' FROM ftp_publications").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = ServerProcess::start(dir.path());
+    server.wait_for_state("ftp", "Completed");
+    assert_eq!(fs::read(parent.join("final")).unwrap(), b"firstend");
+    let phase: String = db
+        .query_row(
+            "SELECT phase FROM ftp_publications WHERE operation_id=?1",
+            [&operation],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "completed");
+    server.call("task.create",Some(json!({"id":"http","source":format!("http://{}/unused",listener.local_addr().unwrap()),"destination":dir.output_path("elsewhere/target")})));
+    let refused = server.request("task.queue", Some(json!({"id":"http"})));
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("namespace unavailable"),
+        "{refused}"
+    );
+    assert_eq!(server.task_state("http"), "Queued");
+    assert!(!dir.output_path("elsewhere").exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let damaged: Vec<u8> = db
+        .query_row(
+            "SELECT plan FROM ftp_publications WHERE operation_id='damaged'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(damaged, vec![0]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_proof_only_renamed_parent_allows_unrelated_http_and_protects_alias() {
+    use nexum_core::{Core, nexum_scheduler::SchedulerConfig};
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let parent = dir.output_path("ftp");
+    fs::create_dir(&parent).unwrap();
+    let database = dir.path().join("nexum.sqlite");
+    let (endpoint, producer) = ftp_producer::ftp_server::origin(false);
+    let mut owner = Core::with_repository(
+        SchedulerConfig::default(),
+        SqliteRepository::open(database).unwrap(),
+    )
+    .unwrap();
+    ftp_producer::receive(
+        &"ftp".into(),
+        &mut owner,
+        &parent.canonicalize().unwrap().join("final"),
+        "partial",
+        endpoint,
+    );
+    producer.join().unwrap();
+    drop(owner);
+    let server = ServerProcess::start(dir.path());
+    let moved = dir.output_path("renamed");
+    fs::rename(&parent, &moved).unwrap();
+    let alias = dir.output_path("alias");
+    fs::hard_link(moved.join("partial"), &alias).unwrap();
+    let fixture = HttpFixture::new(b"unrelated");
+    let safe = dir.output_path("safe");
+    server.call(
+        "task.create",
+        Some(json!({"id":"safe","source":fixture.source,"destination":safe})),
+    );
+    server.call("task.queue", Some(json!({"id":"safe"})));
+    fixture.wait_until_connected();
+    fixture.finish();
+    server.wait_for_state("safe", "Completed");
+    assert_eq!(fs::read(safe).unwrap(), b"unrelated");
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.set_nonblocking(true).unwrap();
+    server.call("task.create",Some(json!({"id":"alias","source":format!("http://{}/unused",probe.local_addr().unwrap()),"destination":alias})));
+    let refused = server.request("task.queue", Some(json!({"id":"alias"})));
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("protected"),
+        "{refused}"
+    );
+    assert_eq!(server.task_state("alias"), "Queued");
+    assert_eq!(
+        probe.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(alias).unwrap(), b"firstend");
+    assert_eq!(server.task_state("ftp"), "Queued");
+}
+
+#[test]
+fn queued_bound_http_receipts_corrupted_before_admission_fail_without_get() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut gates = Vec::new();
+    let mut repository = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+    for n in 0..3 {
+        let gate = HttpFixture::new(b"gate");
+        let id = format!("gate-{n}");
+        let mut task = DownloadTask::new(
+            id.clone(),
+            DownloadSource::new(&gate.source),
+            Destination::new(dir.output_path(&id).to_string_lossy()),
+        );
+        task.state = TaskState::Queued;
+        repository.insert(task.into()).unwrap();
+        gates.push(gate);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut fixtures = Vec::new();
+    for id in ["malformed", "mismatched"] {
+        let fixture = CompletionFixture::published_at(
+            &dir,
+            id,
+            b"original file",
+            listener.try_clone().unwrap(),
+            &dir.output_path(id),
+        );
+        fixture.seed_task(&dir, id, TaskState::Downloading);
+        fixtures.push((id, fixture));
+    }
+    listener.set_nonblocking(true).unwrap();
+    let server = ServerProcess::start(dir.path());
+    for gate in &gates {
+        gate.wait_until_connected();
+    }
+    let mut events = server.subscribe_events();
+    let mut retained = Vec::new();
+    for (id, fixture) in &fixtures {
+        assert_eq!(server.task_state(id), "Queued");
+        let path = completion_receipt_path(&fixture.context);
+        let bytes = if *id == "malformed" {
+            b"unreadable journal".to_vec()
+        } else {
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            receipt["task_id"] = json!("changed");
+            serde_json::to_vec(&receipt).unwrap()
+        };
+        fs::write(&path, &bytes).unwrap();
+        retained.push((path, bytes));
+    }
+    for gate in gates {
+        gate.finish();
+    }
+    for (id, fixture) in &fixtures {
+        server.wait_for_state(id, "Failed");
+        let stored = repository.get(&TaskId::from(*id)).unwrap().unwrap();
+        assert_eq!(stored.state, TaskState::Failed);
+        assert!(
+            stored
+                .last_error
+                .unwrap()
+                .contains("completion reconciliation")
+        );
+        assert_eq!(fs::read(&fixture.destination).unwrap(), b"original file");
+    }
+    let mut observed = std::collections::HashSet::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while observed.len() < fixtures.len() {
+        let mut line = String::new();
+        assert!(events.read_line(&mut line).unwrap() > 0 && Instant::now() < until);
+        let event: Value = serde_json::from_str(&line).unwrap();
+        let e = &event["params"];
+        if let Some(id @ ("malformed" | "mismatched")) = e["data"]["task_id"].as_str() {
+            assert_ne!(e["event"], "scheduler.retrying");
+            if e["event"] == "task.state_changed" {
+                assert_eq!(e["data"]["from"], "Queued");
+                assert_eq!(e["data"]["to"], "Failed");
+                assert!(observed.insert(id.to_owned()));
+            }
+        }
+    }
+    for (path, bytes) in retained {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
