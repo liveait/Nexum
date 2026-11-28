@@ -1190,10 +1190,10 @@ fn claim_http_selected(
             locked.queued_namespace_errors.remove(&id);
             continue;
         }
-        let recovery_only = pending || !matches!(observation, HttpReceiptObservation::Absent);
-        let session_factory = if recovery_only {
-            None
-        } else {
+        // An inconclusive first lookup must block this claim without turning
+        // a fresh task into receipt-only recovery on its next dispatch.
+        let recovery_only = pending || matches!(observation, HttpReceiptObservation::BoundPending);
+        let session_factory = if !pending && matches!(observation, HttpReceiptObservation::Absent) {
             let mut locked = state.lock_state();
             match locked.core.engines.session_factory_for_protocol(protocol) {
                 Ok(factory) => Some(factory),
@@ -1202,8 +1202,15 @@ fn claim_http_selected(
                     return Err(RpcErrorObject::internal_error(error.to_string()));
                 }
             }
+        } else {
+            None
         };
         let outcome = (|| {
+            if let HttpReceiptObservation::LookupUnavailable(error) = observation {
+                return Err(NamespaceConflict::Unavailable(format!(
+                    "HTTP completion receipt lookup: {error}"
+                )));
+            }
             let path = resolve_download_path(task.destination.as_str(), &data, !recovery_only)
                 .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
             if !recovery_only && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
@@ -1958,6 +1965,9 @@ fn cleanup_completed_receipts(state: &Arc<Mutex<ServerState>>) {
             let lease = state.lock_state().namespace.reserve_http(&probe)?;
             let result = match observe_http_receipt(&task.clone().into(), &data) {
                 HttpReceiptObservation::Absent => Ok(()),
+                HttpReceiptObservation::LookupUnavailable(e) => {
+                    Err(NamespaceConflict::Unavailable(e.to_string()))
+                }
                 HttpReceiptObservation::ObservedInvalid(e) => {
                     Err(NamespaceConflict::Unavailable(e))
                 }
@@ -2952,7 +2962,7 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
     let mut invalid_receipts = HashMap::new();
     let recovered = core
         .recover_server_publications(|task| match observe_http_receipt(task, data_dir) {
-            HttpReceiptObservation::Absent => false,
+            HttpReceiptObservation::Absent | HttpReceiptObservation::LookupUnavailable(_) => false,
             HttpReceiptObservation::ObservedInvalid(error) => {
                 pending_completions.insert(task.id.clone());
                 invalid_receipts.insert(task.id.clone(), error);
@@ -2987,7 +2997,7 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
             continue;
         }
         match observation {
-            HttpReceiptObservation::Absent => {}
+            HttpReceiptObservation::Absent | HttpReceiptObservation::LookupUnavailable(_) => {}
             HttpReceiptObservation::BoundPending => {
                 pending_completions.insert(task.id);
             }
@@ -3015,6 +3025,8 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
 
 enum HttpReceiptObservation {
     Absent,
+    // Metadata did not establish whether the receipt exists.
+    LookupUnavailable(io::Error),
     BoundPending,
     ObservedInvalid(String),
 }
@@ -3026,7 +3038,7 @@ fn observe_http_receipt(task: &StoredTask, data_dir: &Path) -> HttpReceiptObserv
     let context = CompletionContext::new(task.id.clone(), data_dir);
     match std::fs::symlink_metadata(completion_receipt_path(&context)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return HttpReceiptObservation::Absent,
-        Err(e) => return HttpReceiptObservation::ObservedInvalid(e.to_string()),
+        Err(e) => return HttpReceiptObservation::LookupUnavailable(e),
         Ok(_) => {}
     }
     let inspected = (|| {

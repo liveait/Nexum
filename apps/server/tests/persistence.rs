@@ -4615,3 +4615,142 @@ fn queued_bound_http_receipts_corrupted_before_admission_fail_without_get() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn receipt_lookup_denied_keeps_fresh_http_queued_until_same_process_retry() {
+    let _guard = server_test_guard();
+    for restart_while_denied in [false, true] {
+        check_receipt_lookup_retry(restart_while_denied);
+    }
+}
+
+#[cfg(unix)]
+fn check_receipt_lookup_retry(restart_while_denied: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirectory(PathBuf, fs::Permissions);
+    impl Drop for RestoreDirectory {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    let dir = TestDir::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut server = ServerProcess::start(dir.path());
+    let id = "fresh";
+    let parent = dir.output_path("new-parent");
+    let destination = parent.join("file");
+    server.call(
+        "task.create",
+        Some(json!({
+            "id": id,
+            "source": format!("http://{}/file", listener.local_addr().unwrap()),
+            "destination": destination,
+        })),
+    );
+    let receipt = completion_receipt_path(&CompletionContext::new(id, dir.path()));
+    let journals = receipt.parent().unwrap();
+    fs::create_dir_all(journals).unwrap();
+    let restore = RestoreDirectory(
+        journals.to_owned(),
+        fs::metadata(journals).unwrap().permissions(),
+    );
+    fs::set_permissions(journals, fs::Permissions::from_mode(0o400)).unwrap();
+    let denied = fs::symlink_metadata(&receipt).unwrap_err();
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    server.call("task.queue", Some(json!({"id":id})));
+    let repository = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+    // Either the queue RPC or the concurrent startup dispatcher can own the
+    // probe. Observe its committed diagnostic while access is still denied.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stored = loop {
+        let row = repository.get(&id.into()).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Queued, "{row:?}");
+        if row.last_error.is_some() {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "receipt lookup was never diagnosed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    let task = server.call("task.get", Some(json!({"id":id})));
+    assert_eq!(task["state"], "Queued", "{task}");
+    assert!(
+        stored
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains(&denied.to_string())
+    );
+    assert_eq!(task["error"].as_str(), stored.last_error.as_deref());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!parent.exists());
+    if restart_while_denied {
+        server.stop();
+        server = ServerProcess::start(dir.path());
+        assert_eq!(server.task_state(id), "Queued");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!parent.exists());
+        server.stop();
+    }
+    drop(restore);
+    assert_eq!(fs::read_dir(journals).unwrap().count(), 0);
+    if restart_while_denied {
+        server = ServerProcess::start(dir.path());
+    } else {
+        assert_eq!(server.call("task.start", None), id);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("expected the original task's GET: {e}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut request = String::new();
+    let mut reader = BufReader::new(&stream);
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        request.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(request.starts_with("GET /file HTTP/1.1\r\n"));
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfirstend")
+        .unwrap();
+    drop(stream);
+    server.wait_for_state(id, "Completed");
+    let done = repository.get(&id.into()).unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Completed);
+    assert_eq!(done.progress.downloaded_bytes, 8);
+    assert_eq!(done.progress.total_bytes, Some(8));
+    assert!(done.last_error.is_none());
+    assert_eq!(fs::read(&destination).unwrap(), b"firstend");
+    #[cfg(target_os = "macos")]
+    ftp_recovery::check_digest(&destination, |cmd| cmd.spawn().unwrap());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!receipt.exists());
+}

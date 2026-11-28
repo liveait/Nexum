@@ -516,11 +516,27 @@ fn deferred_digest_failure_keeps_evidence_and_does_not_requeue() {
 fn queued_recovery_with_a_missing_receipt_and_symlink_fails_visibly() {
     let fixture = RecoveryFixture::new();
     let opened = open_core(&fixture.data, BandwidthPolicyKind::Unlimited).unwrap();
-    std::fs::remove_file(completion_receipt_path(&fixture.context)).unwrap();
+    let state = state_for(&fixture, opened);
+    // Make the receipt lookup return ENOTDIR after startup witnessed the
+    // bound evidence. A transient error must preserve its sticky disposition.
+    let receipt = completion_receipt_path(&fixture.context);
+    let journals = receipt.parent().unwrap();
+    let moved = fixture.root.join("saved-receipts");
+    std::fs::rename(journals, &moved).unwrap();
+    std::fs::write(journals, b"temporary obstruction").unwrap();
+    let (state, refused) = claim_for_test(state);
+    assert!(refused.err().unwrap().message.contains("receipt lookup"));
+    assert!(state.pending_completions.contains(&TaskId::from("recover")));
+    assert_eq!(
+        state.core.tasks.get(&"recover".into()).unwrap().state,
+        TaskState::Queued
+    );
+    std::fs::remove_file(journals).unwrap();
+    std::fs::rename(moved, journals).unwrap();
+    std::fs::remove_file(receipt).unwrap();
     let original = fixture.root.join("original");
     std::fs::rename(&fixture.destination, &original).unwrap();
     std::os::unix::fs::symlink(&original, &fixture.destination).unwrap();
-    let state = state_for(&fixture, opened);
     let (state, result) = claim_for_test(state);
     let transfer = result
         .unwrap()
