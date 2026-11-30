@@ -4721,6 +4721,8 @@ fn check_receipt_lookup_retry(restart_while_denied: bool) {
             Err(e) => panic!("expected the original task's GET: {e}"),
         }
     };
+    // macOS inherits the listener's nonblocking mode.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

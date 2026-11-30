@@ -112,6 +112,8 @@ fn typed_remove_dispatches_after_durable_release_while_tombstone_provider_is_blo
             release.send(()).unwrap();
             panic!("same-parent HTTP request must connect before credential cleanup is released");
         };
+        // macOS inherits the listener's nonblocking mode.
+        peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(WAIT)).unwrap();
         let mut reader = BufReader::new(&peer);
         let mut line = String::new();
