@@ -84,7 +84,10 @@ fn invalid() -> CoreError {
     CoreError::Engine(EngineError::Failed("invalid FTP checkpoint binding".into()))
 }
 
-fn binding(origin: &OriginRecord, instance: &str) -> Result<FtpResumeBinding, CoreError> {
+pub(super) fn binding(
+    origin: &OriginRecord,
+    instance: &str,
+) -> Result<FtpResumeBinding, CoreError> {
     if origin.version != 1
         || origin.security != "plain"
         || origin.authenticated != origin.credential.is_some()

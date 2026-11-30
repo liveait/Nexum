@@ -27,6 +27,20 @@ pub(super) fn identity(_file: &File, metadata: &Metadata) -> Result<FileIdentity
     })
 }
 
+// Match the device/inode casts and UNIX_EPOCH normalization of Unix Metadata.
+#[cfg(target_os = "macos")]
+pub(super) fn identity_from_stat(stat: &libc::stat) -> FileIdentity {
+    let created = u64::try_from(stat.st_birthtime)
+        .ok()
+        .zip(u32::try_from(stat.st_birthtime_nsec).ok())
+        .filter(|&(_, nanos)| nanos < 1_000_000_000);
+    FileIdentity {
+        device: stat.st_dev as u64,
+        file: stat.st_ino,
+        created,
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn identity(file: &File, _metadata: &Metadata) -> Result<FileIdentity, EngineError> {
     use std::os::windows::io::AsRawHandle;

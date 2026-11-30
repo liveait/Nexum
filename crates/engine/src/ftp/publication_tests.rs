@@ -1,11 +1,21 @@
 use super::*;
+use std::cell::Cell;
 use std::fs::{self, DirBuilder};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
 const WAIT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static PANIC_IN_DECISION: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn check_decision_hook() {
+    PANIC_IN_DECISION.with(|panic| assert!(!panic.get(), "namespace decision panicked"));
+}
 
 struct Fixture {
     root: PathBuf,
@@ -15,11 +25,18 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        Self::in_root(Self::temp_path())
+    }
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().canonicalize().unwrap().join(format!(
             "nexum-pub-unit-{}-{}",
             std::process::id(),
             crate::NEXT_TEMP_DOWNLOAD.fetch_add(1, Ordering::Relaxed)
-        ));
+        ))
+    }
+
+    fn in_root(root: PathBuf) -> Self {
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         let dir = File::open(&root).unwrap();
         let binding = FtpResumeBinding {
@@ -207,6 +224,7 @@ fn pause_and_cancel_during_hash_preserve_every_entry() {
                 .unwrap();
             let requested = state.pause_requested;
             drop(state);
+            assert!(control.is_pause_requested());
             release.send(()).unwrap();
             assert!(requested);
             assert_eq!(waiter.join().unwrap(), Ok(true));
@@ -228,6 +246,211 @@ impl<F: FnOnce() -> std::result::Result<(), FtpReceiveError>> FtpCompletionGuard
     fn release(self) -> std::result::Result<(), FtpReceiveError> {
         self.0()
     }
+}
+
+#[test]
+fn decision_panic_releases_guard_and_keeps_worker_joinable() {
+    const CHILD_ROOT: &str = "NEXUM_TEST_FTP_PUBLICATION_PANIC_ROOT";
+    const CHILD_PHASE: &str = "NEXUM_TEST_FTP_PUBLICATION_PANIC_PHASE";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let phase = std::env::var(CHILD_PHASE).unwrap();
+        let f = Fixture::in_root(PathBuf::from(root).join(&phase));
+        check_decision_panic(&f, &phase);
+        return;
+    }
+
+    // The baseline poisons the control mutex and then panics again in
+    // FinishOnDrop. Own the child's directory and PID in the parent harness.
+    let sandbox = Fixture::new();
+    let mut failures = Vec::new();
+    for phase in ["acquire", "decide", "release"] {
+        let log_path = sandbox.root.join(format!("{phase}.log"));
+        let log = File::create(&log_path).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!(
+                "{}::decision_panic_releases_guard_and_keeps_worker_joinable",
+                module_path!().split_once("::").unwrap().1
+            ))
+            .arg("--nocapture")
+            .env(CHILD_ROOT, &sandbox.root)
+            .env(CHILD_PHASE, phase)
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let log = fs::read_to_string(log_path).unwrap();
+        if !status.is_some_and(|status| status.success()) || !log.contains("1 passed") {
+            failures.push(format!("{phase}: {status:?}\n{log}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn check_decision_panic(f: &Fixture, phase: &str) {
+    let plan = f.plan();
+    let control = FtpTransferControl::default();
+    let op = f.operation(&plan, &control, false);
+    let reservation_path = f.root.join("reservation");
+    File::create(&reservation_path).unwrap();
+    let should_commit = phase == "release";
+    let (entered, ready) = mpsc::channel();
+    let (waiting, waiter_started) = mpsc::channel();
+    thread::scope(|scope| {
+        let before_sync = &control;
+        let reservation = &reservation_path;
+        let worker = scope.spawn(move || {
+            PANIC_IN_DECISION.with(|panic| panic.set(phase == "decide"));
+            let mut synced = false;
+            let result = op.run(
+                || {
+                    let held = File::open(reservation).unwrap();
+                    held.try_lock().unwrap();
+                    entered.send(()).unwrap();
+                    waiter_started.recv_timeout(WAIT).unwrap();
+                    assert_ne!(phase, "acquire", "reservation acquisition panicked");
+                    Ok(Releaser(move || {
+                        assert_ne!(phase, "release", "reservation release panicked");
+                        held.unlock().map_err(local_io)
+                    }))
+                },
+                digest,
+                |dir| {
+                    synced = true;
+                    assert!(before_sync.is_committed() && !before_sync.is_finished());
+                    let reservation = File::open(reservation).unwrap();
+                    reservation.try_lock().unwrap();
+                    let (lock, wake) = &*before_sync.0.worker.inner;
+                    let (state, _) = wake
+                        .wait_timeout_while(lock.lock().unwrap(), WAIT, |s| !s.pause_requested)
+                        .unwrap();
+                    assert!(state.pause_requested);
+                    drop(state);
+                    dir.sync_all()
+                },
+            );
+            (result, synced)
+        });
+        ready.recv_timeout(WAIT).unwrap();
+        let waiter = scope.spawn(|| {
+            waiting.send(()).unwrap();
+            control.request_pause()
+        });
+        let (result, synced) = worker.join().unwrap();
+        assert_eq!(waiter.join().unwrap(), Ok(false));
+        assert_eq!(result.unwrap_err(), FtpPublicationError::DecisionPanicked);
+        assert_eq!(synced, should_commit);
+    });
+    assert!(control.is_finished());
+    assert_eq!(control.is_committed(), should_commit);
+    assert_eq!(control.progress(), None);
+    control.cancel();
+    let reservation = File::open(&reservation_path).unwrap();
+    reservation.try_lock().unwrap();
+    let final_entry = f.root.join("final");
+    let source = f.root.join("part");
+    assert_eq!(fs::read(&source).unwrap(), b"payload");
+    if should_commit {
+        assert_eq!(
+            fs::metadata(final_entry).unwrap().ino(),
+            fs::metadata(source).unwrap().ino()
+        );
+    } else {
+        assert!(!final_entry.exists());
+    }
+}
+
+#[test]
+fn namespace_identity_rejects_paths_without_a_terminal_entry_name() {
+    let f = Fixture::new();
+    let target = f.root.join("directory");
+    fs::create_dir(&target).unwrap();
+    let entry = f.root.join("entry");
+    symlink("directory", &entry).unwrap();
+
+    let metadata = fs::symlink_metadata(&entry).unwrap();
+    let link_identity =
+        FtpNamespaceIdentity(crate::file_identity::identity(&f.dir, &metadata).unwrap());
+    assert_eq!(
+        FtpNamespaceIdentity::of_entry(&entry).unwrap(),
+        Some(link_identity)
+    );
+    let directory = File::open(&target).unwrap();
+    let target_identity = FtpNamespaceIdentity::of_directory(&directory).unwrap();
+    assert_eq!(
+        FtpNamespaceIdentity::of_entry(&target).unwrap(),
+        Some(target_identity)
+    );
+
+    let malformed = [
+        f.root.join("entry/"),
+        f.root.join("entry/."),
+        f.root.join("entry/.."),
+        f.root.join("missing/"),
+        PathBuf::from(""),
+        PathBuf::from("/"),
+        PathBuf::from("."),
+        PathBuf::from(".."),
+    ];
+    let accepted: Vec<_> = malformed
+        .iter()
+        .filter_map(|path| match FtpNamespaceIdentity::of_entry(path) {
+            Err(EngineError::Failed(_)) => None,
+            result => Some((path, result)),
+        })
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "accepted non-entry paths: {accepted:?}"
+    );
+}
+
+#[test]
+fn namespace_stat_identity_matches_metadata_for_regular_directory_symlink_and_fifo() {
+    let f = Fixture::new();
+    fs::create_dir(f.root.join("directory")).unwrap();
+    symlink("part", f.root.join("symlink")).unwrap();
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let fifo = f.root.join("fifo");
+    let fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo owns a live NUL-terminated path in a private directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+    for name in ["part", "directory", "symlink", "fifo"] {
+        let path = f.root.join(name);
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        // Unix identity reads only the supplied metadata and uses no handle.
+        let expected = crate::file_identity::identity(&f.dir, &metadata).unwrap();
+        assert_eq!(
+            platform::entry_identity(Some(&f.dir), Path::new(name)).unwrap(),
+            Some(FtpNamespaceIdentity(expected.clone())),
+            "{name}"
+        );
+        assert_eq!(
+            FtpNamespaceIdentity::of_entry(&path).unwrap(),
+            Some(FtpNamespaceIdentity(expected)),
+            "{name}"
+        );
+    }
+    // ENOTDIR must surface as an error. A missing leaf alone is absence.
+    assert!(FtpNamespaceIdentity::of_entry(&f.root.join("part/subentry")).is_err());
+    assert_eq!(
+        FtpNamespaceIdentity::of_entry(&f.root.join("absent")).unwrap(),
+        None
+    );
 }
 
 #[test]

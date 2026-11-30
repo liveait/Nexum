@@ -9,7 +9,8 @@ use resume::{digest, held_identity, prepare_resume, validate_binding};
 #[path = "publication.rs"]
 mod publication;
 pub use publication::{
-    FtpPublicationError, FtpPublicationPlan, FtpPublicationRequest, FtpPublishedCompletion,
+    FtpNamespaceIdentity, FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection,
+    FtpPublicationRequest, FtpPublishedCompletion, FtpRecoveryObjects,
     publish_completion_with_guard, reconcile_publication_with_guard,
 };
 
@@ -80,6 +81,27 @@ impl FtpCompletionProof {
         };
         proof.validate()?;
         Ok(proof)
+    }
+
+    /// Project independently bound object identities without granting publication
+    /// authority or requiring a publication plan.
+    pub fn protection_for(
+        &self,
+        request: &FtpCompletionRequest<'_>,
+    ) -> Result<FtpPublicationProtection, FtpReceiveError> {
+        self.check_request(request)?;
+        Ok(FtpPublicationProtection::from_proof(&self.inner))
+    }
+
+    fn check_request(&self, request: &FtpCompletionRequest<'_>) -> Result<(), FtpReceiveError> {
+        self.validate()?;
+        validate_binding(request.binding)?;
+        if self.binding() != request.binding
+            || self.attempt_generation() != request.attempt_generation
+        {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), FtpReceiveError> {
@@ -312,13 +334,7 @@ fn verify_with_guard<G: FtpCompletionGuard>(
 ) -> Result<Progress, FtpReceiveError> {
     let _finish = begin(control)?;
     control.checkpoint()?;
-    proof.validate()?;
-    validate_binding(request.binding)?;
-    if &proof.inner.binding != request.binding
-        || proof.inner.attempt_generation != request.attempt_generation
-    {
-        return Err(FtpReceiveError::ResumeBindingMismatch);
-    }
+    proof.check_request(&request)?;
     proof.matches(file, directory)?;
     if hash(file, proof.inner.length, control)? != proof.inner.sha256 {
         return Err(FtpReceiveError::LocalPrefixMismatch);

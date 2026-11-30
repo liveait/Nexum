@@ -1,5 +1,9 @@
 //! Exercise the managed child as an independent parent, including its raw wire format.
 
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_producer.rs"]
+mod ftp_producer;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::fs;
@@ -1120,5 +1124,100 @@ fn concurrent_managed_children_keep_control_pipes_independent() {
         second.eof();
         assert!(!second.exit(Duration::from_secs(3)).success());
         second_dir.assert_no_storage();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_recovery.rs"]
+mod ftp_recovery;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_recovery_managed_converges_after_eof_shutdown_and_restart() {
+    if ftp_recovery::child_mode() {
+        return;
+    }
+    for tls in [false, true] {
+        let dir = TestDir::new();
+        let inode = ftp_recovery::prepare(
+            &dir.root,
+            "ftp_recovery_managed_converges_after_eof_shutdown_and_restart",
+            if tls { "source" } else { "both" },
+            "ftp",
+            |cmd| {
+                let _spawn = PROCESS_SPAWN.lock().unwrap();
+                cmd.spawn().unwrap()
+            },
+        );
+        let db = rusqlite::Connection::open(dir.data.join("nexum.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF phase ON ftp_publications WHEN NEW.phase='completed' BEGIN SELECT RAISE(ABORT,'blocked'); END").unwrap();
+        if tls {
+            db.execute_batch("CREATE TRIGGER refuse_failure BEFORE UPDATE OF state ON tasks WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'retain active disposition'); END").unwrap();
+        }
+        let mut previous_cert = None;
+        for restart in [false, true] {
+            if restart {
+                db.execute_batch("DROP TRIGGER refuse; DROP TRIGGER IF EXISTS refuse_failure")
+                    .unwrap();
+            }
+            let mut child = ManagedChild::spawn(&dir.data);
+            let ready = if tls {
+                let ready = start_tls(&mut child, &if restart { "b" } else { "a" }.repeat(64));
+                assert_ne!(previous_cert.as_ref(), Some(&ready["certificate_der"]));
+                previous_cert = Some(ready["certificate_der"].clone());
+                Some(ready)
+            } else {
+                child.frame(&startup(TOKEN));
+                child.ready();
+                None
+            };
+            let call = |method: &str, params: Option<Value>| {
+                if let Some(ready) = &ready {
+                    let mut stream = tls_client(&child, ready);
+                    writeln!(stream, "{}", rpc_request(method, params, Some(TOKEN))).unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream).read_line(&mut line).unwrap();
+                    let response: Value = serde_json::from_str(&line).unwrap();
+                    assert!(response.get("error").is_none(), "{response}");
+                    response["result"].clone()
+                } else {
+                    child.call(method, params)
+                }
+            };
+            let get = || call("task.get", Some(json!({"id":"ftp"})));
+            if restart {
+                ftp_recovery::check_completed(&dir.root, "ftp", inode, true, get);
+                ftp_recovery::check_digest(&dir.root.join("ftp/final"), |cmd| {
+                    let _spawn = PROCESS_SPAWN.lock().unwrap();
+                    cmd.spawn().unwrap()
+                });
+                assert_eq!(call("task.list", None)[0]["state"], "Completed");
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let view = get();
+                    if (!tls && view["state"] == "Failed")
+                        || (tls
+                            && view["state"] == "Downloading"
+                            && dir.root.join("ftp/final").exists())
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{view}");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if tls {
+                child.frame(&json!({"type":"shutdown","control_version":2}));
+            } else {
+                child.eof();
+            }
+            assert!(child.exit(Duration::from_secs(3)).success());
+            if !restart {
+                let (phase,stored):(String,String)=db.query_row("SELECT p.phase,t.state FROM ftp_publications p JOIN tasks t ON p.task_id=t.id WHERE t.id='ftp'",[],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+                assert_eq!(phase, "prepared");
+                assert_eq!(stored, if tls { "downloading" } else { "failed" });
+            }
+        }
     }
 }

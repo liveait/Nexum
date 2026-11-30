@@ -1,6 +1,11 @@
 //! Offline FTP publication. The caller holds the data-directory ownership,
 //! joins any old writer and retains exclusive file access through completion.
-//! A future Server worker must run hashing outside its outer Core/RPC mutex.
+//! Server recovery splits held-file work from the short main Core transactions.
+
+mod catalog;
+mod recovery;
+pub use catalog::{FtpProtectionCatalog, FtpRecoveryCandidate, ServerPublicationRecovery};
+pub use recovery::{ClaimedFtpRecovery, FtpRecoveryRearm, FtpRecoverySnapshot};
 
 use std::{cell::RefCell, fmt, fs::File};
 
@@ -25,6 +30,7 @@ use crate::{
 
 /// Independent proof, origin and original producing generation from the attempt.
 /// Stable across claims; only the owner and publication authorization change.
+#[derive(Clone)]
 struct Completion {
     binding: FtpResumeBinding,
     producer: String,

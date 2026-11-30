@@ -28,6 +28,31 @@ pub struct OriginRecord {
     pub credential: Option<CredentialRef>,
 }
 impl OriginRecord {
+    /// Checks metadata common to a persisted origin and its credential.
+    /// Transfer eligibility (including support for plain FTP) is separate.
+    pub(crate) fn valid_for_instance(&self, instance: &str) -> bool {
+        self.version == 1
+            && !self.operation_id.is_empty()
+            && !self.task_id.is_empty()
+            && !self.origin.is_empty()
+            && !self.canonical_url.is_empty()
+            && !self.destination.is_empty()
+            && !self.command_path.is_empty()
+            && matches!(self.security.as_str(), "plain" | "required_explicit_tls")
+            && match self.path_mode.as_str() {
+                "login_relative" => !self.command_path.starts_with('/'),
+                "absolute" => self.command_path.starts_with('/'),
+                _ => false,
+            }
+            && self.authenticated == self.credential.is_some()
+            && self.credential.as_ref().is_none_or(|credential| {
+                credential.instance_id == instance
+                    && credential.origin == self.origin
+                    && !credential.credential_id.is_empty()
+                    && credential.revision > 0
+            })
+    }
+
     pub fn same_input(&self, other: &Self) -> bool {
         self.version == other.version
             && self.task_id == other.task_id
@@ -262,6 +287,7 @@ impl SqliteRepository {
     pub(crate) fn remove_with_origin(
         &mut self,
         id: &TaskId,
+        expected: Option<(&StoredTask, &OriginRecord)>,
     ) -> Result<Option<StoredTask>, StorageError> {
         let transaction = self
             .connection
@@ -273,6 +299,12 @@ impl SqliteRepository {
             Self::row_to_task,
         ).optional().map_err(database_error)?;
         let origin = read_record(&transaction, id.as_str(), "active")?;
+        if let Some((task, record)) = expected {
+            if existing.as_ref() != Some(task) || origin.as_ref() != Some(record) {
+                return Err(crate::ftp_resume::conflict());
+            }
+            crate::ftp_publication::match_origin(&transaction, record)?;
+        }
         let retained = crate::ftp_publication::publication_before_removal(
             &transaction,
             id.as_str(),

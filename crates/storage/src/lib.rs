@@ -438,7 +438,7 @@ impl TaskRepository for SqliteRepository {
     }
 
     fn remove(&mut self, id: &TaskId) -> Result<Option<StoredTask>, StorageError> {
-        self.remove_with_origin(id)
+        self.remove_with_origin(id, None)
     }
 }
 

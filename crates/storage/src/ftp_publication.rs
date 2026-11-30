@@ -1,5 +1,13 @@
 //! Durable FTP publication authority. Core validates the opaque Engine plan before preparing it.
 
+mod observation;
+mod recovery;
+pub use observation::{
+    FtpPublicationJournalHeader, FtpPublicationObservation, FtpPublicationWitness,
+};
+pub use recovery::FtpPublicationWorkerRepository;
+pub(crate) use recovery::match_origin;
+
 use std::fmt;
 
 use nexum_task::TaskState;
@@ -71,6 +79,15 @@ fn valid_token(token: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+pub(super) fn attempt_read_error(error: rusqlite::Error) -> StorageError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::FromSqlConversionFailure(..) => conflict(),
+        other => database_error(other),
+    }
+}
+
 pub(super) fn read_intent(
     db: &Connection,
     origin: &OriginRecord,
@@ -80,7 +97,7 @@ pub(super) fn read_intent(
     let row = db
         .query_row(
             "SELECT version, task_id, phase, owner_generation, authorization, revision,
-                CASE WHEN length(plan) BETWEEN 1 AND 65536 THEN plan END
+                CASE WHEN typeof(plan)='blob' AND length(plan) BETWEEN 1 AND 65536 THEN plan END
          FROM ftp_publications WHERE instance_id=?1 AND operation_id=?2",
             params![instance, origin.operation_id],
             |r| {
@@ -98,7 +115,7 @@ pub(super) fn read_intent(
             },
         )
         .optional()
-        .map_err(database_error)?;
+        .map_err(attempt_read_error)?;
     row.map(|(version, task_id, phase, intent)| {
         if version != 1
             || task_id != origin.task_id
@@ -196,6 +213,17 @@ fn match_prepared(
         return Err(conflict());
     }
     Ok(())
+}
+
+fn prepared_guard<'a>(
+    transaction: Transaction<'a>,
+    task: &StoredTask,
+    attempt: &FtpAttempt,
+) -> Result<FtpAttemptGuard<'a>, StorageError> {
+    match_prepared(&transaction, task, attempt)?;
+    Ok(FtpAttemptGuard {
+        _transaction: transaction,
+    })
 }
 
 fn changed_one(result: rusqlite::Result<usize>) -> Result<(), StorageError> {
@@ -359,11 +387,7 @@ impl SqliteRepository {
         task: &StoredTask,
         attempt: &FtpAttempt,
     ) -> Result<FtpAttemptGuard<'_>, StorageError> {
-        let transaction = immediate(&self.connection)?;
-        match_prepared(&transaction, task, attempt)?;
-        Ok(FtpAttemptGuard {
-            _transaction: transaction,
-        })
+        prepared_guard(immediate(&self.connection)?, task, attempt)
     }
 
     /// Core supplies the independently verified namespace outcome. Recheck all authority after release.

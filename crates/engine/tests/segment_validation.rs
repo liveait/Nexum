@@ -40,6 +40,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(response: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Self {
+        Self::with_accept_notice(response, None)
+    }
+
+    fn with_accept_notice(
+        response: impl Fn(&str) -> Vec<u8> + Send + 'static,
+        accepted: Option<std::sync::mpsc::Sender<()>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -51,6 +58,11 @@ impl Fixture {
             while !stopped.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS inherits the listener's nonblocking mode.
+                        stream.set_nonblocking(false).unwrap();
+                        if let Some(accepted) = &accepted {
+                            accepted.send(()).unwrap();
+                        }
                         let request = read_request(&mut stream);
                         observed.lock().unwrap().push(request.clone());
                         stream
@@ -130,6 +142,41 @@ fn valid_response(request: &str) -> Vec<u8> {
         ),
         &BODY[start..=end],
     )
+}
+
+#[test]
+fn fixture_waits_for_a_complete_request_after_nonblocking_accept() {
+    let (accepted, wait_accepted) = std::sync::mpsc::channel();
+    let (read, observed) = std::sync::mpsc::channel();
+    let fixture = Fixture::with_accept_notice(
+        move |request| {
+            read.send(request.to_owned()).unwrap();
+            response("200 OK", "Content-Length: 0", b"")
+        },
+        Some(accepted),
+    );
+    let address = fixture
+        .url
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/file")
+        .unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    wait_accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        observed.recv_timeout(Duration::from_millis(250)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    let prefix = "GET /file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-";
+    stream.write_all(prefix.as_bytes()).unwrap();
+    assert!(matches!(
+        observed.recv_timeout(Duration::from_millis(250)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    stream.write_all(b"0\r\n\r\n").unwrap();
+    let request = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(request, format!("{prefix}0\r\n\r\n"));
+    assert_eq!(requested_range(&request), (0, 0));
 }
 
 #[test]
