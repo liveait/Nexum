@@ -156,6 +156,30 @@ fn actual_cli_rejects_plaintext_password_and_malformed_stdin_with_static_errors(
 }
 
 #[test]
+fn legacy_create_redirects_ftp_input_to_the_typed_command_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    // Use a closed port so a client attempting to connect also terminates.
+    drop(listener);
+    let output = Command::new(env!("CARGO_BIN_EXE_nexum-cli"))
+        .args([
+            "--server",
+            &address,
+            "task",
+            "create",
+            "example",
+            "ftp://example.com/private-name",
+            "download.bin",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("HTTP/HTTPS only") && stderr.contains("task create-transfer"));
+    assert!(!stderr.contains("private-name"));
+}
+
+#[test]
 fn actual_cli_explains_unsupported_ftps_and_legacy_absolute_paths_without_reflection() {
     for (url, guidance) in [
         ("ftps://example.com/FTPS_SENTINEL", "FTPS is unavailable"),

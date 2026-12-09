@@ -499,10 +499,20 @@ fn main() {
                 }
             }
         }
-        ("task", "create") if args.len() == 5 => (
-            "task.create",
-            Some(serde_json::json!({"id": args[2], "source": args[3], "destination": args[4]})),
-        ),
+        ("task", "create") if args.len() == 5 => {
+            let params =
+                serde_json::json!({"id": args[2], "source": args[3], "destination": args[4]});
+            let request = RpcRequest::new(2, "task.create", Some(params));
+            if let Err(error) = nexum_protocol::RpcDispatcher::validate_legacy_task_create(&request)
+            {
+                eprintln!(
+                    "{} For FTP, use task create-transfer with JSON on stdin.",
+                    error.message
+                );
+                std::process::exit(1);
+            }
+            ("task.create", request.params)
+        }
         ("task", "queue") if args.len() == 3 => {
             ("task.queue", Some(serde_json::json!({"id": args[2]})))
         }
