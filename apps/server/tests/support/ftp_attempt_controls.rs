@@ -1,5 +1,49 @@
 use super::*;
 
+fn accept(listener: &TcpListener) -> TcpStream {
+    let until = Instant::now() + Duration::from_secs(5);
+    let stream = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            other => panic!("origin accept: {other:?}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+}
+
+fn exchange(input: &mut BufReader<TcpStream>, expected: &str, response: &str) {
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), expected);
+    input.get_mut().write_all(response.as_bytes()).unwrap();
+}
+
+fn open_retr(listener: &TcpListener) -> (BufReader<TcpStream>, TcpStream) {
+    let mut input = BufReader::new(accept(listener));
+    input.get_mut().write_all(b"220 Ready\r\n").unwrap();
+    exchange(&mut input, "USER anonymous", "230 OK\r\n");
+    exchange(&mut input, "TYPE I", "200 OK\r\n");
+    exchange(&mut input, "SIZE pub/a.bin", "213 8\r\n");
+    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+    exchange(
+        &mut input,
+        "EPSV",
+        &format!(
+            "229 Passive (|||{}|)\r\n",
+            data.local_addr().unwrap().port()
+        ),
+    );
+    exchange(&mut input, "RETR pub/a.bin", "150 OK\r\n");
+    (input, data.accept().unwrap().0)
+}
+
 fn serve(listener: &TcpListener, gate: Option<mpsc::Sender<()>>) {
     if let Some(gate) = gate {
         ftp_stream::stalled_retr(listener, b"first", gate);
@@ -152,6 +196,112 @@ fn ftp_transient_origin_failure_stops_after_one_retry_per_owner() {
     assert_eq!(counter.load(Ordering::Relaxed), 2);
     assert!(!dest.exists());
     server.stop();
+}
+
+fn assert_one_retry_then_failure(mut events: BufReader<TcpStream>, id: &str) {
+    events
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut scheduler = Vec::new();
+    loop {
+        let mut message = String::new();
+        assert!(events.read_line(&mut message).unwrap() > 0);
+        let message: Value = serde_json::from_str(&message).unwrap();
+        let params = &message["params"];
+        if params["data"]["task_id"] != id {
+            continue;
+        }
+        let event = params["event"].as_str().unwrap();
+        if event == "scheduler.retrying" {
+            assert_eq!(params["data"]["attempt"], 1);
+            scheduler.push("retry");
+        }
+        if event == "scheduler.failed" {
+            scheduler.push("fail");
+            break;
+        }
+    }
+    assert_eq!(scheduler, ["retry", "fail"]);
+}
+
+#[test]
+fn ftp_retry_settles_verified_tail_progress_before_the_next_connection() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads").canonicalize().unwrap();
+    let destination = downloads.join("final");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, after_progress) = mpsc::channel();
+    let (connected, second) = mpsc::channel();
+    let (deny, gate) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        let (mut first, mut data) = open_retr(&listener);
+        data.write_all(b"first").unwrap();
+        after_progress.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(data);
+        first.get_mut().write_all(b"426 Interrupted\r\n").unwrap();
+        let mut peer = accept(&listener);
+        connected.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        peer.write_all(b"530 Rejected\r\n").unwrap();
+    });
+    let server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+    let events = server.subscribe_events();
+    let input = json!({"version":1,"id":"retry","destination":destination,"source":{"kind":"ftp","security":"plain","source_url":format!("ftp://{address}/pub/a.bin"),"authentication":{"kind":"anonymous"}}});
+    server.call("task.create_transfer", Some(input));
+    let id: TaskId = "retry".into();
+    let db = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+    server.call("task.queue", Some(json!({"id":"retry"})));
+    let until = Instant::now() + Duration::from_secs(5);
+    while db.get(&id).unwrap().unwrap().progress.downloaded_bytes != 5 {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    release.send(()).unwrap();
+    second.recv_timeout(Duration::from_secs(5)).unwrap();
+    let staging = fs::read_dir(&downloads).unwrap().next().unwrap().unwrap();
+    let repaired = db.get(&id).unwrap().unwrap();
+    let repairing_view = server.call("task.get", Some(json!({"id":"retry"})));
+    deny.send(()).unwrap();
+    producer.join().unwrap();
+    server.wait_for_state("retry", "Failed");
+    assert_eq!(repaired.state, TaskState::Downloading);
+    assert_eq!(repaired.progress.downloaded_bytes, 0);
+    assert_eq!(repairing_view["downloaded_bytes"], 0);
+    assert_eq!(staging.metadata().unwrap().len(), 0);
+    assert_eq!(db.get(&id).unwrap().unwrap().progress.downloaded_bytes, 0);
+    assert_eq!(
+        server.call("task.get", Some(json!({"id":"retry"})))["downloaded_bytes"],
+        0
+    );
+    assert!(!destination.exists());
+    assert_one_retry_then_failure(events, "retry");
+}
+
+#[test]
+fn ftp_dns_resolution_failure_uses_the_same_scheduler_retry_budget() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let dest = dir
+        .root
+        .join("downloads")
+        .canonicalize()
+        .unwrap()
+        .join("final");
+    let server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+    let events = server.subscribe_events();
+    let input = json!({"version":1,"id":"dns","destination":dest,"source":{"kind":"ftp","security":"plain","source_url":"ftp://missing.invalid./pub/a.bin","authentication":{"kind":"anonymous"}}});
+    server.call("task.create_transfer", Some(input));
+    server.call("task.queue", Some(json!({"id":"dns"})));
+    server.wait_for_state("dns", "Failed");
+    assert_eq!(
+        server.call("task.get", Some(json!({"id":"dns"})))["error"],
+        "FTP origin address resolution failed"
+    );
+    assert_one_retry_then_failure(events, "dns");
 }
 
 #[test]

@@ -120,6 +120,22 @@ impl Core<SqliteRepository> {
         Ok(task.clone().into())
     }
 
+    pub fn update_ftp_staging_progress(
+        &mut self,
+        attempt: &FtpResumeAttempt,
+        progress: &Progress,
+    ) -> Result<(), CoreError> {
+        let current = self.prefix_task(attempt, TaskState::Downloading)?;
+        if current.progress != *progress {
+            let mut tasks = self.tasks.clone();
+            tasks.update_progress(&current.id, progress.clone())?;
+            self.repository
+                .update_ftp_staging_progress(&current, &attempt.stored, progress)?;
+            self.tasks = tasks;
+        }
+        Ok(())
+    }
+
     fn paused_prefix(
         &self,
         id: &TaskId,

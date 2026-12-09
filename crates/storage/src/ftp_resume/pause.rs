@@ -104,6 +104,37 @@ impl SqliteRepository {
         tx.commit().map_err(origin::database_error)
     }
 
+    /// Write live or verified-repair progress only for the current held writer.
+    pub fn update_ftp_staging_progress(
+        &mut self,
+        task: &StoredTask,
+        attempt: &FtpAttempt,
+        progress: &Progress,
+    ) -> Result<(), StorageError> {
+        let checkpoint = held_prefix(attempt)?;
+        if task.state != TaskState::Downloading
+            || progress.downloaded_bytes < checkpoint.trusted_bytes
+            || progress
+                .total_bytes
+                .is_some_and(|n| n < progress.downloaded_bytes)
+            || (checkpoint.total_bytes.is_some() && checkpoint.total_bytes != progress.total_bytes)
+        {
+            return Err(conflict());
+        }
+        let mut updated = task.clone();
+        updated.progress = progress.clone();
+        self.prefix_transition((task, attempt), (&updated, attempt), |db| {
+            let changed = db.execute(
+                "UPDATE tasks SET downloaded_bytes=?2,total_bytes=?3,speed_bytes_per_second=?4,eta_seconds=?5 WHERE id=?1",
+                params![task.id.as_str(),progress.downloaded_bytes,progress.total_bytes,progress.speed_bytes_per_second,progress.eta_seconds],
+            ).map_err(origin::database_error)?;
+            if changed != 1 {
+                return Err(conflict());
+            }
+            Ok(())
+        })
+    }
+
     /// Some means the exact new Paused/proof pair is durable. None means a
     /// write failed and a fresh, consistent read proved the old pair survived.
     /// Only this latter answer lets the joined owner repair against the old proof.

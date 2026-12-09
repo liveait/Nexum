@@ -1763,3 +1763,34 @@ fn joined_pause_never_blesses_changed_committed_bytes_on_the_same_file() {
         );
     }
 }
+
+#[test]
+fn ftp_staging_progress_checks_task_owner_and_sqlite_before_replacing_live_progress() {
+    let mut p = RunningPrefix::new();
+    let db = p.database();
+    let repair = p.attempt.proof().unwrap().progress();
+    let before = p.stored();
+    db.execute_batch("CREATE TRIGGER interfere AFTER UPDATE OF downloaded_bytes ON tasks BEGIN UPDATE tasks SET downloaded_bytes=4 WHERE id=NEW.id; END").unwrap();
+    assert!(
+        p.owner
+            .update_ftp_staging_progress(&p.attempt, &repair)
+            .is_err()
+    );
+    assert_eq!(p.stored(), before);
+    assert_eq!(p.owner.tasks.get(&p.id).unwrap().progress, before.progress);
+    assert!(p.owner.drain_task_events().is_empty());
+    db.execute_batch("DROP TRIGGER interfere").unwrap();
+    p.owner
+        .update_ftp_staging_progress(&p.attempt, &repair)
+        .unwrap();
+    assert_eq!(p.stored().progress, repair);
+    assert_eq!(p.owner.tasks.get(&p.id).unwrap().progress, repair);
+
+    p.owner.rearm_ftp_attempt(&p.id, &p.attempt).unwrap();
+    assert!(
+        p.owner
+            .update_ftp_staging_progress(&p.attempt, &before.progress)
+            .is_err()
+    );
+    assert_eq!(p.stored().progress, repair);
+}

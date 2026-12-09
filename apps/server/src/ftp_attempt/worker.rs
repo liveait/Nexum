@@ -125,17 +125,8 @@ impl Launch {
             }
             None => return Err(Failure::Unresolved("FTP staging lost its locator")),
         };
-        // A crash, network failure or rejected checkpoint may leave a tail. The
-        // Engine verifies identity and the full saved prefix before touching it.
-        ftp::repair_uncommitted_tail(
-            &mut file,
-            &parent,
-            self.resume_request()?,
-            &self.owner.next_control()?,
-        )
-        .map_err(local)?;
+        self.repair_progress(state, &mut file, &parent)?;
         let mut handles = (file, parent);
-        let mut retried = false;
         let mut alternate = None;
         loop {
             let (file, parent) = handles;
@@ -166,8 +157,7 @@ impl Launch {
             };
             let endpoint = match endpoint {
                 Ok(endpoint) => endpoint,
-                Err(_) if !retried => {
-                    retried = true;
+                Err(_) if self.retry(state)? => {
                     handles = (file, parent);
                     continue;
                 }
@@ -250,15 +240,8 @@ impl Launch {
                     FtpReceiveError::NetworkIo(..)
                     | FtpReceiveError::TimedOut(_)
                     | FtpReceiveError::Rejected(_, 421 | 425 | 426),
-                ) if !retried => {
-                    retried = true;
-                    ftp::repair_uncommitted_tail(
-                        &mut file,
-                        &parent,
-                        self.resume_request()?,
-                        &self.owner.next_control()?,
-                    )
-                    .map_err(local)?;
+                ) if self.retry(state)? => {
+                    self.repair_progress(state, &mut file, &parent)?;
                     handles = (file, parent);
                 }
                 Err(error) => return Err(local(error)),
@@ -266,24 +249,48 @@ impl Launch {
         }
     }
 
+    fn retry(&self, state: &Arc<Mutex<ServerState>>) -> Result<bool, Failure> {
+        let mut s = state.lock_state();
+        self.current(&s)?;
+        s.core.retry_ftp_staging(&self.attempt).map_err(|_| {
+            Failure::Unresolved("could not confirm FTP retry ownership; staging retained")
+        })
+    }
+
+    fn repair_progress(
+        &self,
+        state: &Arc<Mutex<ServerState>>,
+        file: &mut File,
+        parent: &File,
+    ) -> Result<(), Failure> {
+        // Only the proof-bound original handles can authorize discarding an uncommitted tail.
+        let progress = ftp::repair_uncommitted_tail(
+            file,
+            parent,
+            self.resume_request()?,
+            &self.owner.next_control()?,
+        )
+        .map_err(|error| match error {
+            FtpReceiveError::LocalIo(_) => Failure::Unresolved(
+                "could not confirm the synced FTP tail repair; staging retained",
+            ),
+            other => local(other),
+        })?;
+        self.record_progress(state, &progress)
+    }
+
     fn record_progress(
         &self,
         state: &Arc<Mutex<ServerState>>,
         progress: &Progress,
     ) -> Result<(), Failure> {
-        let id = TaskId::from(self.owner.origin.task_id.clone());
         let mut s = state.lock_state();
         self.current(&s)?;
-        if s.core
-            .tasks
-            .get(&id)
-            .is_some_and(|t| &t.progress != progress)
-        {
-            s.core.update_progress(&id, progress.clone()).map_err(|_| {
+        s.core
+            .update_ftp_staging_progress(&self.attempt, progress)
+            .map_err(|_| {
                 Failure::Unresolved("could not persist live FTP progress; staging retained")
-            })?;
-        }
-        Ok(())
+            })
     }
 
     fn resume_request(&self) -> Result<FtpResumeRequest<'_>, Failure> {
