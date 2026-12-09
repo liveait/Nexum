@@ -168,7 +168,8 @@ impl FtpTransferSessionFactory for FtpSessionFactory {
             || !valid_arg(&request.command_path, 32768, false)
             || !valid_arg(&request.owner_generation, 256, false)
             || request.prefix_proof.as_ref().is_some_and(|proof| {
-                proof.binding() != &request.binding
+                proof.encode().is_err()
+                    || proof.binding() != &request.binding
                     || proof.attempt_generation() == request.owner_generation
             });
         if invalid {
@@ -177,6 +178,9 @@ impl FtpTransferSessionFactory for FtpSessionFactory {
         }
         if request.control.is_finished() {
             return Err(FtpReceiveError::ControlAlreadyUsed);
+        }
+        if let Some(proof) = &request.prefix_proof {
+            request.control.record_progress_snapshot(proof.progress());
         }
 
         let session_control = request.control.clone();
@@ -406,6 +410,10 @@ struct ControlState {
 pub struct FtpTransferControl(Arc<ControlState>);
 
 impl FtpTransferControl {
+    fn record_progress_snapshot(&self, progress: Progress) {
+        self.0.worker.record_session_progress(progress);
+    }
+
     /// Waits for the worker to park. Returns false if the attempt finishes or
     /// a concurrent resume clears the pause request before it is observed.
     pub fn request_pause(&self) -> Result<bool, FtpReceiveError> {

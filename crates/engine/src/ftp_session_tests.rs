@@ -1,7 +1,8 @@
 use super::*;
 use crate::ftp::{
-    FtpCredentialBinding, FtpPathMode, FtpReceiveError, FtpResumeBinding, FtpSessionCredentials,
-    FtpSessionFactory, FtpTransferControl, FtpTransferSessionRequest,
+    FtpCheckpointRequest, FtpCredentialBinding, FtpPathMode, FtpReceiveError, FtpResumeBinding,
+    FtpSessionCredentials, FtpSessionFactory, FtpTransferControl, FtpTransferSessionRequest,
+    checkpoint,
 };
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -164,6 +165,42 @@ fn short_body_server() -> (SocketAddr, JoinHandle<()>) {
     (endpoint, worker)
 }
 
+fn gated_resume_server(
+    size_seen: mpsc::Sender<()>,
+    release_size: mpsc::Receiver<()>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let control_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = control_listener.local_addr().unwrap();
+    let worker = thread::spawn(move || {
+        let (control, peer) = control_listener.accept().unwrap();
+        let mut control = BufReader::new(control);
+        login(&mut control, "anonymous", "anonymous@");
+        assert_eq!(command(&mut control), "SIZE folder/file.bin");
+        size_seen.send(()).unwrap();
+        release_size.recv_timeout(Duration::from_secs(5)).unwrap();
+        reply(&mut control, "213 5\r\n");
+
+        assert_eq!(command(&mut control), "EPSV");
+        let data_listener = TcpListener::bind((peer.ip(), 0)).unwrap();
+        reply(
+            &mut control,
+            &format!(
+                "229 Entering Extended Passive Mode (|||{}|)\r\n",
+                data_listener.local_addr().unwrap().port()
+            ),
+        );
+        assert_eq!(command(&mut control), "RETR folder/file.bin");
+        reply(&mut control, "150 opening data\r\n");
+        let mut data = accept(&data_listener);
+        data.write_all(b"hello").unwrap();
+        drop(data);
+        reply(&mut control, "226 transfer complete\r\n");
+        assert_eq!(command(&mut control), "SIZE folder/file.bin");
+        reply(&mut control, "213 5\r\n");
+    });
+    (endpoint, worker)
+}
+
 fn fallback_server() -> (SocketAddr, JoinHandle<()>) {
     let control_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = control_listener.local_addr().unwrap();
@@ -306,6 +343,66 @@ fn ftp_session_returns_joined_handles_and_completion_proof_for_publication() {
         },
     );
     assert!(plan.is_ok(), "publication prepare failed: {plan:?}");
+}
+
+#[test]
+fn resumed_session_publishes_prefix_progress_before_size_and_keeps_it_when_paused() {
+    let dir = TestDir::new();
+    let (size_seen_tx, size_seen_rx) = mpsc::channel();
+    let (release_size_tx, release_size_rx) = mpsc::channel();
+    let (endpoint, origin) = gated_resume_server(size_seen_tx, release_size_rx);
+    let mut transfer_binding = binding(endpoint, false);
+    transfer_binding.destination = dir.0.join("final.bin").to_string_lossy().into_owned();
+
+    let staging_path = dir.0.join("staging.part");
+    let mut staging = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&staging_path)
+        .unwrap();
+    staging.write_all(b"he").unwrap();
+    let prefix_control = FtpTransferControl::default();
+    let prefix_proof = checkpoint(
+        FtpCheckpointRequest {
+            binding: &transfer_binding,
+            attempt_generation: "owner-1",
+            trusted_bytes: 2,
+            total_bytes: Some(5),
+        },
+        &mut staging,
+        &File::open(&dir.0).unwrap(),
+        &prefix_control,
+    )
+    .unwrap();
+    let prefix_progress = prefix_proof.progress();
+    let control = FtpTransferControl::default();
+    let request = FtpTransferSessionRequest {
+        endpoint,
+        command_path: transfer_binding.command_path.clone(),
+        credentials: FtpSessionCredentials::Anonymous,
+        staging,
+        parent: File::open(&dir.0).unwrap(),
+        binding: transfer_binding,
+        owner_generation: "owner-2".into(),
+        prefix_proof: Some(prefix_proof),
+        control,
+    };
+    let session = FtpSessionFactory.start(request).unwrap();
+    assert_eq!(session.progress(), prefix_progress);
+    size_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.pause().unwrap();
+    assert_eq!(session.state(), EngineTaskState::Paused);
+    assert_eq!(session.progress(), prefix_progress);
+    session.resume().unwrap();
+    release_size_tx.send(()).unwrap();
+
+    let outcome = session.wait();
+    origin.join().unwrap();
+    let proof = outcome.result.unwrap();
+    assert_eq!(outcome.progress, proof.progress());
+    assert_eq!(outcome.progress.downloaded_bytes, 5);
+    assert_eq!(fs::read(&staging_path).unwrap(), b"hello");
 }
 
 #[test]
