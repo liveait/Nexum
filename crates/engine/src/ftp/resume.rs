@@ -189,6 +189,17 @@ impl FtpPrefixProof {
         Progress::new(self.trusted_bytes, self.total_bytes)
     }
 
+    /// Checks the reserved binding and parent before accepting a held proof.
+    pub fn matches_staging_reservation(&self, reservation: &FtpStagingReservation) -> bool {
+        self.binding == reservation.binding && self.parent_identity == reservation.parent_identity
+    }
+
+    /// Whether both checkpoints were produced with the same held file and directory.
+    pub fn same_staging_objects(&self, other: &Self) -> bool {
+        self.partial_identity == other.partial_identity
+            && self.parent_identity == other.parent_identity
+    }
+
     /// Projects only namespace protection for a staging entry. The caller must
     /// first CAS the current owner generation during recovery. That generation
     /// must differ from the generation that produced this proof.
@@ -202,8 +213,7 @@ impl FtpPrefixProof {
         reservation.validate()?;
         validate_binding(binding)?;
         if &self.binding != binding
-            || &reservation.binding != binding
-            || self.parent_identity != reservation.parent_identity
+            || !self.matches_staging_reservation(reservation)
             || !valid_arg(owner_generation, 256, false)
             || owner_generation == self.attempt_generation
         {

@@ -1,5 +1,8 @@
 //! Engine-aware FTP checkpoint persistence. File writers remain caller-owned.
 
+mod pause;
+pub use pause::{FtpPauseCommit, FtpPauseRepair, FtpRepairedCheckpoint};
+
 use nexum_domain::TaskId;
 use nexum_engine::{
     EngineError,
@@ -106,6 +109,27 @@ impl FtpResumeAttempt {
             .locator
             .as_ref()
             .and_then(|locator| locator.proof_generation.as_deref())
+    }
+
+    fn checkpoint_record(&self, proof: &FtpPrefixProof) -> Result<FtpCheckpoint, CoreError> {
+        if proof.binding() != self.binding()
+            || proof.attempt_generation() != self.generation()
+            || self
+                .proof()
+                .is_some_and(|previous| !proof.same_staging_objects(previous))
+        {
+            return Err(invalid());
+        }
+        if matches!(self.staging(), Some(FtpStagingView::Reserved(reservation)) if !proof.matches_staging_reservation(reservation))
+        {
+            return Err(invalid());
+        }
+        let progress = proof.progress();
+        Ok(FtpCheckpoint {
+            proof: proof.encode().map_err(|_| invalid())?,
+            trusted_bytes: progress.downloaded_bytes,
+            total_bytes: progress.total_bytes,
+        })
     }
 
     pub fn reserved_staging_protection(&self) -> Result<FtpReservedProtection, CoreError> {
@@ -225,7 +249,9 @@ pub(super) fn typed(stored: FtpAttempt) -> Result<FtpResumeAttempt, CoreError> {
                     let proof = proof.as_ref().ok_or_else(invalid)?;
                     let proof_generation =
                         locator.proof_generation.as_deref().ok_or_else(invalid)?;
-                    if proof_generation != proof.attempt_generation() {
+                    if proof_generation != proof.attempt_generation()
+                        || !proof.matches_staging_reservation(&reservation)
+                    {
                         return Err(invalid());
                     }
                     reservation
@@ -326,25 +352,16 @@ impl Core<SqliteRepository> {
         attempt: &FtpResumeAttempt,
         proof: &FtpPrefixProof,
     ) -> Result<FtpResumeAttempt, CoreError> {
-        if proof.binding() != attempt.binding()
-            || proof.attempt_generation() != attempt.generation()
-        {
-            return Err(invalid());
-        }
+        let checkpoint = attempt.checkpoint_record(proof)?;
         let id = TaskId::from(attempt.stored.origin.task_id.clone());
         let mut tasks = self.tasks.clone();
         tasks.update_progress(&id, proof.progress())?;
-        let progress = proof.progress();
-        let checkpoint = FtpCheckpoint {
-            proof: proof.encode().map_err(|_| invalid())?,
-            trusted_bytes: progress.downloaded_bytes,
-            total_bytes: progress.total_bytes,
-        };
         let saved = self
             .repository
             .save_ftp_checkpoint(&attempt.stored, &checkpoint)?;
+        let saved = typed(saved)?;
         self.tasks = tasks;
-        typed(saved)
+        Ok(saved)
     }
 
     /// The producer has completed and synced its held file; this commits proof

@@ -1,5 +1,8 @@
 //! Atomic FTP attempt claims and opaque, bounded Engine checkpoints.
 
+mod pause;
+pub use pause::FTP_REPAIRED_PAUSE_DIAGNOSTIC;
+
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -424,14 +427,13 @@ pub(super) fn read_attempt_for_phase(
                 (1, Some(blob)) => (true, Some(FtpStagingLocator::decode(&blob)?)),
                 _ => return Err(invalid()),
             };
-            if let Some(locator) = &locator {
-                if locator.owner_generation != generation
+            if locator.as_ref().is_some_and(|locator| {
+                locator.owner_generation != generation
                     || (locator.state == FtpLocatorState::Reserved
                         && (checkpoint.is_some() || completion.is_some() || publication.is_some()))
                     || (locator.state == FtpLocatorState::Held && checkpoint.is_none())
-                {
-                    return Err(invalid());
-                }
+            }) {
+                return Err(invalid());
             }
             Ok(FtpAttempt {
                 instance_id: instance.to_owned(),
@@ -447,6 +449,52 @@ pub(super) fn read_attempt_for_phase(
         },
     )
     .transpose()
+}
+
+impl FtpAttempt {
+    fn with_checkpoint(&self, checkpoint: &FtpCheckpoint) -> Result<Self, StorageError> {
+        validate_checkpoint(checkpoint)?;
+        if self.completion.is_some()
+            || self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|prior| prior.trusted_bytes > checkpoint.trusted_bytes)
+            || self.locator_expected != self.locator.is_some()
+        {
+            return Err(conflict());
+        }
+        let mut saved = self.clone();
+        saved.revision = self
+            .revision
+            .checked_add(1)
+            .filter(|revision| *revision <= i64::MAX as u64)
+            .ok_or_else(invalid)?;
+        saved.checkpoint = Some(checkpoint.clone());
+        if let Some(locator) = &mut saved.locator {
+            locator.state = FtpLocatorState::Held;
+            locator.proof_generation = Some(self.generation.clone());
+        }
+        Ok(saved)
+    }
+}
+
+fn write_checkpoint(db: &Connection, saved: &FtpAttempt) -> Result<(), StorageError> {
+    let checkpoint = saved.checkpoint.as_ref().ok_or_else(invalid)?;
+    let locator = saved
+        .locator
+        .as_ref()
+        .map(FtpStagingLocator::encode)
+        .transpose()?;
+    let changed = db.execute(
+        "UPDATE ftp_attempts SET revision=?2,proof=?3,trusted_bytes=?4,total_bytes=?5,
+             staging_locator_seen=?8,staging_locator=?9 WHERE task_id=?1 AND generation=?6 AND revision=?7",
+        params![saved.origin.task_id, saved.revision, checkpoint.proof, checkpoint.trusted_bytes,
+            checkpoint.total_bytes, saved.generation, saved.revision - 1, locator.is_some(), locator]
+    ).map_err(origin::database_error)?;
+    if changed != 1 {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 impl SqliteRepository {
@@ -688,7 +736,7 @@ impl SqliteRepository {
         attempt: &FtpAttempt,
         checkpoint: &FtpCheckpoint,
     ) -> Result<FtpAttempt, StorageError> {
-        validate_checkpoint(checkpoint)?;
+        let saved = attempt.with_checkpoint(checkpoint)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -698,54 +746,7 @@ impl SqliteRepository {
         if current.as_ref() != Some(attempt) {
             return Err(conflict());
         }
-        if attempt.completion.is_some() {
-            return Err(conflict());
-        }
-        if attempt
-            .checkpoint
-            .as_ref()
-            .is_some_and(|previous| checkpoint.trusted_bytes < previous.trusted_bytes)
-        {
-            return Err(conflict());
-        }
-        let next = attempt
-            .revision
-            .checked_add(1)
-            .filter(|revision| *revision <= i64::MAX as u64)
-            .ok_or_else(invalid)?;
-        let locator = attempt.locator.clone().map(|mut locator| {
-            locator.state = FtpLocatorState::Held;
-            locator.proof_generation = Some(attempt.generation.clone());
-            locator
-        });
-        if attempt.locator_expected != locator.is_some() {
-            return Err(invalid());
-        }
-        let locator_blob = locator
-            .as_ref()
-            .map(FtpStagingLocator::encode)
-            .transpose()?;
-        let changed = transaction
-            .execute(
-                "UPDATE ftp_attempts SET revision=?2,proof=?3,trusted_bytes=?4,total_bytes=?5,
-                    staging_locator_seen=?8,staging_locator=?9
-             WHERE task_id=?1 AND generation=?6 AND revision=?7",
-                params![
-                    attempt.origin.task_id,
-                    next,
-                    checkpoint.proof,
-                    checkpoint.trusted_bytes,
-                    checkpoint.total_bytes,
-                    attempt.generation,
-                    attempt.revision,
-                    locator.is_some(),
-                    locator_blob,
-                ],
-            )
-            .map_err(origin::database_error)?;
-        if changed != 1 {
-            return Err(conflict());
-        }
+        write_checkpoint(&transaction, &saved)?;
         let changed=transaction.execute(
             "UPDATE tasks SET downloaded_bytes=?2,total_bytes=?3,speed_bytes_per_second=0,eta_seconds=NULL WHERE id=?1",
             params![attempt.origin.task_id,checkpoint.trusted_bytes,checkpoint.total_bytes]
@@ -753,7 +754,9 @@ impl SqliteRepository {
         if changed != 1 {
             return Err(conflict());
         }
-        let saved = read_attempt(&transaction, &attempt.origin, &instance)?.ok_or_else(conflict)?;
+        if read_attempt(&transaction, &attempt.origin, &instance)?.as_ref() != Some(&saved) {
+            return Err(conflict());
+        }
         transaction.commit().map_err(origin::database_error)?;
         Ok(saved)
     }
