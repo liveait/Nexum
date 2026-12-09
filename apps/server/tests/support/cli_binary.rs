@@ -5,7 +5,6 @@ pub fn build() -> PathBuf {
     let built = Command::new(env!("CARGO"))
         .args([
             "build",
-            "--offline",
             "--locked",
             "--message-format=json",
             "-p",

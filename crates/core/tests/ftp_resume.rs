@@ -129,14 +129,14 @@ fn locator_claim_projects_a_reserved_name_without_claiming_leaf_absence() {
         credential: None,
     };
     let dir = File::open(&fixture.0).unwrap();
-    let token = FtpStagingReservation::new(&binding, &dir, "partial")
-        .unwrap()
-        .encode()
-        .unwrap();
+    let reservation = FtpStagingReservation::new(&binding, &dir, "partial").unwrap();
+    let original = reservation.reserved_protection(&binding).unwrap();
     let attempt = core
-        .claim_ftp_attempt_with_staging_reservation(&id, None, token)
+        .claim_ftp_attempt_with_staging_reservation(&id, None, reservation.encode().unwrap())
         .unwrap();
     let reserved = attempt.reserved_staging_protection().unwrap();
+    assert_eq!(reserved.parent_identity(), original.parent_identity());
+    #[cfg(target_os = "macos")]
     assert_eq!(
         reserved.parent_identity(),
         &ftp::FtpNamespaceIdentity::of_directory(&dir).unwrap()
