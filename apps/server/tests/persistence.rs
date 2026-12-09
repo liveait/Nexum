@@ -4820,3 +4820,100 @@ fn check_receipt_lookup_retry(restart_while_denied: bool) {
     );
     assert!(!receipt.exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let destination = dir
+        .root
+        .join("downloads")
+        .canonicalize()
+        .unwrap()
+        .join("result");
+    let mut server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+    let built = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--offline",
+            "--locked",
+            "--message-format=json",
+            "-p",
+            "nexum-cli",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let cli = String::from_utf8(built.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record["target"]["name"] == "nexum-cli" && record["executable"].is_string())
+        .unwrap()["executable"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut events = server.subscribe_events();
+    let (endpoint, origin) = ftp_producer::ftp_server::origin(false);
+    let input = json!({"version":1,"id":"network","destination":destination,"source":{"kind":"ftp","security":"plain","source_url":format!("ftp://{endpoint}/pub/a.bin"),"authentication":{"kind":"anonymous"}}});
+    let invoke = |args: &[&str], input: Option<&Value>| {
+        let mut command = Command::new(&cli);
+        command
+            .arg("--server")
+            .arg(format!("127.0.0.1:{}", server.port))
+            .args(args)
+            .env("XDG_CONFIG_HOME", dir.root.join("config"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = input {
+            writeln!(child.stdin.take().unwrap(), "{input}").unwrap()
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    invoke(&["task", "create-transfer"], Some(&input));
+    invoke(&["task", "queue", "network"], None);
+    server.wait_for_state("network", "Completed");
+    origin.join().unwrap();
+    ftp_recovery::check_digest(&destination, |command| command.spawn().unwrap());
+    let view = server.call("task.get", Some(json!({"id":"network"})));
+    assert_eq!(view["downloaded_bytes"], 8);
+    assert_eq!(view["total_bytes"], 8);
+    let mut line = String::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < until);
+        line.clear();
+        assert!(events.read_line(&mut line).unwrap() > 0);
+        let notification: Value = serde_json::from_str(&line).unwrap();
+        let p = &notification["params"];
+        if p["event"] == "task.state_changed"
+            && p["data"]["task_id"] == "network"
+            && p["data"]["to"] == "Completed"
+        {
+            assert_eq!(p["data"]["from"], "Downloading");
+            break;
+        }
+    }
+    server.stop();
+    let repo = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+    let saved = repo.get(&TaskId::from("network")).unwrap().unwrap();
+    assert_eq!(saved.state, TaskState::Completed);
+    assert_eq!(saved.progress, Progress::new(8, Some(8)));
+    assert_eq!(repo.completed_ftp_publications().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_attempt_controls.rs"]
+mod ftp_attempt_controls;

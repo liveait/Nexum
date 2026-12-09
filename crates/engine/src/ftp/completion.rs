@@ -11,6 +11,7 @@ mod publication;
 pub use publication::{
     FtpNamespaceIdentity, FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection,
     FtpPublicationRequest, FtpPublishedCompletion, FtpRecoveryObjects, FtpStagedCompletion,
+    create_reserved_staging, open_download_parent, open_held_staging,
     publish_completion_with_guard, reconcile_publication_with_guard,
 };
 
@@ -166,7 +167,25 @@ pub fn receive_complete(
     request: FtpCompletionRequest<'_>,
     control: &FtpTransferControl,
 ) -> Result<FtpCompletionProof, FtpReceiveError> {
-    let _finish = begin(control)?;
+    receive_on_worker(
+        endpoint,
+        credentials,
+        file,
+        directory,
+        request,
+        &begin(control)?,
+    )
+}
+
+pub(super) fn receive_on_worker(
+    endpoint: SocketAddr,
+    credentials: FtpCredentials<'_>,
+    file: &mut File,
+    directory: &File,
+    request: FtpCompletionRequest<'_>,
+    worker: &FinishOnDrop,
+) -> Result<FtpCompletionProof, FtpReceiveError> {
+    let control = &worker.control;
     control.checkpoint()?;
     let proof = prepare(file, directory, request)?;
     validate_credentials(&proof.inner.binding, &credentials)?;
@@ -204,7 +223,25 @@ pub fn resume_complete(
     request: FtpResumeRequest<'_>,
     control: &FtpTransferControl,
 ) -> Result<FtpCompletionProof, FtpReceiveError> {
-    let _finish = begin(control)?;
+    resume_on_worker(
+        endpoint,
+        credentials,
+        file,
+        directory,
+        request,
+        &begin(control)?,
+    )
+}
+
+pub(super) fn resume_on_worker(
+    endpoint: SocketAddr,
+    credentials: FtpCredentials<'_>,
+    file: &mut File,
+    directory: &File,
+    request: FtpResumeRequest<'_>,
+    worker: &FinishOnDrop,
+) -> Result<FtpCompletionProof, FtpReceiveError> {
+    let control = &worker.control;
     control.checkpoint()?;
     let proof = prepare(
         file,

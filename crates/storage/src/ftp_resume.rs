@@ -1,5 +1,8 @@
 //! Atomic FTP attempt claims and opaque, bounded Engine checkpoints.
 
+mod pause;
+pub use pause::FTP_REPAIRED_PAUSE_DIAGNOSTIC;
+
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -424,14 +427,13 @@ pub(super) fn read_attempt_for_phase(
                 (1, Some(blob)) => (true, Some(FtpStagingLocator::decode(&blob)?)),
                 _ => return Err(invalid()),
             };
-            if let Some(locator) = &locator {
-                if locator.owner_generation != generation
+            if locator.as_ref().is_some_and(|locator| {
+                locator.owner_generation != generation
                     || (locator.state == FtpLocatorState::Reserved
                         && (checkpoint.is_some() || completion.is_some() || publication.is_some()))
                     || (locator.state == FtpLocatorState::Held && checkpoint.is_none())
-                {
-                    return Err(invalid());
-                }
+            }) {
+                return Err(invalid());
             }
             Ok(FtpAttempt {
                 instance_id: instance.to_owned(),
@@ -447,6 +449,52 @@ pub(super) fn read_attempt_for_phase(
         },
     )
     .transpose()
+}
+
+impl FtpAttempt {
+    fn with_checkpoint(&self, checkpoint: &FtpCheckpoint) -> Result<Self, StorageError> {
+        validate_checkpoint(checkpoint)?;
+        if self.completion.is_some()
+            || self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|prior| prior.trusted_bytes > checkpoint.trusted_bytes)
+            || self.locator_expected != self.locator.is_some()
+        {
+            return Err(conflict());
+        }
+        let mut saved = self.clone();
+        saved.revision = self
+            .revision
+            .checked_add(1)
+            .filter(|revision| *revision <= i64::MAX as u64)
+            .ok_or_else(invalid)?;
+        saved.checkpoint = Some(checkpoint.clone());
+        if let Some(locator) = &mut saved.locator {
+            locator.state = FtpLocatorState::Held;
+            locator.proof_generation = Some(self.generation.clone());
+        }
+        Ok(saved)
+    }
+}
+
+fn write_checkpoint(db: &Connection, saved: &FtpAttempt) -> Result<(), StorageError> {
+    let checkpoint = saved.checkpoint.as_ref().ok_or_else(invalid)?;
+    let locator = saved
+        .locator
+        .as_ref()
+        .map(FtpStagingLocator::encode)
+        .transpose()?;
+    let changed = db.execute(
+        "UPDATE ftp_attempts SET revision=?2,proof=?3,trusted_bytes=?4,total_bytes=?5,
+             staging_locator_seen=?8,staging_locator=?9 WHERE task_id=?1 AND generation=?6 AND revision=?7",
+        params![saved.origin.task_id, saved.revision, checkpoint.proof, checkpoint.trusted_bytes,
+            checkpoint.total_bytes, saved.generation, saved.revision - 1, locator.is_some(), locator]
+    ).map_err(origin::database_error)?;
+    if changed != 1 {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 impl SqliteRepository {
@@ -584,7 +632,7 @@ impl SqliteRepository {
         record: &OriginRecord,
         expected: Option<&FtpAttempt>,
     ) -> Result<FtpAttempt, StorageError> {
-        self.claim_ftp_attempt_inner(record, expected, None)
+        self.claim_ftp_attempt_inner(record, expected, None, None)
     }
 
     /// Atomically claims a new attempt with an Engine-created reservation token.
@@ -599,7 +647,87 @@ impl SqliteRepository {
             (Some(attempt), None) if attempt.locator_expected && attempt.locator.is_some() => {}
             _ => return Err(invalid()),
         }
-        self.claim_ftp_attempt_inner(record, expected, reservation_token)
+        self.claim_ftp_attempt_inner(record, expected, reservation_token, None)
+    }
+
+    /// Commit the selected queued task and its writer generation together.
+    pub fn claim_queued_ftp_staging(
+        &mut self,
+        queued: &crate::StoredTask,
+        origin: &OriginRecord,
+        expected: Option<&FtpAttempt>,
+        token: &[u8],
+    ) -> Result<FtpAttempt, StorageError> {
+        if queued.id.as_str() != origin.task_id
+            || queued.state != nexum_task::TaskState::Queued
+            || token.is_empty()
+            || token.len() > MAX_LOCATOR_TOKEN
+        {
+            return Err(conflict());
+        }
+        if let Some(attempt) = expected
+            && (!attempt.locator_expected
+                || attempt
+                    .locator
+                    .as_ref()
+                    .is_none_or(|locator| locator.token != token)
+                || attempt.completion.is_some()
+                || attempt.publication.is_some())
+        {
+            return Err(conflict());
+        }
+        self.claim_ftp_attempt_inner(
+            origin,
+            expected,
+            expected.is_none().then(|| token.to_vec()),
+            Some(queued),
+        )
+    }
+
+    pub fn fail_ftp_staging(
+        &mut self,
+        downloading: &crate::StoredTask,
+        attempt: &FtpAttempt,
+        diagnostic: &str,
+    ) -> Result<(), StorageError> {
+        if downloading.state != nexum_task::TaskState::Downloading
+            || downloading.id.as_str() != attempt.origin.task_id
+            || diagnostic.is_empty()
+            || diagnostic.len() > 4096
+            || !attempt.locator_expected
+            || attempt.publication.is_some()
+        {
+            return Err(conflict());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(origin::database_error)?;
+        ftp_publication::match_task(&tx, downloading)?;
+        let check_attempt = |db: &Connection| -> Result<(), StorageError> {
+            let instance = verify_origin(db, &attempt.origin)?;
+            if read_attempt(db, &attempt.origin, &instance)?.as_ref() != Some(attempt) {
+                return Err(conflict());
+            }
+            Ok(())
+        };
+        check_attempt(&tx)?;
+        let mut failed = downloading.clone();
+        failed.state = nexum_task::TaskState::Failed;
+        failed.last_error = Some(diagnostic.to_owned());
+        if tx
+            .execute(
+                "UPDATE tasks SET state='failed',last_error=?2 WHERE id=?1",
+                params![downloading.id.as_str(), diagnostic],
+            )
+            .map_err(origin::database_error)?
+            != 1
+        {
+            return Err(conflict());
+        }
+        ftp_publication::match_task(&tx, &failed)?;
+        check_attempt(&tx)?;
+        tx.commit().map_err(origin::database_error)
     }
 
     fn claim_ftp_attempt_inner(
@@ -607,11 +735,15 @@ impl SqliteRepository {
         record: &OriginRecord,
         expected: Option<&FtpAttempt>,
         reservation_token: Option<Vec<u8>>,
+        queued: Option<&crate::StoredTask>,
     ) -> Result<FtpAttempt, StorageError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(origin::database_error)?;
+        if let Some(task) = queued {
+            ftp_publication::match_task(&transaction, task)?;
+        }
         let instance = verify_origin(&transaction, record)?;
         let current = read_attempt(&transaction, record, &instance)?;
         if current.as_ref() != expected {
@@ -673,6 +805,30 @@ impl SqliteRepository {
                 locator,
             },
         };
+        if let Some(queued) = queued {
+            let mut downloading = queued.clone();
+            downloading.state = nexum_task::TaskState::Downloading;
+            downloading.last_error = None;
+            // A live progress sample can survive a crash ahead of the synced prefix.
+            downloading.progress = claimed
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| {
+                    nexum_domain::Progress::new(checkpoint.trusted_bytes, checkpoint.total_bytes)
+                })
+                .unwrap_or_default();
+            if transaction
+                .execute(
+                    "UPDATE tasks SET state='downloading',last_error=NULL,downloaded_bytes=?2,total_bytes=?3,speed_bytes_per_second=0,eta_seconds=NULL WHERE id=?1",
+                    params![queued.id.as_str(), downloading.progress.downloaded_bytes, downloading.progress.total_bytes],
+                )
+                .map_err(origin::database_error)?
+                != 1
+            {
+                return Err(conflict());
+            }
+            ftp_publication::match_task(&transaction, &downloading)?;
+        }
         let after = verify_origin(&transaction, record)?;
         if read_attempt(&transaction, record, &after)?.as_ref() != Some(&claimed) {
             return Err(conflict());
@@ -688,7 +844,7 @@ impl SqliteRepository {
         attempt: &FtpAttempt,
         checkpoint: &FtpCheckpoint,
     ) -> Result<FtpAttempt, StorageError> {
-        validate_checkpoint(checkpoint)?;
+        let saved = attempt.with_checkpoint(checkpoint)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -698,54 +854,7 @@ impl SqliteRepository {
         if current.as_ref() != Some(attempt) {
             return Err(conflict());
         }
-        if attempt.completion.is_some() {
-            return Err(conflict());
-        }
-        if attempt
-            .checkpoint
-            .as_ref()
-            .is_some_and(|previous| checkpoint.trusted_bytes < previous.trusted_bytes)
-        {
-            return Err(conflict());
-        }
-        let next = attempt
-            .revision
-            .checked_add(1)
-            .filter(|revision| *revision <= i64::MAX as u64)
-            .ok_or_else(invalid)?;
-        let locator = attempt.locator.clone().map(|mut locator| {
-            locator.state = FtpLocatorState::Held;
-            locator.proof_generation = Some(attempt.generation.clone());
-            locator
-        });
-        if attempt.locator_expected != locator.is_some() {
-            return Err(invalid());
-        }
-        let locator_blob = locator
-            .as_ref()
-            .map(FtpStagingLocator::encode)
-            .transpose()?;
-        let changed = transaction
-            .execute(
-                "UPDATE ftp_attempts SET revision=?2,proof=?3,trusted_bytes=?4,total_bytes=?5,
-                    staging_locator_seen=?8,staging_locator=?9
-             WHERE task_id=?1 AND generation=?6 AND revision=?7",
-                params![
-                    attempt.origin.task_id,
-                    next,
-                    checkpoint.proof,
-                    checkpoint.trusted_bytes,
-                    checkpoint.total_bytes,
-                    attempt.generation,
-                    attempt.revision,
-                    locator.is_some(),
-                    locator_blob,
-                ],
-            )
-            .map_err(origin::database_error)?;
-        if changed != 1 {
-            return Err(conflict());
-        }
+        write_checkpoint(&transaction, &saved)?;
         let changed=transaction.execute(
             "UPDATE tasks SET downloaded_bytes=?2,total_bytes=?3,speed_bytes_per_second=0,eta_seconds=NULL WHERE id=?1",
             params![attempt.origin.task_id,checkpoint.trusted_bytes,checkpoint.total_bytes]
@@ -753,7 +862,9 @@ impl SqliteRepository {
         if changed != 1 {
             return Err(conflict());
         }
-        let saved = read_attempt(&transaction, &attempt.origin, &instance)?.ok_or_else(conflict)?;
+        if read_attempt(&transaction, &attempt.origin, &instance)?.as_ref() != Some(&saved) {
+            return Err(conflict());
+        }
         transaction.commit().map_err(origin::database_error)?;
         Ok(saved)
     }

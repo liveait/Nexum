@@ -114,6 +114,30 @@ fn engine_error(error: FtpPublicationError) -> CoreError {
     }
 }
 
+pub struct FtpPublicationPreparation(FtpPublicationPlan);
+
+impl FtpResumeAttempt {
+    /// Worker-side planning verifies the original named object and held handles;
+    /// persistence independently checks the attempt, origin and task snapshot.
+    pub fn plan_ftp_publication(
+        &self,
+        file: &File,
+        directory: &File,
+        source_leaf: &str,
+    ) -> Result<FtpPublicationPreparation, CoreError> {
+        let completion = Completion::from_attempt(self)?;
+        let authorization = random_id()?;
+        FtpPublicationPlan::prepare(
+            file,
+            directory,
+            source_leaf,
+            completion.request(self.generation(), &authorization),
+        )
+        .map(FtpPublicationPreparation)
+        .map_err(engine_error)
+    }
+}
+
 impl Core<SqliteRepository> {
     fn publication_task(&self, id: &TaskId) -> Result<StoredTask, StorageError> {
         self.tasks
@@ -187,7 +211,8 @@ impl Core<SqliteRepository> {
         directory: &File,
         source_leaf: &str,
     ) -> Result<PreparedFtpPublication, CoreError> {
-        self.prepare_publication(attempt, file, directory, Some(source_leaf))
+        let plan = attempt.plan_ftp_publication(file, directory, source_leaf)?;
+        self.persist_ftp_publication_plan(attempt, plan)
     }
 
     /// Preserve the stored leaves, original proof and producer. The held file
@@ -198,29 +223,40 @@ impl Core<SqliteRepository> {
         file: &File,
         directory: &File,
     ) -> Result<PreparedFtpPublication, CoreError> {
-        self.prepare_publication(attempt, file, directory, None)
+        let completion = Completion::from_attempt(attempt)?;
+        let authorization = random_id()?;
+        let plan = completion
+            .retained_plan(&attempt.stored)?
+            .rearm(
+                file,
+                directory,
+                completion.request(attempt.generation(), &authorization),
+            )
+            .map_err(engine_error)?;
+        self.persist_plan(attempt, plan, true)
     }
 
-    fn prepare_publication(
+    pub fn persist_ftp_publication_plan(
         &mut self,
         attempt: &FtpResumeAttempt,
-        file: &File,
-        directory: &File,
-        source_leaf: Option<&str>,
+        plan: FtpPublicationPreparation,
+    ) -> Result<PreparedFtpPublication, CoreError> {
+        self.persist_plan(attempt, plan.0, false)
+    }
+
+    fn persist_plan(
+        &mut self,
+        attempt: &FtpResumeAttempt,
+        plan: FtpPublicationPlan,
+        rearm: bool,
     ) -> Result<PreparedFtpPublication, CoreError> {
         let task = self.publication_task(&TaskId::from(attempt.binding().task_id.clone()))?;
         let completion = Completion::from_attempt(attempt)?;
-        let authorization = random_id()?;
-        let request = completion.request(attempt.generation(), &authorization);
-        let plan = match source_leaf {
-            Some(leaf) => FtpPublicationPlan::prepare(file, directory, leaf, request),
-            None => completion
-                .retained_plan(&attempt.stored)?
-                .rearm(file, directory, request),
-        }
-        .map_err(engine_error)?;
+        let authorization = plan.authorization().to_owned();
+        plan.check_request(&completion.request(attempt.generation(), &authorization))
+            .map_err(engine_error)?;
         let bytes = plan.encode().map_err(engine_error)?;
-        let stored = if source_leaf.is_some() {
+        let stored = if !rearm {
             self.repository.prepare_ftp_publication(
                 &task,
                 &attempt.stored,

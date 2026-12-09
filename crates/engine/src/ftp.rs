@@ -6,8 +6,9 @@ mod resume;
 pub use completion::{
     FtpCompletionGuard, FtpCompletionProof, FtpCompletionRequest, FtpNamespaceIdentity,
     FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection, FtpPublicationRequest,
-    FtpPublishedCompletion, FtpRecoveryObjects, FtpStagedCompletion, publish_completion_with_guard,
-    receive_complete, reconcile_publication_with_guard, resume_complete, verify_completion,
+    FtpPublishedCompletion, FtpRecoveryObjects, FtpStagedCompletion, create_reserved_staging,
+    open_download_parent, open_held_staging, publish_completion_with_guard, receive_complete,
+    reconcile_publication_with_guard, resume_complete, verify_completion,
     verify_completion_with_guard,
 };
 pub use resume::{
@@ -176,23 +177,22 @@ impl FtpTransferSessionFactory for FtpSessionFactory {
             request.control.finish_if_unstarted();
             return Err(FtpReceiveError::InvalidRequest);
         }
-        if request.control.is_finished() {
-            return Err(FtpReceiveError::ControlAlreadyUsed);
-        }
+        // Claim this control before publishing progress or exposing a session.
+        // Dropping the closure on a spawn error also finishes the attempt.
+        let worker = begin(&request.control)?;
         if let Some(proof) = &request.prefix_proof {
             request.control.record_progress_snapshot(proof.progress());
         }
 
         let session_control = request.control.clone();
-        let worker_control = request.control.clone();
         let state = Arc::new(Mutex::new(SessionStatus::Downloading));
         let error = Arc::new(Mutex::new(None));
         let worker_state = Arc::clone(&state);
         let worker_error = Arc::clone(&error);
-        let handle = match thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("nexum-ftp-receive".into())
             .spawn(move || {
-                let output = run_session(request, worker_control);
+                let output = run_session(request, worker);
                 match &output.result {
                     Ok(_) => {
                         *worker_state
@@ -209,13 +209,8 @@ impl FtpTransferSessionFactory for FtpSessionFactory {
                     }
                 }
                 output
-            }) {
-            Ok(handle) => handle,
-            Err(_) => {
-                session_control.finish_if_unstarted();
-                return Err(FtpReceiveError::LocalIo(io::ErrorKind::Other));
-            }
-        };
+            })
+            .map_err(local_io)?;
         Ok(Box::new(FtpSession {
             control: session_control,
             worker: Mutex::new(Some(handle)),
@@ -233,17 +228,14 @@ struct WorkerOutput {
     result: Result<FtpCompletionProof, FtpReceiveError>,
 }
 
-fn run_session(
-    mut request: FtpTransferSessionRequest,
-    control: FtpTransferControl,
-) -> WorkerOutput {
+fn run_session(mut request: FtpTransferSessionRequest, worker: FinishOnDrop) -> WorkerOutput {
     let initial_progress = request
         .prefix_proof
         .as_ref()
         .map(FtpPrefixProof::progress)
         .unwrap_or_default();
     let operation = catch_unwind(AssertUnwindSafe(|| match request.prefix_proof.as_ref() {
-        Some(proof) => resume_complete(
+        Some(proof) => completion::resume_on_worker(
             request.endpoint,
             session_credentials(&request.credentials),
             &mut request.staging,
@@ -253,9 +245,9 @@ fn run_session(
                 attempt_generation: &request.owner_generation,
                 proof,
             },
-            &control,
+            &worker,
         ),
-        None => receive_complete(
+        None => completion::receive_on_worker(
             request.endpoint,
             session_credentials(&request.credentials),
             &mut request.staging,
@@ -264,13 +256,13 @@ fn run_session(
                 binding: &request.binding,
                 attempt_generation: &request.owner_generation,
             },
-            &control,
+            &worker,
         ),
     }));
     let result = operation.unwrap_or(Err(FtpReceiveError::WorkerPanicked));
     let progress = match &result {
         Ok(proof) => proof.progress(),
-        Err(_) => control.progress().unwrap_or(initial_progress),
+        Err(_) => worker.control.progress().unwrap_or(initial_progress),
     };
     WorkerOutput {
         staging: request.staging,
@@ -326,16 +318,17 @@ impl FtpTransferSession for FtpSession {
             .clone()
     }
 
-    fn pause(&self) -> Result<(), FtpReceiveError> {
+    fn pause(&self) -> Result<bool, FtpReceiveError> {
         let _transition = self
             .control_transition
             .lock()
             .expect("FTP session control mutex poisoned");
+        let acknowledged = self.control.request_pause()?;
         let mut state = self.state.lock().expect("FTP session state mutex poisoned");
-        if self.control.request_pause()? && matches!(*state, SessionStatus::Downloading) {
+        if acknowledged && matches!(*state, SessionStatus::Downloading) {
             *state = SessionStatus::Paused;
         }
-        Ok(())
+        Ok(acknowledged)
     }
 
     fn resume(&self) -> Result<(), FtpReceiveError> {
@@ -562,11 +555,13 @@ impl FtpTransferControl {
     }
 }
 
-struct FinishOnDrop<'a>(&'a HttpTransferControl);
+struct FinishOnDrop {
+    control: FtpTransferControl,
+}
 
-impl Drop for FinishOnDrop<'_> {
+impl Drop for FinishOnDrop {
     fn drop(&mut self) {
-        self.0.mark_finished();
+        self.control.0.worker.mark_finished();
     }
 }
 
@@ -595,11 +590,13 @@ pub fn receive(
     transfer(endpoint, path, credentials, file, control, 0, None)
 }
 
-fn begin(control: &FtpTransferControl) -> Result<FinishOnDrop<'_>, FtpReceiveError> {
+fn begin(control: &FtpTransferControl) -> Result<FinishOnDrop, FtpReceiveError> {
     if control.0.started.swap(true, Ordering::AcqRel) {
         return Err(FtpReceiveError::ControlAlreadyUsed);
     }
-    Ok(FinishOnDrop(&control.0.worker))
+    Ok(FinishOnDrop {
+        control: control.clone(),
+    })
 }
 
 fn transfer(

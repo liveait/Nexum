@@ -24,6 +24,7 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct FtpRecoveryWorkers {
+    pub(super) network: ftp_attempt::Workers,
     pending: HashMap<TaskId, Pending>,
     active: HashMap<TaskId, Registration>,
     removing: HashMap<TaskId, OriginRecord>,
@@ -59,6 +60,7 @@ pub(super) struct FtpControlAction {
 pub(super) struct FtpRemovalFence {
     origin: OriginRecord,
     worker: Option<Arc<Worker>>,
+    network: Option<Arc<ftp_attempt::Owner>>,
 }
 
 struct Registration {
@@ -131,6 +133,16 @@ impl FtpRecoveryWorkers {
             }
         });
     }
+    pub(super) fn publication_owned(&self, id: &TaskId) -> bool {
+        self.active.contains_key(id)
+            || self.pending.contains_key(id)
+            || self.rejected.contains_key(id)
+    }
+
+    pub(super) fn removing(&self, id: &TaskId) -> bool {
+        self.removing.contains_key(id)
+    }
+
     pub(super) fn observed(&self, id: &TaskId) -> bool {
         self.pending.contains_key(id)
             || self.active.contains_key(id)
@@ -146,6 +158,7 @@ impl FtpRecoveryWorkers {
         if let Some(lease) = self.pending.remove(&id).and_then(|p| p.lease) {
             namespace.release_ftp_parent(lease);
         }
+        self.network.removed(origin);
         self.rejected.remove(&id);
         self.active.remove(&id);
         self.removing.remove(&id);

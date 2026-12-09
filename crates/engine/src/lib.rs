@@ -175,7 +175,9 @@ pub trait FtpTransferSession: Send + Sync {
     fn progress(&self) -> Progress;
     fn state(&self) -> EngineTaskState;
     fn error(&self) -> Option<crate::ftp::FtpReceiveError>;
-    fn pause(&self) -> Result<(), crate::ftp::FtpReceiveError>;
+    /// True when the writer acknowledged a pause boundary. A finished attempt
+    /// returns false. Cancellation is reported through the error path.
+    fn pause(&self) -> Result<bool, crate::ftp::FtpReceiveError>;
     fn resume(&self) -> Result<(), crate::ftp::FtpReceiveError>;
     fn cancel(&self);
     fn wait(self: Box<Self>) -> FtpTransferSessionOutcome;

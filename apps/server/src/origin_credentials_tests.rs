@@ -660,3 +660,71 @@ fn provider_operation_owner_fences_reads_and_removal_without_changing_uniqueness
         Ok(secret)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_worker_reports_exact_provider_failures_without_network_or_secret_disclosure() {
+    use std::os::unix::fs::DirBuilderExt;
+    for error in [
+        ProviderError::Missing,
+        ProviderError::Locked,
+        ProviderError::Denied,
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture.root.with_file_name(random_id().unwrap());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&output)
+            .unwrap();
+        let output = output.canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut input = fixture.input("worker");
+        input["destination"] = json!(output.join("final"));
+        input["source"]["source_url"] = json!(format!(
+            "ftp://{}/pub/a.bin",
+            listener.local_addr().unwrap()
+        ));
+        let sentinel = random_id().unwrap();
+        input["source"]["authentication"]["password"] = json!(sentinel);
+        fixture
+            .state
+            .lock_state()
+            .core
+            .engines
+            .register(Box::new(crate::ftp_attempt::Adapter));
+        let origin = fixture.origins();
+        let created = origin.create(&fixture.state, &input, true).unwrap();
+        assert!(!created.to_string().contains(&sentinel));
+        *fixture.provider.get_error.lock().unwrap() = Some(error);
+        let rpc = |method| {
+            dispatch_server_request(
+                &fixture.state,
+                &RpcRequest::new(1, method, Some(json!({"id":"worker"}))),
+            )
+            .unwrap()
+        };
+        assert!(rpc("task.queue").error.is_none());
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let view = rpc("task.get").result.unwrap();
+            if view["state"] == "Failed" {
+                assert_eq!(view["error"], provider_error(error).message);
+                assert!(!view.to_string().contains(&sentinel));
+                break;
+            }
+            assert!(Instant::now() < until, "{view}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        assert!(rpc("task.remove").error.is_none());
+        assert!(fixture.provider.items.lock().unwrap().is_empty());
+        assert!(
+            !std::fs::read(fixture.root.join(DATABASE_FILE))
+                .unwrap()
+                .windows(sentinel.len())
+                .any(|bytes| bytes == sentinel.as_bytes())
+        );
+        std::fs::remove_dir_all(output).unwrap();
+    }
+}
