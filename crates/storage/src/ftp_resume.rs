@@ -22,14 +22,44 @@ pub enum FtpLocatorState {
     Held,
 }
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+/// Persisted locator metadata. Decode persisted bytes through Storage's bounded reader.
+///
+/// ```compile_fail
+/// use serde::de::DeserializeOwned;
+/// use nexum_storage::ftp_resume::FtpStagingLocator;
+///
+/// fn requires_deserialize<T: DeserializeOwned>() {}
+/// requires_deserialize::<FtpStagingLocator>();
+/// ```
 pub struct FtpStagingLocator {
     pub version: u8,
     pub token: Vec<u8>,
     pub state: FtpLocatorState,
     pub owner_generation: String,
     pub proof_generation: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FtpStagingLocatorWire {
+    version: u8,
+    token: Vec<u8>,
+    state: FtpLocatorState,
+    owner_generation: String,
+    proof_generation: Option<String>,
+}
+
+impl From<FtpStagingLocatorWire> for FtpStagingLocator {
+    fn from(wire: FtpStagingLocatorWire) -> Self {
+        Self {
+            version: wire.version,
+            token: wire.token,
+            state: wire.state,
+            owner_generation: wire.owner_generation,
+            proof_generation: wire.proof_generation,
+        }
+    }
 }
 
 impl fmt::Debug for FtpStagingLocator {
@@ -77,7 +107,8 @@ impl FtpStagingLocator {
         if encoded.is_empty() || encoded.len() > MAX_LOCATOR_BYTES {
             return Err(invalid());
         }
-        let locator: Self = serde_json::from_slice(encoded).map_err(|_| invalid())?;
+        let wire: FtpStagingLocatorWire = serde_json::from_slice(encoded).map_err(|_| invalid())?;
+        let locator = Self::from(wire);
         locator.validate()?;
         Ok(locator)
     }
