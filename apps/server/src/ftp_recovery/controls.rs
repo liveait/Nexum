@@ -164,9 +164,11 @@ pub(crate) fn begin_remove(
     {
         return Err(busy());
     }
+    let network = s.ftp.network.begin_remove(origin)?;
     s.ftp.removing.insert(id.clone(), origin.clone());
     Ok(FtpRemovalFence {
         origin: origin.clone(),
+        network,
         worker: s.ftp.active.get(&id).map(|r| r.worker.clone()),
     })
 }
@@ -175,6 +177,9 @@ impl FtpRemovalFence {
         &self.origin
     }
     pub(crate) fn cancel_and_wait(&self, deadline: Instant) -> Result<(), RpcErrorObject> {
+        if let Some(network) = &self.network {
+            network.cancel_and_wait(deadline)?;
+        }
         let Some(worker) = &self.worker else {
             return Ok(());
         };

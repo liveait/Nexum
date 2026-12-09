@@ -71,6 +71,10 @@ impl std::fmt::Debug for FtpResumeAttempt {
 }
 
 impl FtpResumeAttempt {
+    pub fn matches_snapshot(&self, other: &Self) -> bool {
+        self.stored == other.stored
+    }
+
     pub fn generation(&self) -> &str {
         &self.stored.generation
     }
