@@ -1238,6 +1238,10 @@ struct RunningPrefix {
 
 impl RunningPrefix {
     fn new() -> Self {
+        Self::with_checkpoint(b"abc", true)
+    }
+
+    fn with_checkpoint(prefix: &[u8], rearm: bool) -> Self {
         let fixture = Fixture::new();
         let mut owner = Core::with_repository(
             SchedulerConfig {
@@ -1272,12 +1276,16 @@ impl RunningPrefix {
             .claim_ftp_attempt_with_staging_reservation(&id, None, token)
             .unwrap();
         let mut file = fixture.file();
-        file.write_all(b"abc").unwrap();
-        let previous = proof(&mut file, &directory, &reserved, 3);
+        file.write_all(prefix).unwrap();
+        let previous = proof(&mut file, &directory, &reserved, prefix.len() as u64);
         let held = owner.save_ftp_checkpoint(&reserved, &previous).unwrap();
-        let attempt = owner.rearm_ftp_attempt(&id, &held).unwrap();
+        let attempt = if rearm {
+            owner.rearm_ftp_attempt(&id, &held).unwrap()
+        } else {
+            held
+        };
         std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).unwrap();
-        file.write_all(b"de").unwrap();
+        file.write_all(&b"abcde"[prefix.len()..]).unwrap();
         owner
             .update_progress(&id, Progress::with_rate(5, Some(8), 3, Some(1)))
             .unwrap();
@@ -1293,8 +1301,15 @@ impl RunningPrefix {
         }
     }
 
-    fn synced(&mut self) -> FtpPrefixProof {
-        proof(&mut self.file, &self.directory, &self.attempt, 5)
+    fn synced(&mut self) -> nexum_core::ftp_resume::FtpPauseCheckpoint {
+        self.attempt
+            .checkpoint_joined_tail(
+                &mut self.file,
+                &self.directory,
+                Progress::new(5, Some(8)),
+                &FtpTransferControl::default(),
+            )
+            .unwrap()
     }
 
     fn stored(&self) -> nexum_storage::StoredTask {
@@ -1312,8 +1327,7 @@ fn joined_pause_commits_exact_proof_then_resume_checks_capacity_and_fences_owner
     use nexum_task::TaskState;
     let mut p = RunningPrefix::new();
     let synced = p.synced();
-    let FtpPauseCommit::Paused(paused) = p.owner.pause_ftp_checkpoint(&p.attempt, &synced).unwrap()
-    else {
+    let FtpPauseCommit::Paused(paused) = p.owner.pause_ftp_checkpoint(&synced).unwrap() else {
         panic!("expected a durable pause")
     };
     let task = p.stored();
@@ -1327,7 +1341,7 @@ fn joined_pause_commits_exact_proof_then_resume_checks_capacity_and_fences_owner
     );
     assert_eq!(
         paused.proof().unwrap().encode().unwrap(),
-        synced.encode().unwrap()
+        synced.proof().encode().unwrap()
     );
     let other = TaskId::from("other");
     p.owner
@@ -1368,16 +1382,16 @@ fn joined_pause_commits_exact_proof_then_resume_checks_capacity_and_fences_owner
     trigger.execute_batch("DROP TRIGGER reject_resume").unwrap();
     let active = p.owner.resume_ftp_checkpoint(&paused).unwrap().unwrap();
     assert_eq!(p.stored().state, TaskState::Downloading);
-    assert_eq!(p.stored().progress, synced.progress());
+    assert_eq!(p.stored().progress, synced.proof().progress());
     assert_eq!(p.owner.scheduler.active_len(), 1);
     assert_ne!(active.generation(), paused.generation());
     assert_eq!(active.staging_owner_generation(), Some(active.generation()));
     assert_eq!(active.staging_proof_generation(), Some(paused.generation()));
     assert_eq!(
         active.proof().unwrap().encode().unwrap(),
-        synced.encode().unwrap()
+        synced.proof().encode().unwrap()
     );
-    assert!(p.owner.pause_ftp_checkpoint(&p.attempt, &synced).is_err());
+    assert!(p.owner.pause_ftp_checkpoint(&synced).is_err());
 }
 
 #[test]
@@ -1389,8 +1403,7 @@ fn joined_pause_rolls_back_then_settles_only_after_repair_with_old_generation() 
     let original = p.stored();
     let db = p.database();
     db.execute_batch("CREATE TRIGGER reject_pause BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'reject'); END").unwrap();
-    let FtpPauseCommit::RepairPrevious(receipt) =
-        p.owner.pause_ftp_checkpoint(&p.attempt, &synced).unwrap()
+    let FtpPauseCommit::RepairPrevious(receipt) = p.owner.pause_ftp_checkpoint(&synced).unwrap()
     else {
         panic!("expected old proof")
     };
@@ -1459,9 +1472,7 @@ fn joined_pause_reconciles_exact_durable_result_and_rejects_task_or_attempt_drif
         let mut second = core(p.fixture.db());
         second.tasks = p.owner.tasks.clone();
         second.scheduler = p.owner.scheduler.clone();
-        let FtpPauseCommit::Paused(paused) =
-            second.pause_ftp_checkpoint(&p.attempt, &synced).unwrap()
-        else {
+        let FtpPauseCommit::Paused(paused) = second.pause_ftp_checkpoint(&synced).unwrap() else {
             panic!("second connection failed to pause")
         };
         match drift {
@@ -1478,7 +1489,7 @@ fn joined_pause_reconciles_exact_durable_result_and_rejects_task_or_attempt_drif
             }
             _ => {}
         }
-        let reconciled = p.owner.pause_ftp_checkpoint(&p.attempt, &synced);
+        let reconciled = p.owner.pause_ftp_checkpoint(&synced);
         if drift == "none" {
             assert!(matches!(reconciled.unwrap(), FtpPauseCommit::Paused(_)));
             assert_eq!(p.owner.tasks.get(&p.id).unwrap().state, TaskState::Paused);
@@ -1498,7 +1509,7 @@ fn joined_pause_reconciles_exact_durable_result_and_rejects_task_or_attempt_drif
     p.database()
         .execute_batch("UPDATE tasks SET eta_seconds=777")
         .unwrap();
-    assert!(p.owner.pause_ftp_checkpoint(&p.attempt, &synced).is_err());
+    assert!(p.owner.pause_ftp_checkpoint(&synced).is_err());
     assert_eq!(p.owner.scheduler.active_len(), 1);
     assert_eq!(
         p.owner.load_ftp_attempt(&p.id).unwrap().unwrap().revision(),
@@ -1508,7 +1519,7 @@ fn joined_pause_reconciles_exact_durable_result_and_rejects_task_or_attempt_drif
 
 #[test]
 fn joined_pause_rejects_a_proof_from_another_file_before_mutating_state() {
-    let mut p = RunningPrefix::new();
+    let p = RunningPrefix::new();
     let mut wrong = File::options()
         .read(true)
         .write(true)
@@ -1516,8 +1527,15 @@ fn joined_pause_rejects_a_proof_from_another_file_before_mutating_state() {
         .open(p.fixture.0.join("unrelated"))
         .unwrap();
     wrong.write_all(b"abcde").unwrap();
-    let synced = proof(&mut wrong, &p.directory, &p.attempt, 5);
-    assert!(p.owner.pause_ftp_checkpoint(&p.attempt, &synced).is_err());
+    assert!(matches!(
+        p.attempt.checkpoint_joined_tail(
+            &mut wrong,
+            &p.directory,
+            Progress::new(5, Some(8)),
+            &FtpTransferControl::default()
+        ),
+        Err(FtpReceiveError::FileIdentityMismatch)
+    ));
     assert_eq!(p.owner.scheduler.active_len(), 1);
     let attempt = p.owner.load_ftp_attempt(&p.id).unwrap().unwrap();
     assert_eq!(attempt.revision(), p.attempt.revision());
@@ -1530,8 +1548,7 @@ fn joined_pause_repair_receipt_rejects_a_task_updated_during_tail_repair() {
     let synced = p.synced();
     let db = p.database();
     db.execute_batch("CREATE TRIGGER reject_pause BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'reject'); END").unwrap();
-    let FtpPauseCommit::RepairPrevious(receipt) =
-        p.owner.pause_ftp_checkpoint(&p.attempt, &synced).unwrap()
+    let FtpPauseCommit::RepairPrevious(receipt) = p.owner.pause_ftp_checkpoint(&synced).unwrap()
     else {
         panic!("expected old proof")
     };
@@ -1547,6 +1564,7 @@ fn joined_pause_repair_receipt_rejects_a_task_updated_during_tail_repair() {
     assert_eq!(p.stored(), updated);
     assert_eq!(p.owner.scheduler.active_len(), 1);
 }
+
 #[test]
 fn queued_locator_claim_and_failed_worker_settlement_commit_only_at_the_current_owner() {
     use nexum_scheduler::Priority;
@@ -1658,4 +1676,62 @@ fn queued_restart_claim_rolls_back_live_progress_to_its_held_proof() {
         proof.progress()
     );
     assert_eq!(file.metadata().unwrap().len(), 5);
+}
+
+#[test]
+fn joined_owner_repairs_its_own_last_durable_checkpoint_after_a_failed_pause() {
+    use nexum_core::ftp_resume::FtpPauseCommit;
+    for prefix in [b"".as_slice(), b"abc"] {
+        let mut p = RunningPrefix::with_checkpoint(prefix, false);
+        let synced = p.synced();
+        p.database().execute_batch("CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF proof ON ftp_attempts BEGIN SELECT RAISE(ABORT,'reject'); END").unwrap();
+        let FtpPauseCommit::RepairPrevious(repair) = p.owner.pause_ftp_checkpoint(&synced).unwrap()
+        else {
+            panic!("expected old proof")
+        };
+        assert_eq!(
+            repair.attempt().generation(),
+            repair.attempt().proof().unwrap().attempt_generation()
+        );
+        let receipt = repair
+            .repair_joined_tail(&mut p.file, &p.directory, &FtpTransferControl::default())
+            .unwrap();
+        p.owner.pause_ftp_at_repaired_checkpoint(&receipt).unwrap();
+        assert_eq!(fs::read(p.fixture.0.join("partial")).unwrap(), prefix);
+        assert_eq!(p.stored().state, nexum_task::TaskState::Paused);
+        assert_eq!(p.stored().progress.downloaded_bytes, prefix.len() as u64);
+        let saved = p.owner.load_ftp_attempt(&p.id).unwrap().unwrap();
+        assert_eq!(
+            saved.proof().unwrap().encode().unwrap(),
+            p.attempt.proof().unwrap().encode().unwrap()
+        );
+        assert_eq!(saved.generation(), p.attempt.generation());
+        assert_eq!(saved.revision(), p.attempt.revision());
+    }
+}
+
+#[test]
+fn joined_pause_never_blesses_changed_committed_bytes_on_the_same_file() {
+    use std::io::{Seek, SeekFrom};
+    for boundary in [3, 5] {
+        let mut p = RunningPrefix::new();
+        p.file.set_len(boundary).unwrap();
+        p.file.seek(SeekFrom::Start(0)).unwrap();
+        p.file.write_all(b"X").unwrap();
+        assert!(matches!(
+            p.attempt.checkpoint_joined_tail(
+                &mut p.file,
+                &p.directory,
+                Progress::new(boundary, Some(8)),
+                &FtpTransferControl::default()
+            ),
+            Err(FtpReceiveError::LocalPrefixMismatch)
+        ));
+        assert_eq!(p.owner.scheduler.active_len(), 1);
+        assert_eq!(p.stored().state, nexum_task::TaskState::Downloading);
+        assert_eq!(
+            p.owner.load_ftp_attempt(&p.id).unwrap().unwrap().revision(),
+            p.attempt.revision()
+        );
+    }
 }

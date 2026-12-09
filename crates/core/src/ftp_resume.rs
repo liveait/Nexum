@@ -1,7 +1,7 @@
 //! Engine-aware FTP checkpoint persistence. File writers remain caller-owned.
 
 mod pause;
-pub use pause::{FtpPauseCommit, FtpPauseRepair, FtpRepairedCheckpoint};
+pub use pause::{FtpPauseCheckpoint, FtpPauseCommit, FtpPauseRepair, FtpRepairedCheckpoint};
 
 use nexum_domain::TaskId;
 use nexum_engine::{

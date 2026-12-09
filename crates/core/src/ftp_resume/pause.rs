@@ -6,6 +6,43 @@ use nexum_scheduler::Scheduler;
 use nexum_storage::{StoredTask, ftp_resume::FTP_REPAIRED_PAUSE_DIAGNOSTIC};
 use nexum_task::{TaskService, TaskState};
 
+/// Same-boundary proof obtained by verifying the previous durable prefix on
+/// the joined handles. An ordinary newly hashed file cannot create this receipt.
+pub struct FtpPauseCheckpoint {
+    attempt: FtpResumeAttempt,
+    proof: FtpPrefixProof,
+}
+
+impl FtpPauseCheckpoint {
+    pub fn proof(&self) -> &FtpPrefixProof {
+        &self.proof
+    }
+}
+
+impl FtpResumeAttempt {
+    /// Does all file I/O outside Core or ServerState locks before pause commit.
+    pub fn checkpoint_joined_tail(
+        &self,
+        file: &mut File,
+        parent: &File,
+        progress: Progress,
+        control: &FtpTransferControl,
+    ) -> Result<FtpPauseCheckpoint, ftp::FtpReceiveError> {
+        let previous = self.proof().ok_or(ftp::FtpReceiveError::InvalidProof)?;
+        let request = ftp::FtpCheckpointRequest {
+            binding: self.binding(),
+            attempt_generation: self.generation(),
+            trusted_bytes: progress.downloaded_bytes,
+            total_bytes: progress.total_bytes,
+        };
+        let proof = previous.checkpoint_joined_tail(request, file, parent, control)?;
+        Ok(FtpPauseCheckpoint {
+            attempt: self.clone(),
+            proof,
+        })
+    }
+}
+
 #[derive(Debug)]
 #[must_use]
 pub enum FtpPauseCommit {
@@ -19,6 +56,7 @@ pub enum FtpPauseCommit {
 pub struct FtpPauseRepair {
     task: StoredTask,
     attempt: FtpResumeAttempt,
+    rejected: FtpPrefixProof,
 }
 
 /// The joined owner's previous prefix was verified, the tail truncated and
@@ -36,7 +74,7 @@ impl FtpPauseRepair {
         control: &FtpTransferControl,
     ) -> Result<FtpRepairedCheckpoint<'_>, ftp::FtpReceiveError> {
         let attempt = self.attempt();
-        ftp::repair_uncommitted_tail(
+        self.rejected.repair_joined_tail(
             file,
             parent,
             ftp::FtpResumeRequest {
@@ -100,9 +138,9 @@ impl Core<SqliteRepository> {
     /// and generated this synced proof on its original handles.
     pub fn pause_ftp_checkpoint(
         &mut self,
-        attempt: &FtpResumeAttempt,
-        proof: &FtpPrefixProof,
+        joined: &FtpPauseCheckpoint,
     ) -> Result<FtpPauseCommit, CoreError> {
+        let FtpPauseCheckpoint { attempt, proof } = joined;
         let current = self.prefix_task(attempt, TaskState::Downloading)?;
         let checkpoint = attempt.checkpoint_record(proof)?;
         let (tasks, scheduler) = self.paused_prefix(&current.id, proof.progress(), None)?;
@@ -113,6 +151,7 @@ impl Core<SqliteRepository> {
             return Ok(FtpPauseCommit::RepairPrevious(Box::new(FtpPauseRepair {
                 task: current,
                 attempt: attempt.clone(),
+                rejected: proof.clone(),
             })));
         };
         let paused = typed(saved)?;

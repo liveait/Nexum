@@ -200,6 +200,46 @@ impl FtpPrefixProof {
             && self.parent_identity == other.parent_identity
     }
 
+    /// Extend this confirmed prefix on the joined writer's original handles.
+    /// Compare its saved digest before accepting any new bytes, including an
+    /// acknowledgement that arrived before a resumed session validated locally.
+    pub fn checkpoint_joined_tail(
+        &self,
+        request: FtpCheckpointRequest<'_>,
+        file: &mut File,
+        directory: &File,
+        control: &FtpTransferControl,
+    ) -> Result<FtpPrefixProof, FtpReceiveError> {
+        checkpoint_file(request, file, directory, control, Some(self))
+    }
+
+    /// Restore a previous durable checkpoint after a joined writer's synced
+    /// checkpoint (self) was rejected. The caller has fenced the previous
+    /// proof in storage and retains exclusive ownership of the original handles.
+    pub fn repair_joined_tail(
+        &self,
+        file: &mut File,
+        parent: &File,
+        previous: FtpResumeRequest<'_>,
+        control: &FtpTransferControl,
+    ) -> Result<Progress, FtpReceiveError> {
+        let _finish = begin(control)?;
+        control.checkpoint()?;
+        self.validate()?;
+        previous.proof.validate()?;
+        if &self.binding != previous.binding
+            || self.binding != previous.proof.binding
+            || self.attempt_generation != previous.attempt_generation
+            || !self.same_staging_objects(previous.proof)
+            || self.trusted_bytes < previous.proof.trusted_bytes
+            || (previous.proof.total_bytes.is_some()
+                && self.total_bytes != previous.proof.total_bytes)
+        {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        repair_verified_tail(file, parent, previous.proof, control, || {}, File::sync_all)
+    }
+
     /// Projects only namespace protection for a staging entry. The caller must
     /// first CAS the current owner generation during recovery. That generation
     /// must differ from the generation that produced this proof.
@@ -619,9 +659,41 @@ pub(super) fn digest(
     bytes: u64,
     control: &FtpTransferControl,
 ) -> Result<[u8; 32], FtpReceiveError> {
+    checkpoint_digest(file, bytes, None, control)
+}
+
+fn checkpoint_digest(
+    file: &mut (impl Read + Seek),
+    bytes: u64,
+    previous: Option<&FtpPrefixProof>,
+    control: &FtpTransferControl,
+) -> Result<[u8; 32], FtpReceiveError> {
     file.seek(SeekFrom::Start(0)).map_err(local_io)?;
-    let mut remaining = bytes;
     let mut sha = Sha256::new();
+    let previous_length = if let Some(proof) = previous {
+        if proof.trusted_bytes > bytes {
+            return Err(FtpReceiveError::LocalPrefixMismatch);
+        }
+        hash_bytes(file, proof.trusted_bytes, &mut sha, control)?;
+        if <[u8; 32]>::from(sha.clone().finalize()) != proof.prefix_sha256 {
+            return Err(FtpReceiveError::LocalPrefixMismatch);
+        }
+        proof.trusted_bytes
+    } else {
+        0
+    };
+    hash_bytes(file, bytes - previous_length, &mut sha, control)?;
+    control.checkpoint()?;
+    file.seek(SeekFrom::Start(0)).map_err(local_io)?;
+    Ok(sha.finalize().into())
+}
+
+fn hash_bytes(
+    file: &mut impl Read,
+    mut remaining: u64,
+    sha: &mut Sha256,
+    control: &FtpTransferControl,
+) -> Result<(), FtpReceiveError> {
     let mut buffer = [0u8; 32 * 1024];
     while remaining != 0 {
         control.checkpoint()?;
@@ -631,9 +703,7 @@ pub(super) fn digest(
         sha.update(&buffer[..count]);
         remaining -= count as u64;
     }
-    control.checkpoint()?;
-    file.seek(SeekFrom::Start(0)).map_err(local_io)?;
-    Ok(sha.finalize().into())
+    Ok(())
 }
 
 /// Creates a proof after the caller has joined the transfer worker. The caller
@@ -645,6 +715,16 @@ pub fn checkpoint(
     directory: &File,
     control: &FtpTransferControl,
 ) -> Result<FtpPrefixProof, FtpReceiveError> {
+    checkpoint_file(request, file, directory, control, None)
+}
+
+fn checkpoint_file(
+    request: FtpCheckpointRequest<'_>,
+    file: &mut File,
+    directory: &File,
+    control: &FtpTransferControl,
+    previous: Option<&FtpPrefixProof>,
+) -> Result<FtpPrefixProof, FtpReceiveError> {
     let _finish = begin(control)?;
     control.checkpoint()?;
     validate_binding(request.binding)?;
@@ -654,7 +734,18 @@ pub fn checkpoint(
     let partial_identity = held_identity(file, false)?;
     let parent_identity = held_identity(directory, true)?;
     exact_length(file, request.trusted_bytes)?;
-    let prefix_sha256 = digest(file, request.trusted_bytes, control)?;
+    if let Some(proof) = previous {
+        proof.validate()?;
+        if request.binding != proof.binding()
+            || (proof.total_bytes.is_some() && proof.total_bytes != request.total_bytes)
+        {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        if proof.partial_identity != partial_identity || proof.parent_identity != parent_identity {
+            return Err(FtpReceiveError::FileIdentityMismatch);
+        }
+    }
+    let prefix_sha256 = checkpoint_digest(file, request.trusted_bytes, previous, control)?;
     file.sync_all().map_err(local_io)?;
     exact_length(file, request.trusted_bytes)?;
     if held_identity(file, false)? != partial_identity {
@@ -702,7 +793,24 @@ fn repair_tail(
     let _finish = begin(control)?;
     control.checkpoint()?;
     verify_request(&request)?;
-    let proof = request.proof;
+    repair_verified_tail(
+        file,
+        directory,
+        request.proof,
+        control,
+        before_decision,
+        synchronize,
+    )
+}
+
+fn repair_verified_tail(
+    file: &mut File,
+    directory: &File,
+    proof: &FtpPrefixProof,
+    control: &FtpTransferControl,
+    before_decision: impl FnOnce(),
+    synchronize: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<Progress, FtpReceiveError> {
     verify_objects(file, directory, proof)?;
     minimum_length(file, proof.trusted_bytes)?;
     if digest(file, proof.trusted_bytes, control)? != proof.prefix_sha256 {
