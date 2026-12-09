@@ -63,9 +63,31 @@ pub struct FtpResumeRequest<'a> {
 
 /// Bounded binding between a staging name and its held parent identity.
 /// It does not establish that the name is absent or create an entry.
-#[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
+///
+/// Callers must use [`FtpStagingReservation::decode`] so the byte limit is
+/// checked before deserialization.
+///
+/// ```compile_fail
+/// use nexum_engine::ftp::FtpStagingReservation;
+/// use serde::de::DeserializeOwned;
+///
+/// fn main() {
+///     fn requires_bounded_decode<T: DeserializeOwned>() {}
+///     requires_bounded_decode::<FtpStagingReservation>();
+/// }
+/// ```
+#[derive(Clone, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FtpStagingReservation {
+    format: String,
+    binding: FtpResumeBinding,
+    parent_identity: FileIdentity,
+    staging_leaf: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FtpStagingReservationWire {
     format: String,
     binding: FtpResumeBinding,
     parent_identity: FileIdentity,
@@ -105,8 +127,14 @@ impl FtpStagingReservation {
         if bytes.len() > MAX_PROOF_BYTES {
             return Err(FtpReceiveError::InvalidProof);
         }
-        let reservation: Self =
+        let wire: FtpStagingReservationWire =
             serde_json::from_slice(bytes).map_err(|_| FtpReceiveError::InvalidProof)?;
+        let reservation = Self {
+            format: wire.format,
+            binding: wire.binding,
+            parent_identity: wire.parent_identity,
+            staging_leaf: wire.staging_leaf,
+        };
         reservation.validate()?;
         Ok(reservation)
     }
