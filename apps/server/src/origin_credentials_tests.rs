@@ -728,3 +728,63 @@ fn ftp_worker_reports_exact_provider_failures_without_network_or_secret_disclosu
         std::fs::remove_dir_all(output).unwrap();
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_worker_uses_only_the_secret_of_the_current_tls_created_origin() {
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = Fixture::new();
+    let output = fixture.root.with_file_name(random_id().unwrap());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&output)
+        .unwrap();
+    let output = output.canonicalize().unwrap();
+    let username = random_id().unwrap();
+    let password = random_id().unwrap();
+    let (endpoint, producer) = crate::ftp_producer::ftp_server::origin_with_login(
+        false,
+        Some((username.clone(), password.clone())),
+    );
+    let mut input = fixture.input("authenticated");
+    input["source"]["source_url"] = json!(format!("ftp://{endpoint}/pub/a.bin"));
+    input["destination"] = json!(output.join("final"));
+    input["source"]["authentication"] =
+        json!({"kind":"password","username":username,"password":password});
+    fixture
+        .state
+        .lock_state()
+        .core
+        .engines
+        .register(Box::new(crate::ftp_attempt::Adapter));
+    let create = RpcRequest::new(1, "task.create_transfer", Some(input));
+    let rejected = dispatch_transport_request(&fixture.state, &create, false).unwrap();
+    assert!(rejected.error.is_some());
+    let accepted = dispatch_transport_request(&fixture.state, &create, true).unwrap();
+    assert!(accepted.error.is_none());
+    let rpc = |method| {
+        dispatch_server_request(
+            &fixture.state,
+            &RpcRequest::new(1, method, Some(json!({"id":"authenticated"}))),
+        )
+        .unwrap()
+    };
+    assert!(rpc("task.queue").error.is_none());
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = rpc("task.get").result.unwrap();
+        assert!(!view.to_string().contains(&username) && !view.to_string().contains(&password));
+        if view["state"] == "Completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < until && view["state"] != "Failed",
+            "{view}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read(output.join("final")).unwrap(), b"firstend");
+    producer.join().unwrap();
+    assert!(rpc("task.remove").error.is_none());
+    std::fs::remove_dir_all(output).unwrap();
+}

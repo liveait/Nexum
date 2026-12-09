@@ -3,6 +3,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::thread;
 
 pub fn origin(partial: bool) -> (SocketAddr, thread::JoinHandle<()>) {
+    origin_with_login(partial, None)
+}
+
+pub fn origin_with_login(
+    partial: bool,
+    credentials: Option<(String, String)>,
+) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let worker = thread::spawn(move || {
@@ -35,8 +42,25 @@ pub fn origin(partial: bool) -> (SocketAddr, thread::JoinHandle<()>) {
             assert_eq!(text, format!("{expected}\r\n"));
         }
         reply(&mut control, "220 Ready\r\n");
-        command(&mut control, "USER anonymous");
-        reply(&mut control, "230 Accepted\r\n");
+        if let Some((username, password)) = credentials {
+            for (prefix, secret, accepted) in [
+                ("USER ", username, "331 Password required\r\n"),
+                ("PASS ", password, "230 Accepted\r\n"),
+            ] {
+                let mut line = String::new();
+                control.read_line(&mut line).unwrap();
+                assert!(
+                    line.strip_prefix(prefix)
+                        .and_then(|s| s.strip_suffix("\r\n"))
+                        == Some(secret.as_str()),
+                    "unexpected credential command"
+                );
+                reply(&mut control, accepted);
+            }
+        } else {
+            command(&mut control, "USER anonymous");
+            reply(&mut control, "230 Accepted\r\n");
+        }
         command(&mut control, "TYPE I");
         reply(&mut control, "200 Binary\r\n");
         command(&mut control, "SIZE pub/a.bin");

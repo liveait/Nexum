@@ -289,10 +289,10 @@ fn claim(s: &mut ServerState, id: &TaskId, resume: bool) -> Result<Option<Launch
     if entry.origin != origin {
         return Err(busy());
     }
-    if let Some(owner) = &entry.owner {
-        if !resume || *owner.joined.0.lock().unwrap() != Some(Settlement::Paused) {
-            return Err(busy());
-        }
+    if let Some(owner) = &entry.owner
+        && (!resume || *owner.joined.0.lock().unwrap() != Some(Settlement::Paused))
+    {
+        return Err(busy());
     }
     let token = entry.reservation.clone();
     let expected = entry.expected.clone();
