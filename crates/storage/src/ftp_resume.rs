@@ -632,7 +632,7 @@ impl SqliteRepository {
         record: &OriginRecord,
         expected: Option<&FtpAttempt>,
     ) -> Result<FtpAttempt, StorageError> {
-        self.claim_ftp_attempt_inner(record, expected, None)
+        self.claim_ftp_attempt_inner(record, expected, None, None)
     }
 
     /// Atomically claims a new attempt with an Engine-created reservation token.
@@ -647,7 +647,87 @@ impl SqliteRepository {
             (Some(attempt), None) if attempt.locator_expected && attempt.locator.is_some() => {}
             _ => return Err(invalid()),
         }
-        self.claim_ftp_attempt_inner(record, expected, reservation_token)
+        self.claim_ftp_attempt_inner(record, expected, reservation_token, None)
+    }
+
+    /// Commit the selected queued task and its writer generation together.
+    pub fn claim_queued_ftp_staging(
+        &mut self,
+        queued: &crate::StoredTask,
+        origin: &OriginRecord,
+        expected: Option<&FtpAttempt>,
+        token: &[u8],
+    ) -> Result<FtpAttempt, StorageError> {
+        if queued.id.as_str() != origin.task_id
+            || queued.state != nexum_task::TaskState::Queued
+            || token.is_empty()
+            || token.len() > MAX_LOCATOR_TOKEN
+        {
+            return Err(conflict());
+        }
+        if let Some(attempt) = expected
+            && (!attempt.locator_expected
+                || attempt
+                    .locator
+                    .as_ref()
+                    .is_none_or(|locator| locator.token != token)
+                || attempt.completion.is_some()
+                || attempt.publication.is_some())
+        {
+            return Err(conflict());
+        }
+        self.claim_ftp_attempt_inner(
+            origin,
+            expected,
+            expected.is_none().then(|| token.to_vec()),
+            Some(queued),
+        )
+    }
+
+    pub fn fail_ftp_staging(
+        &mut self,
+        downloading: &crate::StoredTask,
+        attempt: &FtpAttempt,
+        diagnostic: &str,
+    ) -> Result<(), StorageError> {
+        if downloading.state != nexum_task::TaskState::Downloading
+            || downloading.id.as_str() != attempt.origin.task_id
+            || diagnostic.is_empty()
+            || diagnostic.len() > 4096
+            || !attempt.locator_expected
+            || attempt.publication.is_some()
+        {
+            return Err(conflict());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(origin::database_error)?;
+        ftp_publication::match_task(&tx, downloading)?;
+        let check_attempt = |db: &Connection| -> Result<(), StorageError> {
+            let instance = verify_origin(db, &attempt.origin)?;
+            if read_attempt(db, &attempt.origin, &instance)?.as_ref() != Some(attempt) {
+                return Err(conflict());
+            }
+            Ok(())
+        };
+        check_attempt(&tx)?;
+        let mut failed = downloading.clone();
+        failed.state = nexum_task::TaskState::Failed;
+        failed.last_error = Some(diagnostic.to_owned());
+        if tx
+            .execute(
+                "UPDATE tasks SET state='failed',last_error=?2 WHERE id=?1",
+                params![downloading.id.as_str(), diagnostic],
+            )
+            .map_err(origin::database_error)?
+            != 1
+        {
+            return Err(conflict());
+        }
+        ftp_publication::match_task(&tx, &failed)?;
+        check_attempt(&tx)?;
+        tx.commit().map_err(origin::database_error)
     }
 
     fn claim_ftp_attempt_inner(
@@ -655,11 +735,15 @@ impl SqliteRepository {
         record: &OriginRecord,
         expected: Option<&FtpAttempt>,
         reservation_token: Option<Vec<u8>>,
+        queued: Option<&crate::StoredTask>,
     ) -> Result<FtpAttempt, StorageError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(origin::database_error)?;
+        if let Some(task) = queued {
+            ftp_publication::match_task(&transaction, task)?;
+        }
         let instance = verify_origin(&transaction, record)?;
         let current = read_attempt(&transaction, record, &instance)?;
         if current.as_ref() != expected {
@@ -721,6 +805,22 @@ impl SqliteRepository {
                 locator,
             },
         };
+        if let Some(queued) = queued {
+            let mut downloading = queued.clone();
+            downloading.state = nexum_task::TaskState::Downloading;
+            downloading.last_error = None;
+            if transaction
+                .execute(
+                    "UPDATE tasks SET state='downloading',last_error=NULL WHERE id=?1",
+                    [queued.id.as_str()],
+                )
+                .map_err(origin::database_error)?
+                != 1
+            {
+                return Err(conflict());
+            }
+            ftp_publication::match_task(&transaction, &downloading)?;
+        }
         let after = verify_origin(&transaction, record)?;
         if read_attempt(&transaction, record, &after)?.as_ref() != Some(&claimed) {
             return Err(conflict());

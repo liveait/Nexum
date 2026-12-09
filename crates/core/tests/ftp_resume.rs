@@ -1547,3 +1547,52 @@ fn joined_pause_repair_receipt_rejects_a_task_updated_during_tail_repair() {
     assert_eq!(p.stored(), updated);
     assert_eq!(p.owner.scheduler.active_len(), 1);
 }
+#[test]
+fn queued_locator_claim_and_failed_worker_settlement_commit_only_at_the_current_owner() {
+    use nexum_scheduler::Priority;
+    use nexum_task::TaskState;
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    let origin = create(&mut core);
+    let id = TaskId::from(origin.task_id.clone());
+    let token = FtpStagingReservation::new(
+        &core.ftp_binding_for_origin(&origin).unwrap(),
+        &File::open(&fixture.0).unwrap(),
+        "partial",
+    )
+    .unwrap();
+    core.queue_task(&id, Priority::NORMAL).unwrap();
+    let db = rusqlite::Connection::open(fixture.db()).unwrap();
+    db.execute_batch("CREATE TRIGGER refuse_start BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'refuse'); END").unwrap();
+    assert!(
+        core.claim_queued_ftp_staging(&origin, None, &token)
+            .is_err()
+    );
+    assert!(core.load_ftp_attempt(&id).unwrap().is_none());
+    assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Queued);
+    assert_eq!(core.scheduler.active_len(), 0);
+    db.execute_batch("DROP TRIGGER refuse_start").unwrap();
+    let claim = core
+        .claim_queued_ftp_staging(&origin, None, &token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Downloading);
+    assert_eq!(core.scheduler.active_len(), 1);
+    // A later durable owner invalidates a pending failure from this worker.
+    core.repository
+        .claim_ftp_attempt_with_locator(
+            &origin,
+            core.repository.ftp_attempt(&origin).unwrap().as_ref(),
+            None,
+        )
+        .unwrap();
+    assert!(core.fail_ftp_staging(&claim, "transfer stopped").is_err());
+    assert_eq!(core.scheduler.active_len(), 1);
+    let current = core.load_ftp_attempt(&id).unwrap().unwrap();
+    core.fail_ftp_staging(&current, "transfer stopped").unwrap();
+    assert_eq!(core.scheduler.active_len(), 0);
+    assert_eq!(
+        core.repository.get(&id).unwrap().unwrap().state,
+        TaskState::Failed
+    );
+}
