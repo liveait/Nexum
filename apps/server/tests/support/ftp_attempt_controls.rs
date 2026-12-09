@@ -309,7 +309,7 @@ fn ftp_preview_cli_recovers_a_killed_retr_from_the_verified_checkpoint() {
     use std::os::unix::{fs::MetadataExt, process::ExitStatusExt};
 
     let _guard = server_test_guard();
-    let cli = preview_cli_binary();
+    let cli = cli_binary::build();
     for changed_prefix in [false, true] {
         let dir = TestDir::new();
         let downloads = dir.root.join("downloads").canonicalize().unwrap();

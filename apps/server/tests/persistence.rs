@@ -4914,37 +4914,8 @@ fn check_receipt_lookup_retry(restart_while_denied: bool) {
 }
 
 #[cfg(target_os = "macos")]
-fn preview_cli_binary() -> String {
-    let built = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--offline",
-            "--locked",
-            "--message-format=json",
-            "-p",
-            "nexum-cli",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    String::from_utf8(built.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|record| record["target"]["name"] == "nexum-cli" && record["executable"].is_string())
-        .unwrap()["executable"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-#[cfg(target_os = "macos")]
 fn run_ftp_cli(
-    cli: &str,
+    cli: &Path,
     server: &ServerProcess,
     config: &Path,
     args: &[&str],
@@ -4983,7 +4954,7 @@ fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() 
         .unwrap()
         .join("result");
     let mut server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
-    let cli = preview_cli_binary();
+    let cli = cli_binary::build();
     let mut events = server.subscribe_events();
     let (endpoint, origin) = ftp_producer::ftp_server::origin(false);
     let input = json!({"version":1,"id":"network","destination":destination,"source":{"kind":"ftp","security":"plain","source_url":format!("ftp://{endpoint}/pub/a.bin"),"authentication":{"kind":"anonymous"}}});
@@ -5029,3 +5000,7 @@ fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() 
 #[cfg(target_os = "macos")]
 #[path = "support/ftp_attempt_controls.rs"]
 mod ftp_attempt_controls;
+
+#[cfg(target_os = "macos")]
+#[path = "support/cli_binary.rs"]
+mod cli_binary;

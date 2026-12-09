@@ -859,3 +859,7 @@ fn ftp_worker_retains_queued_owner_when_its_durable_origin_disappears() {
     assert_eq!(fixture.provider.items.lock().unwrap().len(), 1);
     std::fs::remove_dir_all(output).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[path = "ftp_credential_transport_tests.rs"]
+mod transport;

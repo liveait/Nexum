@@ -187,6 +187,22 @@ pub(super) fn run_with(
     reconcile_completion: CompletionReconciler,
     ready_output: &mut impl io::Write,
 ) -> io::Result<()> {
+    run_with_origins(
+        args,
+        reconcile_completion,
+        ready_output,
+        crate::origin_credentials::Coordinator::production,
+    )
+}
+
+pub(super) fn run_with_origins(
+    args: &[String],
+    reconcile_completion: CompletionReconciler,
+    ready_output: &mut impl io::Write,
+    origins: impl FnOnce(
+        &super::SqliteRepository,
+    ) -> io::Result<Arc<crate::origin_credentials::Coordinator>>,
+) -> io::Result<()> {
     let mut config =
         parse_args(args).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let controls = start_control_reader()?;
@@ -208,7 +224,7 @@ pub(super) fn run_with(
     let opened = configured_core(&config)?;
     let inspections = Arc::new(crate::torrent_inspection::Inspector::new()?);
     let _inspection_shutdown = inspections.shutdown_guard();
-    let origins = crate::origin_credentials::Coordinator::production(&opened.core.repository)?;
+    let origins = origins(&opened.core.repository)?;
     let state = Arc::new(Mutex::new(ServerState {
         origins,
         core: opened.core,

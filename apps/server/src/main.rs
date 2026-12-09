@@ -3212,6 +3212,13 @@ fn main() -> io::Result<()> {
 }
 
 fn run_standalone(config: ServerConfig) -> io::Result<()> {
+    run_standalone_with_origins(config, origin_credentials::Coordinator::production)
+}
+
+fn run_standalone_with_origins(
+    config: ServerConfig,
+    origins: impl FnOnce(&SqliteRepository) -> io::Result<Arc<origin_credentials::Coordinator>>,
+) -> io::Result<()> {
     let authentication = AuthenticationConfig::from_server_config(&config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let tls_server = load_tls_server_config(&config)?;
@@ -3220,7 +3227,7 @@ fn run_standalone(config: ServerConfig) -> io::Result<()> {
     let opened = configured_core(&config)?;
     let inspections = Arc::new(torrent_inspection::Inspector::new()?);
     let _inspection_shutdown = inspections.shutdown_guard();
-    let origins = origin_credentials::Coordinator::production(&opened.core.repository)?;
+    let origins = origins(&opened.core.repository)?;
     let state = Arc::new(Mutex::new(ServerState {
         origins,
         core: opened.core,
