@@ -479,12 +479,26 @@ impl Core<SqliteRepository> {
                 Ok(attempt) => {
                     candidate.attempt = attempt;
                     if let Err(error) = selected.staging.install_held(&candidate.attempt) {
-                        selected.staging.diagnostic(format!("{error:?}"));
+                        let message = format!("{error:?}");
+                        selected.staging.diagnostic(message.clone());
+                        selected.failures.push((
+                            candidate.task.clone(),
+                            candidate.attempt.stored.origin.clone(),
+                            message,
+                        ));
                         continue;
                     }
                     rearmed.push(candidate);
                 }
-                Err(error) => selected.staging.diagnostic(format!("{error:?}")),
+                Err(error) => {
+                    let message = format!("{error:?}");
+                    selected.staging.diagnostic(message.clone());
+                    selected.failures.push((
+                        candidate.task.clone(),
+                        candidate.attempt.stored.origin.clone(),
+                        message,
+                    ));
+                }
             }
         }
         selected.prefix = rearmed;

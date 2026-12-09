@@ -1202,6 +1202,32 @@ fn prefix_recovery_is_separate_from_publication_and_protects_held_staging() {
 }
 
 #[test]
+fn failed_held_rearm_cas_quarantines_without_queueing_the_task() {
+    let (fixture, owner) = seeded_prefix();
+    drop(owner);
+    sql(
+        &fixture.0,
+        "CREATE TRIGGER reject_ftp_locator_rearm BEFORE UPDATE OF staging_locator ON ftp_attempts
+         BEGIN SELECT RAISE(ABORT,'reject FTP locator rearm'); END",
+    );
+    let mut restarted = open(&fixture.0);
+    let recovery = restarted
+        .recover_server_publications(|_| panic!("held prefix entered HTTP fallback"))
+        .unwrap();
+
+    assert!(recovery.candidates.is_empty());
+    assert!(recovery.prefix_candidates.is_empty());
+    assert!(recovery.staging_protections.instance_error().is_some());
+    assert_eq!(restarted.tasks.get(&id()).unwrap().state, TaskState::Failed);
+    assert!(restarted.tasks.get(&id()).unwrap().last_error.is_some());
+    assert_eq!(
+        restarted.repository.get(&id()).unwrap().unwrap().state,
+        TaskState::Failed
+    );
+    assert_eq!(restarted.scheduler.active_len(), 0);
+}
+
+#[test]
 fn invalid_or_missing_locator_evidence_is_quarantined_without_prefix_candidates() {
     for mutation in [
         "UPDATE ftp_attempts SET staging_locator=json_set(CAST(staging_locator AS TEXT),'$.proof_generation','alien')",

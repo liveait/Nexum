@@ -44,6 +44,20 @@ Self-review confirmed that locator bytes are validated only through the Engine b
 
 This package verifies Core/Storage/Engine behavior. It does not accept Server file opening, pre-Ready namespace registration, real RETR resume, standalone/managed CLI consumer paths or platform publication capability. Those remain for Tasks 5/6, so `ftp.transfer` stays disabled. Independent fixed-SHA review has not been performed.
 
+## Review 修复轮 1 / Review fix round 1
+
+固定 SHA `01f7c5e..7d3b01a` 的审查发现 held owner rearm CAS 失败时只写 staging diagnostic 并丢弃 candidate，随后通用恢复仍可能把持久化的 Downloading/Paused/Retrying task 放入队列。先添加 SQLite trigger 拒绝 `staging_locator` 更新的测试。RED 结果为 task 被恢复成 `Queued`，而预期应为 `Failed`。
+
+The review at fixed SHA `01f7c5e..7d3b01a` found that a failed held-owner rearm CAS only recorded a staging diagnostic and dropped the candidate. Generic recovery could then queue the persisted Downloading/Paused/Retrying task. A regression test was added with a SQLite trigger rejecting updates to `staging_locator`. RED showed the task recovered as `Queued` instead of the expected `Failed`.
+
+修复将 held rearm 失败及 CAS 成功后的 held protection projection 失败都加入现有 unclaimed FTP failure fence，并在 `recover_selecting` 前处理。GREEN focused command `cargo test --locked -p nexum-core --test ftp_publication failed_held_rearm_cas_quarantines_without_queueing_the_task` 通过。测试断言无 publication/prefix candidate、持久与内存任务均为 Failed、诊断存在且 scheduler 无 active slot。
+
+The fix routes both held-rearm CAS failures and post-CAS held-protection projection failures through the existing unclaimed FTP failure fence before `recover_selecting`. The GREEN command `cargo test --locked -p nexum-core --test ftp_publication failed_held_rearm_cas_quarantines_without_queueing_the_task` passed. The test asserts no publication or prefix candidate, Failed state in memory and SQLite, a diagnostic, and no active scheduler slot.
+
+修复后完整验证通过：`cargo test --locked -p nexum-core`（29 unit、23 publication、17 resume、2 resolver；doc tests 0）、`cargo check --locked -p nexum-server`、`cargo fmt --all -- --check`、`git diff --check`。Controller 将对新固定 SHA 做 scoped review，本轮未另行 dispatch reviewer。
+
+Full verification after the fix passed: `cargo test --locked -p nexum-core` (29 unit, 23 publication, 17 resume, 2 resolver tests; 0 doc-test failures), `cargo check --locked -p nexum-server`, `cargo fmt --all -- --check`, and `git diff --check`. The controller will perform a scoped review of the new fixed SHA. No additional reviewer was dispatched in this round.
+
 ## 修改文件 / Changed files
 
 - `crates/core/src/ftp_resume.rs`
