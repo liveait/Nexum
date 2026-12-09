@@ -21,6 +21,9 @@ mod completion;
 mod file_identity;
 pub mod ftp;
 #[cfg(test)]
+#[path = "ftp_session_tests.rs"]
+mod ftp_session_tests;
+#[cfg(test)]
 mod segment_completion_tests;
 mod segment_control;
 mod segment_staging;
@@ -151,6 +154,10 @@ pub trait EngineAdapter {
     fn session_factory(&self) -> Option<Arc<dyn TransferSessionFactory>> {
         None
     }
+    /// Returns an optional typed FTP factory independently of the HTTP factory.
+    fn ftp_session_factory(&self) -> Option<Arc<dyn FtpTransferSessionFactory>> {
+        None
+    }
     fn start(
         &mut self,
         task_id: &TaskId,
@@ -162,6 +169,30 @@ pub trait EngineAdapter {
     fn remove(&mut self, task: &EngineTask) -> Result<(), EngineError>;
     fn progress(&self, task: &EngineTask) -> Result<Progress, EngineError>;
     fn state(&self, task: &EngineTask) -> Result<EngineTaskState, EngineError>;
+}
+
+pub trait FtpTransferSession: Send + Sync {
+    fn progress(&self) -> Progress;
+    fn state(&self) -> EngineTaskState;
+    fn error(&self) -> Option<crate::ftp::FtpReceiveError>;
+    fn pause(&self) -> Result<(), crate::ftp::FtpReceiveError>;
+    fn resume(&self) -> Result<(), crate::ftp::FtpReceiveError>;
+    fn cancel(&self);
+    fn wait(self: Box<Self>) -> FtpTransferSessionOutcome;
+}
+
+pub struct FtpTransferSessionOutcome {
+    pub progress: Progress,
+    pub result: Result<crate::ftp::FtpCompletionProof, crate::ftp::FtpReceiveError>,
+    pub staging: std::fs::File,
+    pub parent: std::fs::File,
+}
+
+pub trait FtpTransferSessionFactory: Send + Sync {
+    fn start(
+        &self,
+        request: crate::ftp::FtpTransferSessionRequest,
+    ) -> Result<Box<dyn FtpTransferSession>, crate::ftp::FtpReceiveError>;
 }
 
 /// Session for a long-running transfer. Implemented by engines that support
@@ -3197,6 +3228,33 @@ impl EngineRegistry {
         })
     }
 
+    /// Selects a unique typed FTP factory without changing HTTP selection.
+    pub fn ftp_session_factory_for_protocol(
+        &self,
+        protocol: &str,
+    ) -> Result<Arc<dyn FtpTransferSessionFactory>, EngineError> {
+        let mut selected = None;
+        for engine in &self.engines {
+            if engine
+                .capabilities()
+                .supported_protocols
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(protocol))
+                && let Some(factory) = engine.ftp_session_factory()
+            {
+                if selected.is_some() {
+                    return Err(EngineError::Failed(format!(
+                        "ambiguous FTP session factories for protocol: {protocol}"
+                    )));
+                }
+                selected = Some(factory);
+            }
+        }
+        selected.ok_or_else(|| {
+            EngineError::Failed(format!("no FTP session factory for protocol: {protocol}"))
+        })
+    }
+
     pub fn start_engine(
         &mut self,
         name: &str,
@@ -4428,6 +4486,103 @@ mod tests {
         for protocol in ["", "ftp", "legacy"] {
             assert!(registry.session_factory_for_protocol(protocol).is_err());
         }
+    }
+
+    #[test]
+    fn default_adapter_has_no_ftp_factory_and_ftp_registry_reports_missing() {
+        let mut registry = EngineRegistry::new();
+        registry.register(Box::new(FakeEngine));
+        assert!(
+            registry
+                .get("fake")
+                .unwrap()
+                .ftp_session_factory()
+                .is_none()
+        );
+        assert!(registry.ftp_session_factory_for_protocol("ftp").is_err());
+        assert!(registry.ftp_session_factory_for_protocol("http").is_err());
+    }
+
+    struct UnusedFtpFactory;
+
+    impl FtpTransferSessionFactory for UnusedFtpFactory {
+        fn start(
+            &self,
+            _request: crate::ftp::FtpTransferSessionRequest,
+        ) -> Result<Box<dyn FtpTransferSession>, crate::ftp::FtpReceiveError> {
+            Err(crate::ftp::FtpReceiveError::InvalidRequest)
+        }
+    }
+
+    struct FtpRegistryAdapter {
+        factory: Arc<dyn FtpTransferSessionFactory>,
+    }
+
+    impl EngineAdapter for FtpRegistryAdapter {
+        fn name(&self) -> &str {
+            "ftp-test"
+        }
+        fn capabilities(&self) -> EngineCapabilities {
+            EngineCapabilities {
+                supported_protocols: &["ftp"],
+                ..EngineCapabilities::BASIC
+            }
+        }
+        fn ftp_session_factory(&self) -> Option<Arc<dyn FtpTransferSessionFactory>> {
+            Some(Arc::clone(&self.factory))
+        }
+        fn start(
+            &mut self,
+            task_id: &TaskId,
+            _source: &str,
+            _destination: &str,
+        ) -> Result<EngineTask, EngineError> {
+            Ok(EngineTask {
+                task_id: task_id.clone(),
+                handle: "ftp-test".into(),
+            })
+        }
+        fn pause(&mut self, _task: &EngineTask) -> Result<(), EngineError> {
+            Err(EngineError::UnsupportedOperation("pause"))
+        }
+        fn resume(&mut self, _task: &EngineTask) -> Result<(), EngineError> {
+            Err(EngineError::UnsupportedOperation("resume"))
+        }
+        fn remove(&mut self, _task: &EngineTask) -> Result<(), EngineError> {
+            Err(EngineError::UnsupportedOperation("remove"))
+        }
+        fn progress(&self, _task: &EngineTask) -> Result<Progress, EngineError> {
+            Ok(Progress::default())
+        }
+        fn state(&self, _task: &EngineTask) -> Result<EngineTaskState, EngineError> {
+            Ok(EngineTaskState::Queued)
+        }
+    }
+
+    #[test]
+    fn ftp_registry_selects_one_factory_independent_of_registration_order() {
+        let first: Arc<dyn FtpTransferSessionFactory> = Arc::new(UnusedFtpFactory);
+        let second: Arc<dyn FtpTransferSessionFactory> = Arc::new(UnusedFtpFactory);
+        let mut registry = EngineRegistry::new();
+        registry.register(Box::new(FtpRegistryAdapter {
+            factory: Arc::clone(&first),
+        }));
+        registry.register(Box::new(FakeEngine));
+        let selected = registry.ftp_session_factory_for_protocol("FTP").unwrap();
+        assert!(Arc::ptr_eq(&selected, &first));
+
+        let mut reversed = EngineRegistry::new();
+        reversed.register(Box::new(FakeEngine));
+        reversed.register(Box::new(FtpRegistryAdapter {
+            factory: Arc::clone(&first),
+        }));
+        let selected = reversed.ftp_session_factory_for_protocol("ftp").unwrap();
+        assert!(Arc::ptr_eq(&selected, &first));
+
+        let mut ambiguous = EngineRegistry::new();
+        ambiguous.register(Box::new(FtpRegistryAdapter { factory: first }));
+        ambiguous.register(Box::new(FtpRegistryAdapter { factory: second }));
+        assert!(ambiguous.ftp_session_factory_for_protocol("ftp").is_err());
     }
 
     #[test]
