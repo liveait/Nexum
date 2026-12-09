@@ -306,11 +306,25 @@ impl FtpProtectionCatalog {
         self.errors.iter().map(String::as_str)
     }
 
+    pub fn install_prepared(&mut self, prepared: &PreparedFtpPublication) -> Result<(), CoreError> {
+        self.install_plan(&prepared.plan, true)?;
+        Ok(())
+    }
+
     pub fn install_published(
         &mut self,
         published: &PublishedFtpCompletion<'_>,
     ) -> Result<(), CoreError> {
-        self.install_plan(published.evidence.plan(), false)?;
+        let operation = &published.binding().operation_id;
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.excluding_operation.as_ref() == Some(operation))
+        {
+            self.end_prepared_parent_exclusion(operation);
+        } else {
+            self.install_plan(published.evidence.plan(), false)?;
+        }
         Ok(())
     }
 

@@ -1,4 +1,5 @@
 mod decisions;
+mod network;
 mod removal_cleanup;
 use crate::*;
 use decisions::{concurrent_removals_recheck_after_recreation, decision_panic};

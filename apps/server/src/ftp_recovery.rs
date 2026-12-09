@@ -159,7 +159,8 @@ impl FtpRecoveryWorkers {
             .map(FtpPrefixRecoveryCandidate::attempt)
     }
     pub(super) fn observed(&self, id: &TaskId) -> bool {
-        self.pending.contains_key(id)
+        self.network.observed(id)
+            || self.pending.contains_key(id)
             || self.prefix_attempt(id).is_some()
             || self.active.contains_key(id)
             || self.removing.contains_key(id)

@@ -535,6 +535,17 @@ impl DownloadNamespace {
         Ok(())
     }
 
+    pub(super) fn protect_prepared(
+        &mut self,
+        prepared: &nexum_core::ftp_publication::PreparedFtpPublication,
+    ) -> Result<(), NamespaceConflict> {
+        Arc::make_mut(&mut self.catalog)
+            .install_prepared(prepared)
+            .map_err(|_| unavailable("invalid FTP publication protections"))?;
+        self.bump_version();
+        Ok(())
+    }
+
     pub(super) fn complete_staging(
         &mut self,
         published: &PublishedFtpCompletion<'_>,

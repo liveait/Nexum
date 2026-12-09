@@ -8,7 +8,10 @@ use nexum_core::{
         ftp::{self, FtpStagingReservation, FtpTransferControl},
     },
     nexum_scheduler::Priority,
-    nexum_storage::origin::{OriginRecord, random_id},
+    nexum_storage::{
+        TaskRepository,
+        origin::{OriginRecord, random_id},
+    },
 };
 use std::net::ToSocketAddrs;
 
@@ -35,6 +38,10 @@ struct Entry {
 }
 
 impl Workers {
+    pub(super) fn observed(&self, id: &TaskId) -> bool {
+        self.entries.contains_key(id)
+    }
+
     pub(super) fn begin_remove(
         &self,
         origin: &OriginRecord,
@@ -140,14 +147,22 @@ fn typed_origin(state: &ServerState, id: &TaskId) -> Result<Option<OriginRecord>
     {
         return Ok(None);
     }
+    let observed = state.ftp.network.entries.get(id);
     let Some(origin) = state
         .core
         .repository
         .active_origin(id)
         .map_err(|_| storage())?
     else {
-        return Ok(None);
+        return if observed.is_some() {
+            Err(busy())
+        } else {
+            Ok(None)
+        };
     };
+    if observed.is_some_and(|entry| entry.origin != origin) {
+        return Err(busy());
+    }
     if state.ftp.removing(id) {
         return Err(busy());
     }
@@ -303,14 +318,33 @@ fn claim(s: &mut ServerState, id: &TaskId, resume: bool) -> Result<Option<Launch
         Err(error) => return Err(namespace_error(error)),
     }
     let claimed = if resume {
-        s.core
-            .resume_ftp_checkpoint(expected.as_ref().ok_or_else(busy)?)
+        let parked = expected.as_ref().ok_or_else(busy)?;
+        let result = s.core.resume_ftp_checkpoint(parked);
+        if result.is_err()
+            && s.core
+                .repository
+                .get(id)
+                .ok()
+                .flatten()
+                .is_some_and(|task| task.state == TaskState::Paused)
+            && s.core
+                .load_ftp_attempt(id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.matches_snapshot(parked))
+        {
+            s.namespace.deactivate_staging(&origin.operation_id);
+        }
+        result
     } else {
         s.core
             .claim_queued_ftp_staging(&origin, expected.as_ref(), &token)
     }
     .map_err(|_| storage())?;
     let Some(attempt) = claimed else {
+        if resume {
+            s.namespace.deactivate_staging(&origin.operation_id);
+        }
         return Ok(None);
     };
     let (pause, requests) = mpsc::channel();

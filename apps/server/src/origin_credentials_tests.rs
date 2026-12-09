@@ -788,3 +788,74 @@ fn ftp_worker_uses_only_the_secret_of_the_current_tls_created_origin() {
     assert!(rpc("task.remove").error.is_none());
     std::fs::remove_dir_all(output).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_worker_retains_queued_owner_when_its_durable_origin_disappears() {
+    use nexum_core::{
+        nexum_domain::{Destination, DownloadSource},
+        nexum_scheduler::{Priority, Scheduler},
+    };
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = Fixture::new();
+    let output = fixture.root.with_file_name(random_id().unwrap());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&output)
+        .unwrap();
+    let output = output.canonicalize().unwrap();
+    let id: TaskId = "queued".into();
+    let mut input = fixture.input(id.as_str());
+    input["destination"] = json!(output.join("final"));
+    {
+        let mut s = fixture.state.lock_state();
+        s.core
+            .engines
+            .register(Box::new(crate::ftp_attempt::Adapter));
+        s.core.scheduler = Scheduler::new(SchedulerConfig {
+            max_concurrent_tasks: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        s.core
+            .create_task(
+                "occupied",
+                DownloadSource::new("http://localhost/occupied"),
+                Destination::new(output.join("other").to_str().unwrap()),
+            )
+            .unwrap();
+        s.core
+            .queue_task(&"occupied".into(), Priority::NORMAL)
+            .unwrap();
+        assert!(s.core.claim_queued(&"occupied".into()).unwrap());
+    }
+    fixture
+        .origins()
+        .create(&fixture.state, &input, true)
+        .unwrap();
+    let rpc = |method| {
+        dispatch_server_request(
+            &fixture.state,
+            &RpcRequest::new(1, method, Some(json!({"id":id.as_str()}))),
+        )
+        .unwrap()
+    };
+    assert!(rpc("task.queue").is_success());
+    let db = rusqlite::Connection::open(fixture.root.join(DATABASE_FILE)).unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM task_origins WHERE task_id='queued'", [])
+            .unwrap(),
+        1
+    );
+    assert!(rpc("task.remove").error.is_some());
+    assert!(rpc("task.resume").error.is_some());
+    let s = fixture.state.lock_state();
+    assert_eq!(
+        s.core.repository.get(&id).unwrap().unwrap().state,
+        TaskState::Queued
+    );
+    assert_eq!(s.core.scheduler.active_len(), 1);
+    assert!(s.ftp.observed(&id));
+    assert_eq!(fixture.provider.items.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(output).unwrap();
+}

@@ -108,14 +108,14 @@ impl Launch {
                             "could not confirm the first FTP checkpoint; staging retained",
                         )
                     })?;
+                s.namespace.update_staging(&self.attempt).map_err(|_| {
+                    Failure::Unresolved("could not bind FTP file identity; staging retained")
+                })?;
                 let id = TaskId::from(self.attempt.binding().task_id.clone());
                 self.attempt = s.core.rearm_ftp_attempt(&id, &self.attempt).map_err(|_| {
                     Failure::Unresolved(
                         "could not claim the first FTP checkpoint; staging retained",
                     )
-                })?;
-                s.namespace.update_staging(&self.attempt).map_err(|_| {
-                    Failure::Unresolved("could not bind FTP file identity; staging retained")
                 })?;
                 s.ftp.network.entries.get_mut(&id).unwrap().expected = Some(self.attempt.clone());
                 file
@@ -136,6 +136,7 @@ impl Launch {
         .map_err(local)?;
         let mut handles = (file, parent);
         let mut retried = false;
+        let mut alternate = None;
         loop {
             let (file, parent) = handles;
             let coordinator = {
@@ -152,11 +153,17 @@ impl Launch {
                 .source_origin
                 .strip_prefix("ftp://")
                 .ok_or_else(|| Failure::Failed("invalid FTP origin".into()))?;
-            let endpoint = address.to_socket_addrs().and_then(|mut addresses| {
-                addresses
-                    .next()
-                    .ok_or_else(|| io::Error::other("empty FTP address"))
-            });
+            self.current(&state.lock_state())?;
+            let endpoint = match alternate.take() {
+                Some(address) => Ok(address),
+                None => address.to_socket_addrs().and_then(|mut addresses| {
+                    let first = addresses
+                        .next()
+                        .ok_or_else(|| io::Error::other("empty FTP address"))?;
+                    alternate = addresses.find(|address| *address != first);
+                    Ok(first)
+                }),
+            };
             let endpoint = match endpoint {
                 Ok(endpoint) => endpoint,
                 Err(_) if !retried => {
@@ -392,14 +399,21 @@ impl Launch {
         let prepared = {
             let mut s = state.lock_state();
             self.current(&s)?;
-            s.core
+            let prepared = s
+                .core
                 .persist_ftp_publication_plan(&self.attempt, planned)
                 .map_err(|_| {
                     Failure::Unresolved(
                         "could not confirm FTP publication intent; staging retained",
                     )
-                })?
+                })?;
+            s.namespace.protect_prepared(&prepared).map_err(|_| {
+                Failure::Unresolved("could not bind names to the FTP publication intent")
+            })?;
+            prepared
         };
+        #[cfg(test)]
+        ftp_recovery::hook(state, "after-network-publication-intent");
         let published = match prepared.publish_on_worker(&db, parent, &self.owner.next_control()?) {
             Ok(proof) => proof,
             Err(_) => {
@@ -435,6 +449,11 @@ impl Launch {
 
 fn settle(owner: &Owner, state: &Arc<Mutex<ServerState>>, outcome: Settlement) {
     {
+        let mut s = state.lock_state();
+        let id = TaskId::from(owner.origin.task_id.clone());
+        if matches!(outcome, Settlement::Paused | Settlement::Failed) && !s.ftp.removing(&id) {
+            s.namespace.deactivate_staging(&owner.origin.operation_id);
+        }
         let mut joined = owner.joined.0.lock().unwrap();
         *joined = Some(outcome);
         owner.joined.1.notify_all();
