@@ -94,3 +94,70 @@ fn completed_ftp_holds_the_shared_directory_until_its_network_owner_exits() {
         b"firstend"
     );
 }
+
+#[test]
+fn network_pause_late_for_one_retr_survives_a_retry_and_yields_to_completion() {
+    use nexum_core::{nexum_scheduler::SchedulerEvent, nexum_storage::TaskRepository};
+    for complete in [true, false] {
+        let (root, state) = network_fixture();
+        let dest = root.0.join("downloads/ftp");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        // Keep the retry's greeting pending until the second session acknowledges pause.
+        let _listening = listener.try_clone().unwrap();
+        let (at_reply, ready) = sync_channel(1);
+        let (release, go) = sync_channel(1);
+        let (address, origin) =
+            ftp_producer::ftp_server::origin_with_reply(listener, false, None, move || {
+                at_reply.send(()).unwrap();
+                go.recv_timeout(WAIT).unwrap();
+                complete
+            });
+        let input = json!({"version":1,"id":"ftp","destination":dest,"source":{"kind":"ftp","security":"plain","source_url":format!("ftp://{address}/pub/a.bin"),"authentication":{"kind":"anonymous"}}});
+        assert!(request(&state, "task.create_transfer", input).is_success());
+        assert!(rpc(&state, "task.queue").is_success());
+        ready.recv_timeout(WAIT).unwrap();
+        let current = state.lock_state().ftp.network.test_control(&"ftp".into());
+        let (at_pause, finish) = block(&state, "before-network-session-pause");
+        let response = thread::scope(|scope| {
+            let pause = scope.spawn(|| rpc(&state, "task.pause"));
+            at_pause.recv_timeout(WAIT).unwrap();
+            release.send(()).unwrap();
+            wait(|| current.is_finished());
+            state.lock_state().ftp.hook = None;
+            finish.send(()).unwrap();
+            pause.join().unwrap()
+        });
+        origin.join().unwrap();
+        assert!(response.is_success(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap(), !complete);
+        let mut s = state.lock_state();
+        let id: TaskId = "ftp".into();
+        let saved = s.core.repository.get(&id).unwrap().unwrap();
+        let retried = s
+            .core
+            .drain_scheduler_events()
+            .iter()
+            .filter(|e| matches!(e,SchedulerEvent::Retrying {task_id,attempt:1} if task_id == &id))
+            .count();
+        if complete {
+            assert_eq!(retried, 0);
+            assert_eq!(saved.state, TaskState::Completed);
+            assert_eq!(fs::read(dest).unwrap(), b"firstend");
+        } else {
+            assert_eq!(retried, 1);
+            assert_eq!(saved.state, TaskState::Paused);
+            assert_eq!(saved.progress.downloaded_bytes, 0);
+            assert_eq!(
+                s.core
+                    .load_ftp_attempt(&id)
+                    .unwrap()
+                    .unwrap()
+                    .proof()
+                    .unwrap()
+                    .progress(),
+                saved.progress
+            );
+            assert!(!dest.exists());
+        }
+    }
+}

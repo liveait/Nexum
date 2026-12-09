@@ -200,11 +200,16 @@ impl Launch {
                 ) {
                     break;
                 }
-                if self
-                    .requests
-                    .recv_timeout(Duration::from_millis(20))
-                    .is_ok()
+                // The channel wakes the current session. The owner keeps pause requested
+                // if this session finishes before its acknowledgement and needs a retry.
+                if self.owner.pause_requested.load(Ordering::Acquire)
+                    || self
+                        .requests
+                        .recv_timeout(Duration::from_millis(20))
+                        .is_ok()
                 {
+                    #[cfg(test)]
+                    ftp_recovery::hook(state, "before-network-session-pause");
                     match session.pause() {
                         Ok(true) => {
                             acknowledged = true;

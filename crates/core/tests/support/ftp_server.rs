@@ -10,7 +10,20 @@ pub fn origin_with_login(
     partial: bool,
     credentials: Option<(String, String)>,
 ) -> (SocketAddr, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin_with_reply(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        partial,
+        credentials,
+        || true,
+    )
+}
+
+pub fn origin_with_reply(
+    listener: TcpListener,
+    partial: bool,
+    credentials: Option<(String, String)>,
+    complete: impl FnOnce() -> bool + Send + 'static,
+) -> (SocketAddr, thread::JoinHandle<()>) {
     let endpoint = listener.local_addr().unwrap();
     let worker = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
@@ -81,6 +94,10 @@ pub fn origin_with_login(
             .unwrap();
         drop(data);
         if !partial {
+            if !complete() {
+                reply(&mut control, "426 Transfer interrupted\r\n");
+                return;
+            }
             reply(&mut control, "226 Complete\r\n");
             command(&mut control, "SIZE pub/a.bin");
             reply(&mut control, "213 8\r\n");

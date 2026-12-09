@@ -38,6 +38,18 @@ struct Entry {
 }
 
 impl Workers {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn test_control(&self, id: &TaskId) -> FtpTransferControl {
+        self.entries[id]
+            .owner
+            .as_ref()
+            .unwrap()
+            .control
+            .lock()
+            .unwrap()
+            .clone()
+    }
+
     pub(super) fn observed(&self, id: &TaskId) -> bool {
         self.entries.contains_key(id)
     }
