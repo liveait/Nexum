@@ -645,3 +645,73 @@ fn source_spelling_change_during_guard_acquisition_prevents_link() {
     assert_eq!(fs::read(f.root.join("PART")).unwrap(), b"payload");
     assert!(!f.root.join("final").exists());
 }
+
+#[test]
+fn staging_worker_opens_only_reserved_or_proven_objects_outside_private_data() {
+    let f = Fixture::new();
+    let data = f.root.join("private-data");
+    fs::create_dir(&data).unwrap();
+    let directory = open_download_parent(&f.binding, &data).unwrap();
+    let token = FtpStagingReservation::new(&f.binding, &directory, "staging").unwrap();
+
+    let mut first = create_reserved_staging(&directory, &f.binding, &token).unwrap();
+    assert!(create_reserved_staging(&directory, &f.binding, &token).is_err());
+    let proof = checkpoint(
+        FtpCheckpointRequest {
+            binding: &f.binding,
+            attempt_generation: "first",
+            trusted_bytes: 0,
+            total_bytes: None,
+        },
+        &mut first,
+        &directory,
+        &FtpTransferControl::default(),
+    )
+    .unwrap();
+    open_held_staging(
+        &directory,
+        &token,
+        FtpResumeRequest {
+            binding: &f.binding,
+            attempt_generation: "second",
+            proof: &proof,
+        },
+    )
+    .unwrap();
+    fs::rename(f.root.join("staging"), f.root.join("saved")).unwrap();
+    symlink(f.root.join("saved"), f.root.join("staging")).unwrap();
+    assert!(
+        open_held_staging(
+            &directory,
+            &token,
+            FtpResumeRequest {
+                binding: &f.binding,
+                attempt_generation: "second",
+                proof: &proof
+            }
+        )
+        .is_err()
+    );
+    fs::remove_file(f.root.join("staging")).unwrap();
+    fs::write(f.root.join("staging"), b"replacement").unwrap();
+    assert!(
+        open_held_staging(
+            &directory,
+            &token,
+            FtpResumeRequest {
+                binding: &f.binding,
+                attempt_generation: "second",
+                proof: &proof
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(f.root.join("staging")).unwrap(), b"replacement");
+    let mut private = f.binding.clone();
+    private.destination = data.join("file").to_str().unwrap().into();
+    assert!(open_download_parent(&private, &data).is_err());
+    let alias = f.root.join("alias");
+    symlink(&f.root, &alias).unwrap();
+    private.destination = alias.join("file").to_str().unwrap().into();
+    assert!(open_download_parent(&private, &data).is_err());
+}

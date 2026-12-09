@@ -10,8 +10,9 @@ use resume::{digest, held_identity, prepare_resume, validate_binding};
 mod publication;
 pub use publication::{
     FtpNamespaceIdentity, FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection,
-    FtpPublicationRequest, FtpPublishedCompletion, FtpRecoveryObjects,
-    publish_completion_with_guard, reconcile_publication_with_guard,
+    FtpPublicationRequest, FtpPublishedCompletion, FtpRecoveryObjects, create_reserved_staging,
+    open_download_parent, open_held_staging, publish_completion_with_guard,
+    reconcile_publication_with_guard,
 };
 
 const FORMAT: &str = "ftp-held-completion/v1";
