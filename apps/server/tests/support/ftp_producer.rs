@@ -62,20 +62,10 @@ pub(super) fn receive(
     leaf: &str,
     endpoint: SocketAddr,
 ) -> FtpResumeAttempt {
-    receive_inner(id, owner, destination, leaf, endpoint, false)
+    receive_fixture(id, owner, destination, leaf, endpoint, false)
 }
 
-pub(super) fn receive_with_locator(
-    id: &TaskId,
-    owner: &mut Owner,
-    destination: &Path,
-    leaf: &str,
-    endpoint: SocketAddr,
-) -> FtpResumeAttempt {
-    receive_inner(id, owner, destination, leaf, endpoint, true)
-}
-
-fn receive_inner(
+pub(super) fn receive_fixture(
     id: &TaskId,
     owner: &mut Owner,
     destination: &Path,

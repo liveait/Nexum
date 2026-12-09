@@ -47,12 +47,13 @@ pub fn child_mode() -> bool {
         )
         .unwrap();
         let parent = root.join(&id).canonicalize().unwrap();
-        producer::receive_with_locator(
+        producer::receive_fixture(
             &id.into(),
             &mut owner,
             &parent.join("final"),
             "source",
             endpoint,
+            true,
         );
         park();
     }
