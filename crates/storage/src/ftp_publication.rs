@@ -285,12 +285,24 @@ impl SqliteRepository {
         match_snapshot(&tx, task, attempt, TaskState::Queued)?;
         let mut claimed = attempt.clone();
         claimed.generation = random_id()?;
+        claimed.locator = attempt.locator.clone().map(|mut locator| {
+            locator.owner_generation = claimed.generation.clone();
+            locator
+        });
+        if claimed.locator_expected != claimed.locator.is_some() {
+            return Err(conflict());
+        }
+        let locator_blob = claimed
+            .locator
+            .as_ref()
+            .map(super::ftp_resume::FtpStagingLocator::encode)
+            .transpose()?;
         let mut downloading = task.clone();
         downloading.state = TaskState::Downloading;
         downloading.last_error = None;
         changed_one(tx.execute(
-            "UPDATE ftp_attempts SET generation=?2 WHERE task_id=?1",
-            params![task.id.as_str(), claimed.generation],
+            "UPDATE ftp_attempts SET generation=?2,staging_locator_seen=?3,staging_locator=?4 WHERE task_id=?1",
+            params![task.id.as_str(), claimed.generation, claimed.locator_expected, locator_blob],
         ))?;
         changed_one(tx.execute(
             "UPDATE tasks SET state='downloading',last_error=NULL WHERE id=?1",

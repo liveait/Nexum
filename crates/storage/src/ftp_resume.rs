@@ -3,6 +3,7 @@
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     SqliteRepository, StorageError,
@@ -11,6 +12,76 @@ use crate::{
 };
 
 const MAX_PROOF: usize = 64 * 1024;
+const MAX_LOCATOR_TOKEN: usize = 64 * 1024;
+const MAX_LOCATOR_BYTES: usize = 320 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FtpLocatorState {
+    Reserved,
+    Held,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FtpStagingLocator {
+    pub version: u8,
+    pub token: Vec<u8>,
+    pub state: FtpLocatorState,
+    pub owner_generation: String,
+    pub proof_generation: Option<String>,
+}
+
+impl fmt::Debug for FtpStagingLocator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FtpStagingLocator")
+            .field("version", &self.version)
+            .field("state", &self.state)
+            .field("owner_generation", &self.owner_generation)
+            .field("proof_generation", &self.proof_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FtpStagingLocator {
+    fn validate(&self) -> Result<(), StorageError> {
+        let generation_valid = |value: &str| !value.is_empty() && value.len() <= 256;
+        if self.version != 1
+            || self.token.is_empty()
+            || self.token.len() > MAX_LOCATOR_TOKEN
+            || !generation_valid(&self.owner_generation)
+            || self
+                .proof_generation
+                .as_deref()
+                .is_some_and(|g| !generation_valid(g))
+            || matches!(
+                (self.state, self.proof_generation.as_deref()),
+                (FtpLocatorState::Reserved, Some(_)) | (FtpLocatorState::Held, None)
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StorageError> {
+        self.validate()?;
+        let encoded = serde_json::to_vec(self).map_err(|_| invalid())?;
+        if encoded.is_empty() || encoded.len() > MAX_LOCATOR_BYTES {
+            return Err(invalid());
+        }
+        Ok(encoded)
+    }
+
+    fn decode(encoded: &[u8]) -> Result<Self, StorageError> {
+        if encoded.is_empty() || encoded.len() > MAX_LOCATOR_BYTES {
+            return Err(invalid());
+        }
+        let locator: Self = serde_json::from_slice(encoded).map_err(|_| invalid())?;
+        locator.validate()?;
+        Ok(locator)
+    }
+}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct FtpCheckpoint {
@@ -36,6 +107,9 @@ pub struct FtpAttempt {
     pub checkpoint: Option<FtpCheckpoint>,
     pub completion: Option<FtpCompletion>,
     pub publication: Option<FtpPublicationIntent>,
+    /// False when the attempt has no required locator, including migrated v6 rows.
+    pub locator_expected: bool,
+    pub locator: Option<FtpStagingLocator>,
 }
 
 impl fmt::Debug for FtpCheckpoint {
@@ -62,6 +136,8 @@ impl fmt::Debug for FtpAttempt {
             .field("checkpoint", &self.checkpoint)
             .field("completion", &self.completion)
             .field("publication", &self.publication)
+            .field("locator_expected", &self.locator_expected)
+            .field("locator", &self.locator)
             .finish_non_exhaustive()
     }
 }
@@ -166,8 +242,8 @@ pub(super) fn read_attempt_for_phase(
 ) -> Result<Option<FtpAttempt>, StorageError> {
     let encoded = serde_json::to_string(record).map_err(|_| invalid())?;
     let publication = ftp_publication::read_intent(connection, record, instance, phase)?;
-    // The schema-5 completion column has no size constraint. Project only
-    // bounded blobs. X'' retains invalid presence for the marker check below.
+    // Completion and locator blobs are projected to bounded values before
+    // Rust materializes them. X'' keeps malformed presence distinguishable.
     let row = connection.query_row(
         "SELECT CASE WHEN typeof(version)='integer' THEN version END,
                 CASE WHEN typeof(instance_id)='text' AND octet_length(instance_id)=octet_length(?3)
@@ -194,9 +270,13 @@ pub(super) fn read_attempt_for_phase(
                 CASE WHEN typeof(publication_seen)='integer' THEN publication_seen END,
                 CASE WHEN publication_authorization IS NULL THEN NULL
                      WHEN typeof(publication_authorization)='text' AND octet_length(publication_authorization)=32
-                     THEN publication_authorization ELSE X'' END
+                     THEN publication_authorization ELSE X'' END,
+                CASE WHEN typeof(staging_locator_seen)='integer' THEN staging_locator_seen END,
+                CASE WHEN staging_locator IS NULL THEN NULL
+                     WHEN typeof(staging_locator)='blob' AND length(staging_locator) BETWEEN 1 AND ?5
+                     THEN staging_locator ELSE X'' END
          FROM ftp_attempts WHERE task_id=?1",
-        params![record.task_id, MAX_PROOF, instance, encoded],
+        params![record.task_id, MAX_PROOF, instance, encoded, MAX_LOCATOR_BYTES],
         |r| Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, bool>(1)?,
@@ -213,6 +293,8 @@ pub(super) fn read_attempt_for_phase(
             r.get::<_, i64>(12)?,
             r.get::<_, i64>(13)?,
             r.get::<_, Option<String>>(14)?,
+            r.get::<_, i64>(15)?,
+            r.get::<_, Option<Vec<u8>>>(16)?,
         ))
     ).optional().map_err(super::ftp_publication::attempt_read_error)?;
     if row.is_none() && publication.is_some() {
@@ -235,6 +317,8 @@ pub(super) fn read_attempt_for_phase(
             completion_seen,
             publication_seen,
             publication_authorization,
+            locator_marker,
+            locator_blob,
         )| {
             if version != 1 || !matching_instance || !matching_origin {
                 return Err(conflict());
@@ -304,6 +388,20 @@ pub(super) fn read_attempt_for_phase(
                         && completion.is_some() => {}
                 _ => return Err(conflict()),
             }
+            let (locator_expected, locator) = match (locator_marker, locator_blob) {
+                (0, None) => (false, None),
+                (1, Some(blob)) => (true, Some(FtpStagingLocator::decode(&blob)?)),
+                _ => return Err(invalid()),
+            };
+            if let Some(locator) = &locator {
+                if locator.owner_generation != generation
+                    || (locator.state == FtpLocatorState::Reserved
+                        && (checkpoint.is_some() || completion.is_some() || publication.is_some()))
+                    || (locator.state == FtpLocatorState::Held && checkpoint.is_none())
+                {
+                    return Err(invalid());
+                }
+            }
             Ok(FtpAttempt {
                 instance_id: instance.to_owned(),
                 origin: record.clone(),
@@ -312,6 +410,8 @@ pub(super) fn read_attempt_for_phase(
                 checkpoint,
                 completion,
                 publication,
+                locator_expected,
+                locator,
             })
         },
     )
@@ -364,6 +464,43 @@ impl SqliteRepository {
             .map_err(origin::database_error)?;
         transaction.commit().map_err(origin::database_error)
     }
+
+    pub(crate) fn migrate_ftp_staging_locator(&mut self) -> Result<(), StorageError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(origin::database_error)?;
+        let version: i64 = transaction
+            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .map_err(origin::database_error)?;
+        if version == 7 {
+            return transaction.commit().map_err(origin::database_error);
+        }
+        if version != 6 {
+            return Err(invalid());
+        }
+        transaction
+            .execute_batch(
+                "ALTER TABLE ftp_attempts ADD COLUMN staging_locator_seen INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE ftp_attempts ADD COLUMN staging_locator BLOB;
+                 UPDATE schema_version SET version=7;",
+            )
+            .map_err(origin::database_error)?;
+        let stamped: bool = transaction
+            .query_row(
+                "SELECT COUNT(*)=1 AND MIN(version)=7 FROM schema_version",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(origin::database_error)?;
+        if !stamped {
+            return Err(invalid());
+        }
+        transaction.commit().map_err(origin::database_error)
+    }
+
     pub(crate) fn migrate_ftp_resume(&mut self) -> Result<(), StorageError> {
         let transaction = self
             .connection
@@ -416,6 +553,30 @@ impl SqliteRepository {
         record: &OriginRecord,
         expected: Option<&FtpAttempt>,
     ) -> Result<FtpAttempt, StorageError> {
+        self.claim_ftp_attempt_inner(record, expected, None)
+    }
+
+    /// Atomically claims a new attempt with an Engine-created reservation token.
+    pub fn claim_ftp_attempt_with_locator(
+        &mut self,
+        record: &OriginRecord,
+        expected: Option<&FtpAttempt>,
+        reservation_token: Option<Vec<u8>>,
+    ) -> Result<FtpAttempt, StorageError> {
+        match (expected, reservation_token.as_deref()) {
+            (None, Some(token)) if !token.is_empty() && token.len() <= MAX_LOCATOR_TOKEN => {}
+            (Some(attempt), None) if attempt.locator_expected && attempt.locator.is_some() => {}
+            _ => return Err(invalid()),
+        }
+        self.claim_ftp_attempt_inner(record, expected, reservation_token)
+    }
+
+    fn claim_ftp_attempt_inner(
+        &mut self,
+        record: &OriginRecord,
+        expected: Option<&FtpAttempt>,
+        reservation_token: Option<Vec<u8>>,
+    ) -> Result<FtpAttempt, StorageError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -425,13 +586,39 @@ impl SqliteRepository {
         if current.as_ref() != expected {
             return Err(conflict());
         }
+        if current.is_some() && reservation_token.is_some() {
+            return Err(conflict());
+        }
         let generation = origin::random_id()?;
+        let locator = match (
+            current.as_ref().and_then(|attempt| attempt.locator.clone()),
+            reservation_token,
+        ) {
+            (Some(mut previous), None) => {
+                previous.owner_generation = generation.clone();
+                Some(previous)
+            }
+            (None, Some(token)) => Some(FtpStagingLocator {
+                version: 1,
+                token,
+                state: FtpLocatorState::Reserved,
+                owner_generation: generation.clone(),
+                proof_generation: None,
+            }),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(conflict()),
+        };
+        let locator_blob = locator
+            .as_ref()
+            .map(FtpStagingLocator::encode)
+            .transpose()?;
         let encoded = serde_json::to_string(record).map_err(|_| invalid())?;
         let changed = transaction.execute(
-            "INSERT INTO ftp_attempts(task_id,version,instance_id,origin_record,generation,revision)
-             VALUES(?1,1,?2,?3,?4,0)
-             ON CONFLICT(task_id) DO UPDATE SET generation=excluded.generation",
-            params![record.task_id,instance,encoded,generation]
+            "INSERT INTO ftp_attempts(task_id,version,instance_id,origin_record,generation,revision,staging_locator_seen,staging_locator)
+             VALUES(?1,1,?2,?3,?4,0,?5,?6)
+             ON CONFLICT(task_id) DO UPDATE SET generation=excluded.generation,
+                 staging_locator_seen=excluded.staging_locator_seen,staging_locator=excluded.staging_locator",
+            params![record.task_id,instance,encoded,generation,locator.is_some(),locator_blob]
         ).map_err(origin::database_error)?;
         if changed != 1 {
             return Err(conflict());
@@ -439,6 +626,8 @@ impl SqliteRepository {
         let claimed = match current {
             Some(previous) => FtpAttempt {
                 generation,
+                locator_expected: locator.is_some(),
+                locator,
                 ..previous
             },
             None => FtpAttempt {
@@ -449,6 +638,8 @@ impl SqliteRepository {
                 checkpoint: None,
                 completion: None,
                 publication: None,
+                locator_expected: locator.is_some(),
+                locator,
             },
         };
         let after = verify_origin(&transaction, record)?;
@@ -491,9 +682,22 @@ impl SqliteRepository {
             .checked_add(1)
             .filter(|revision| *revision <= i64::MAX as u64)
             .ok_or_else(invalid)?;
+        let locator = attempt.locator.clone().map(|mut locator| {
+            locator.state = FtpLocatorState::Held;
+            locator.proof_generation = Some(attempt.generation.clone());
+            locator
+        });
+        if attempt.locator_expected != locator.is_some() {
+            return Err(invalid());
+        }
+        let locator_blob = locator
+            .as_ref()
+            .map(FtpStagingLocator::encode)
+            .transpose()?;
         let changed = transaction
             .execute(
-                "UPDATE ftp_attempts SET revision=?2,proof=?3,trusted_bytes=?4,total_bytes=?5
+                "UPDATE ftp_attempts SET revision=?2,proof=?3,trusted_bytes=?4,total_bytes=?5,
+                    staging_locator_seen=?8,staging_locator=?9
              WHERE task_id=?1 AND generation=?6 AND revision=?7",
                 params![
                     attempt.origin.task_id,
@@ -502,7 +706,9 @@ impl SqliteRepository {
                     checkpoint.trusted_bytes,
                     checkpoint.total_bytes,
                     attempt.generation,
-                    attempt.revision
+                    attempt.revision,
+                    locator.is_some(),
+                    locator_blob,
                 ],
             )
             .map_err(origin::database_error)?;
@@ -643,5 +849,63 @@ mod completion_guard_tests {
             _transaction: transaction,
         };
         assert!(guard.release().is_err());
+    }
+}
+
+#[cfg(test)]
+mod locator_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_locator_is_projected_before_materialization() {
+        let mut repo = SqliteRepository::open_in_memory().unwrap();
+        let origin = OriginRecord {
+            version: 1,
+            task_id: "ftp".into(),
+            operation_id: origin::random_id().unwrap(),
+            canonical_url: "ftp://example.com/file".into(),
+            origin: "ftp://example.com:21".into(),
+            destination: "/downloads/file".into(),
+            command_path: "file".into(),
+            security: "plain".into(),
+            path_mode: "login_relative".into(),
+            authenticated: false,
+            credential: None,
+        };
+        repo.reserve_origin(&origin).unwrap();
+        repo.activate_origin(
+            &origin,
+            nexum_task::DownloadTask::new(
+                "ftp",
+                nexum_domain::DownloadSource::new(&origin.canonical_url),
+                nexum_domain::Destination::new(&origin.destination),
+            )
+            .into(),
+        )
+        .unwrap();
+        repo.claim_ftp_attempt_with_locator(&origin, None, Some(b"opaque-token".to_vec()))
+            .unwrap();
+        repo.connection
+            .execute(
+                "UPDATE ftp_attempts SET staging_locator=zeroblob(?1)",
+                [MAX_LOCATOR_BYTES + 1],
+            )
+            .unwrap();
+
+        unsafe {
+            rusqlite::ffi::sqlite3_limit(
+                repo.connection.handle(),
+                rusqlite::ffi::SQLITE_LIMIT_LENGTH,
+                MAX_LOCATOR_BYTES as i32,
+            );
+        }
+        let raw = repo
+            .connection
+            .query_row("SELECT staging_locator FROM ftp_attempts", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .unwrap_err();
+        assert_eq!(raw.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
+        assert_eq!(repo.ftp_attempt(&origin), Err(invalid()));
     }
 }

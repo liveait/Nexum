@@ -11,13 +11,13 @@ pub struct FtpPublicationWorkerRepository {
 pub(super) fn checked_instance(db: &Connection) -> Result<String, StorageError> {
     let valid = db
         .query_row(
-            "SELECT count(*)=1 AND min(version)=6 FROM schema_version",
+            "SELECT count(*)=1 AND min(version)=7 FROM schema_version",
             [],
             |row| row.get::<_, bool>(0),
         )
         .map_err(database_error)?;
     if !valid {
-        return Err(StorageError::Other("FTP recovery requires schema 6".into()));
+        return Err(StorageError::Other("FTP recovery requires schema 7".into()));
     }
     db.query_row(
         "SELECT identity FROM origin_instance WHERE singleton=1",

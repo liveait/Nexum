@@ -225,7 +225,7 @@ impl SqliteRepository {
             })
             .map_err(|e| StorageError::Other(e.to_string()))?;
 
-        if version > 6 {
+        if version > 7 {
             return Err(StorageError::Other(format!(
                 "unsupported schema version: {version}"
             )));
@@ -281,6 +281,9 @@ impl SqliteRepository {
         }
         if version < 6 {
             self.migrate_ftp_publication()?;
+        }
+        if version < 7 {
+            self.migrate_ftp_staging_locator()?;
         }
         Ok(())
     }
@@ -489,7 +492,7 @@ mod sqlite_tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
     }
 
     #[test]
@@ -534,7 +537,7 @@ mod sqlite_tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         drop(repository);
         let _ = std::fs::remove_file(path);
     }

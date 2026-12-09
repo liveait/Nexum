@@ -410,7 +410,7 @@ fn version_five_migration_preserves_data_and_rolls_back_ddl_at_each_failure() {
         let (task, attempt) = create(&mut repo);
         drop(repo);
         let db = f.db();
-        db.execute_batch("DROP TABLE ftp_publications; ALTER TABLE ftp_attempts DROP COLUMN publication_authorization; ALTER TABLE ftp_attempts DROP COLUMN publication_seen; UPDATE schema_version SET version=5").unwrap();
+        db.execute_batch("DROP TABLE ftp_publications; ALTER TABLE ftp_attempts DROP COLUMN staging_locator; ALTER TABLE ftp_attempts DROP COLUMN staging_locator_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_authorization; ALTER TABLE ftp_attempts DROP COLUMN publication_seen; UPDATE schema_version SET version=5").unwrap();
         db.execute_batch(fault).unwrap();
         let schema = || {
             db.prepare("SELECT sql FROM sqlite_schema ORDER BY name")
@@ -714,6 +714,8 @@ fn migrated_completion_accepts_bounded_blobs_and_distinguishes_invalid_presence_
     let db = f.db();
     db.execute_batch(
         "DROP TABLE ftp_publications;
+         ALTER TABLE ftp_attempts DROP COLUMN staging_locator;
+         ALTER TABLE ftp_attempts DROP COLUMN staging_locator_seen;
          ALTER TABLE ftp_attempts DROP COLUMN publication_seen;
          ALTER TABLE ftp_attempts DROP COLUMN publication_authorization;
          UPDATE schema_version SET version=5;
@@ -725,7 +727,7 @@ fn migrated_completion_accepts_bounded_blobs_and_distinguishes_invalid_presence_
         db.query_row("SELECT version FROM schema_version", [], |r| r
             .get::<_, u32>(0))
             .unwrap(),
-        6
+        7
     );
     assert!(repo.ftp_attempt(&attempt.origin).is_err());
     assert_eq!(
@@ -775,7 +777,7 @@ fn migrated_completion_accepts_bounded_blobs_and_distinguishes_invalid_presence_
 }
 
 #[test]
-fn ftp_recovery_worker_opens_only_existing_matching_schema_six() {
+fn ftp_recovery_worker_opens_only_existing_matching_schema_seven() {
     use nexum_storage::ftp_publication::FtpPublicationWorkerRepository as Worker;
     let f = Fixture::new();
     let path = f.0.join("db");
@@ -800,7 +802,7 @@ fn ftp_recovery_worker_opens_only_existing_matching_schema_six() {
         .unwrap()
         .release()
         .unwrap();
-    for stamp in ["5", "7"] {
+    for stamp in ["5", "6"] {
         writer
             .execute_batch(&format!("UPDATE schema_version SET version={stamp}"))
             .unwrap();
