@@ -73,6 +73,7 @@ impl Completion {
 /// Snapshot saved by prepare/rearm. Each use requires the same complete
 /// Downloading task, active incarnation, attempt, owner and durable intent.
 pub struct PreparedFtpPublication {
+    rearmed: bool,
     task: StoredTask,
     attempt: FtpAttempt,
     completion: Completion,
@@ -274,6 +275,7 @@ impl Core<SqliteRepository> {
                 .rearm_ftp_publication(&task, &attempt.stored, &authorization, &bytes)?
         };
         Ok(PreparedFtpPublication {
+            rearmed: rearm,
             task,
             attempt: stored,
             completion,

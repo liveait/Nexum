@@ -4476,7 +4476,12 @@ fn ftp_restart_between_completion_proof_and_intent_uses_only_original_staging() 
         return;
     }
     let _guard = server_test_guard();
-    for case in ["original", "replacement", "occupied-final"] {
+    for case in [
+        "original",
+        "replacement",
+        "occupied-final",
+        "dangling-final",
+    ] {
         let dir = TestDir::new();
         let inode = ftp_recovery::prepare(
             &dir.root,
@@ -4500,6 +4505,55 @@ fn ftp_restart_between_completion_proof_and_intent_uses_only_original_staging() 
         if case == "occupied-final" {
             fs::hard_link(parent.join("source"), parent.join("final")).unwrap();
         }
+        let dangling = case == "dangling-final";
+        if dangling {
+            std::os::unix::fs::symlink("missing", parent.join("final")).unwrap();
+        }
+        if case == "occupied-final" || dangling {
+            for restart in 0..2 {
+                let mut server = ServerProcess::start(dir.path());
+                ftp_recovery::check_occupied_without_intent(&dir.root, inode, dangling, || {
+                    server.call("task.get", Some(json!({"id":"ftp"})))
+                });
+                let fixture = HttpFixture::new(b"unrelated");
+                let http = format!("same-parent-{restart}");
+                server.call(
+                    "task.create",
+                    Some(
+                        json!({"id":http,"source":fixture.source,"destination":parent.join(&http)}),
+                    ),
+                );
+                server.request("task.queue", Some(json!({"id":http})));
+                fixture.wait_until_connected();
+                fixture.finish();
+                server.wait_for_state(&http, "Completed");
+                assert_eq!(fs::read(parent.join(&http)).unwrap(), b"unrelated");
+                let alias_id = format!("original-alias-{restart}");
+                let alias = dir.root.join(&alias_id);
+                fs::hard_link(parent.join("source"), &alias).unwrap();
+                let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+                probe.set_nonblocking(true).unwrap();
+                let source = format!("http://{}/unused", probe.local_addr().unwrap());
+                server.call(
+                    "task.create",
+                    Some(json!({"id":alias_id,"source":source,"destination":alias})),
+                );
+                let refused = server.request("task.queue", Some(json!({"id":alias_id})));
+                assert!(
+                    refused["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("protected"),
+                    "{refused}"
+                );
+                assert_eq!(
+                    probe.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                server.stop();
+            }
+            continue;
+        }
         let server = ServerProcess::start(dir.path());
         server.wait_for_state(
             "ftp",
@@ -4519,9 +4573,6 @@ fn ftp_restart_between_completion_proof_and_intent_uses_only_original_staging() 
                 })
                 .unwrap();
             assert!(!cause.is_empty());
-        } else if case == "occupied-final" {
-            assert_eq!(fs::read(parent.join("source")).unwrap(), b"firstend");
-            assert_eq!(fs::read(parent.join("final")).unwrap(), b"firstend");
         } else {
             ftp_recovery::check_completed(&dir.root, "ftp", inode, true, || {
                 server.call("task.get", Some(json!({"id":"ftp"})))
@@ -4529,6 +4580,43 @@ fn ftp_restart_between_completion_proof_and_intent_uses_only_original_staging() 
             ftp_recovery::check_digest(&parent.join("final"), |cmd| cmd.spawn().unwrap());
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_ftp_keeps_a_dangling_destination_out_of_the_first_intent() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let destination = dir
+        .root
+        .join("downloads")
+        .canonicalize()
+        .unwrap()
+        .join("occupied");
+    std::os::unix::fs::symlink("missing", &destination).unwrap();
+    let (endpoint, producer) = ftp_producer::ftp_server::origin(false);
+    let mut server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+    server.call("task.create_transfer", Some(json!({
+        "version": 1, "id": "ftp", "destination": destination,
+        "source": {"kind": "ftp", "security": "plain", "source_url":format!("ftp://{endpoint}/pub/a.bin"), "authentication":{"kind":"anonymous"}}
+    })));
+    server.call("task.queue", Some(json!({"id":"ftp"})));
+    server.wait_for_state("ftp", "Failed");
+    producer.join().unwrap();
+    let db = SqliteRepository::open(dir.data.join("nexum.sqlite")).unwrap();
+    let id = TaskId::from("ftp");
+    let origin = db.active_origin(&id).unwrap().unwrap();
+    let attempt = db.ftp_attempt(&origin).unwrap().unwrap();
+    assert!(attempt.completion.is_some());
+    assert!(attempt.publication.is_none());
+    assert_eq!(fs::read_link(&destination).unwrap(), Path::new("missing"));
+    server.stop();
+    let mut restarted =
+        ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+    restarted.wait_for_state("ftp", "Failed");
+    assert_eq!(db.ftp_attempt(&origin).unwrap().unwrap(), attempt);
+    assert_eq!(fs::read_link(destination).unwrap(), Path::new("missing"));
+    restarted.stop();
 }
 
 #[cfg(target_os = "macos")]

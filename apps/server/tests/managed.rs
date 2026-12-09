@@ -1167,6 +1167,41 @@ fn ftp_managed_recovers_after_completion_before_first_intent() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn ftp_managed_keeps_occupied_first_intent_failed_on_two_restarts() {
+    if ftp_recovery::child_mode() {
+        return;
+    }
+    for dangling in [false, true] {
+        let dir = TestDir::new();
+        let inode = ftp_recovery::prepare(
+            &dir.root,
+            "ftp_managed_keeps_occupied_first_intent_failed_on_two_restarts",
+            "proof",
+            "ftp",
+            |cmd| {
+                let _spawn = PROCESS_SPAWN.lock().unwrap();
+                cmd.spawn().unwrap()
+            },
+        );
+        let final_entry = dir.root.join("ftp/final");
+        if dangling {
+            std::os::unix::fs::symlink("missing", final_entry).unwrap();
+        } else {
+            fs::hard_link(dir.root.join("ftp/source"), final_entry).unwrap();
+        }
+        for _ in 0..2 {
+            let mut child = ManagedChild::start(&dir.data);
+            ftp_recovery::check_occupied_without_intent(&dir.root, inode, dangling, || {
+                child.call("task.get", Some(json!({"id":"ftp"})))
+            });
+            child.eof();
+            assert!(child.exit(Duration::from_secs(3)).success());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn ftp_recovery_managed_converges_after_eof_shutdown_and_restart() {
     if ftp_recovery::child_mode() {
         return;

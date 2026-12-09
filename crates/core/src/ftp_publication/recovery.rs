@@ -13,6 +13,12 @@ pub struct FtpRecoverySnapshot {
     task: StoredTask,
     attempt: FtpAttempt,
 }
+impl FtpRecoverySnapshot {
+    pub fn has_publication_intent(&self) -> bool {
+        self.attempt.publication.is_some()
+    }
+}
+
 pub struct ClaimedFtpRecovery {
     snapshot: FtpRecoverySnapshot,
     completion: Completion,
@@ -121,7 +127,13 @@ impl PreparedFtpPublication {
         control: &FtpTransferControl,
     ) -> Result<PublishedFtpCompletion<'p>, CoreError> {
         let failure = RefCell::new(None);
-        let result = objects.publish_with_guard(
+        let publish = if self.rearmed {
+            ftp::reconcile_publication_with_guard
+        } else {
+            ftp::publish_completion_with_guard
+        };
+        let result = publish(
+            objects.directory(),
             &self.plan,
             self.completion
                 .request(&self.attempt.generation, &self.authorization),
@@ -188,6 +200,7 @@ impl Core<SqliteRepository> {
             ),
         }?;
         Ok(PreparedFtpPublication {
+            rearmed: previous.has_publication_intent(),
             task: previous.task.clone(),
             attempt,
             completion: claim.completion.clone(),

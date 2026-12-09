@@ -62,11 +62,7 @@ impl FtpStagedCompletion {
     pub fn open_recovery_objects(&self, private_data_dir: &Path) -> Result<FtpRecoveryObjects> {
         let directory = platform::open_recovery_parent(&self.proof.inner, private_data_dir)?;
         let file = check_leaf(&directory, &self.staging, &self.proof)?;
-        Ok(FtpRecoveryObjects {
-            directory,
-            file,
-            prior_intent: false,
-        })
+        Ok(FtpRecoveryObjects { directory, file })
     }
 
     pub fn prepare(
@@ -84,30 +80,11 @@ impl FtpStagedCompletion {
 /// Held objects selected for offline recovery. Publication still revalidates
 /// them under a fresh guard with an independently authorized request.
 pub struct FtpRecoveryObjects {
-    prior_intent: bool,
     directory: File,
     file: File,
 }
 
 impl FtpRecoveryObjects {
-    /// Only an intent that existed before this claim may adopt an already-linked final.
-    pub fn publish_with_guard<G: FtpCompletionGuard>(
-        &self,
-        plan: &FtpPublicationPlan,
-        request: FtpPublicationRequest<'_>,
-        control: &FtpTransferControl,
-        guard: impl FnOnce() -> std::result::Result<G, FtpReceiveError>,
-    ) -> Result<FtpPublishedCompletion> {
-        Publication {
-            directory: &self.directory,
-            plan,
-            request,
-            control,
-            reconcile: self.prior_intent,
-        }
-        .run(guard, digest, File::sync_all)
-    }
-
     pub fn directory(&self) -> &File {
         &self.directory
     }
@@ -364,11 +341,7 @@ impl FtpPublicationPlan {
         self.check_request(request)?;
         let directory = platform::open_recovery_parent(&self.0.completion, private_data_dir)?;
         let (file, _) = self.locate_file(&directory, request.proof, true)?;
-        Ok(FtpRecoveryObjects {
-            directory,
-            file,
-            prior_intent: true,
-        })
+        Ok(FtpRecoveryObjects { directory, file })
     }
 
     pub fn protection(&self) -> FtpPublicationProtection {
@@ -402,6 +375,7 @@ impl FtpPublicationPlan {
         platform::check_parent(directory, &plan)?;
         let source = check_leaf(directory, source_leaf, request.proof)?;
         platform::check_opened_name(directory, source_leaf, &source)?;
+        platform::require_absent(directory, &plan.0.final_leaf)?;
         Ok(plan)
     }
 
@@ -865,6 +839,18 @@ mod platform {
             .map(|stat| FtpNamespaceIdentity(identity_from_stat(&stat))))
     }
 
+    /// lstat semantics include dangling symlinks and same-inode hard links.
+    pub(super) fn require_absent(directory: &File, leaf: &str) -> Result<()> {
+        let name = CString::new(leaf).map_err(|_| FtpPublicationError::InvalidPlan)?;
+        if entry_stat(directory.as_raw_fd(), &name)
+            .map_err(fs_error)?
+            .is_some()
+        {
+            return Err(FtpPublicationError::Namespace(io::ErrorKind::AlreadyExists));
+        }
+        Ok(())
+    }
+
     fn entry_stat(fd: libc::c_int, name: &CStr) -> io::Result<Option<libc::stat>> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: caller supplies a live directory fd (or AT_FDCWD), name is a
@@ -1112,6 +1098,9 @@ mod platform {
         Err(EngineError::UnsupportedOperation(
             "FTP namespace protection",
         ))
+    }
+    pub(super) fn require_absent(_: &File, _: &str) -> Result<()> {
+        Err(FtpPublicationError::UnsupportedPlatform)
     }
     pub(super) fn check_opened_name(_: &File, _: &str, _: &File) -> Result<()> {
         Err(FtpPublicationError::UnsupportedPlatform)

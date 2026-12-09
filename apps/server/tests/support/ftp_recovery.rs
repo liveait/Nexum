@@ -172,6 +172,41 @@ pub fn check_completed(
     assert_eq!(phase, "completed");
 }
 
+pub fn check_occupied_without_intent(
+    root: &Path,
+    inode: u64,
+    dangling: bool,
+    mut get: impl FnMut() -> Value,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let task = get();
+        if task["state"] == "Failed" {
+            assert!(!task["error"].as_str().unwrap().is_empty());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "occupied destination did not fail: {task}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let parent = root.join("ftp");
+    assert_eq!(fs::metadata(parent.join("source")).unwrap().ino(), inode);
+    assert_eq!(fs::read(parent.join("source")).unwrap(), b"firstend");
+    let target = parent.join("final");
+    if dangling {
+        assert_eq!(fs::read_link(target).unwrap(), Path::new("missing"));
+    } else {
+        assert_eq!(fs::metadata(target).unwrap().ino(), inode);
+    }
+    let db = Connection::open(root.join("data/nexum.sqlite")).unwrap();
+    let counted: u64 = db
+        .query_row("SELECT count(*) FROM ftp_publications", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(counted, 0, "a conflict cannot become a recoverable intent");
+}
+
 pub fn check_digest(path: &Path, spawn: impl FnOnce(&mut Command) -> Child) {
     let mut command = Command::new("/usr/bin/shasum");
     command

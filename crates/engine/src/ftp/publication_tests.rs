@@ -715,3 +715,27 @@ fn staging_worker_opens_only_reserved_or_proven_objects_outside_private_data() {
     private.destination = alias.join("file").to_str().unwrap().into();
     assert!(open_download_parent(&private, &data).is_err());
 }
+
+#[test]
+fn first_intent_rejects_any_occupied_final_including_same_inode_and_dangling_link() {
+    for case in ["original", "unrelated", "dangling"] {
+        let f = Fixture::new();
+        let part = f.root.join("part");
+        let target = f.root.join("final");
+        match case {
+            "original" => fs::hard_link(&part, &target).unwrap(),
+            "unrelated" => fs::write(&target, b"keep").unwrap(),
+            _ => std::os::unix::fs::symlink("absent", &target).unwrap(),
+        }
+        let result =
+            FtpPublicationPlan::prepare(&File::open(part).unwrap(), &f.dir, "part", f.request());
+        assert!(
+            matches!(
+                result,
+                Err(FtpPublicationError::Namespace(io::ErrorKind::AlreadyExists))
+            ),
+            "{case}"
+        );
+        assert!(target.symlink_metadata().is_ok());
+    }
+}

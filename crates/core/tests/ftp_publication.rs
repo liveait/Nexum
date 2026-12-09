@@ -1695,3 +1695,46 @@ fn ftp_recovery_origin_only_corruption_quarantines_while_fresh_metadata_is_inert
         assert!(owner.repository.has_ftp_provenance(&id()).unwrap());
     }
 }
+
+#[test]
+fn first_intent_worker_cannot_borrow_reconciliation_authority_from_opened_handles() {
+    let (f, mut owner, completed) = seeded();
+    let (file, parent) = entries(&f.0);
+    let prepared = owner
+        .prepare_ftp_publication(&completed, &file, &parent, "partial")
+        .unwrap();
+    let origin = owner.repository.active_origin(&id()).unwrap().unwrap();
+    let attempt = owner.repository.ftp_attempt(&origin).unwrap().unwrap();
+    let intent = attempt.publication.as_ref().unwrap();
+    let plan = ftp::FtpPublicationPlan::decode(&intent.plan).unwrap();
+    let request = ftp::FtpPublicationRequest {
+        completion: FtpCompletionRequest {
+            binding: completed.binding(),
+            attempt_generation: completed.completion_generation().unwrap(),
+        },
+        proof: completed.completion().unwrap(),
+        owner_generation: &intent.owner_generation,
+        authorization: &intent.authorization,
+    };
+    let private = f.0.join("private");
+    fs::create_dir(&private).unwrap();
+    let objects = plan.open_recovery_objects(&request, &private).unwrap();
+    fs::hard_link(f.0.join("downloads/partial"), f.0.join("downloads/final")).unwrap();
+    let worker = nexum_storage::ftp_publication::FtpPublicationWorkerRepository::open_existing(
+        &f.0.join("state.db"),
+        &attempt.instance_id,
+    )
+    .unwrap();
+    let control = FtpTransferControl::default();
+    assert!(
+        prepared
+            .reconcile_on_worker(&worker, &objects, &control)
+            .is_err()
+    );
+    assert!(!control.is_committed());
+    assert_eq!(fs::read(f.0.join("downloads/final")).unwrap(), b"firstend");
+    assert_eq!(
+        owner.repository.get(&id()).unwrap().unwrap().state,
+        TaskState::Downloading
+    );
+}

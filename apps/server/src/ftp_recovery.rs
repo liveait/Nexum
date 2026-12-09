@@ -404,6 +404,12 @@ fn settle_join(
                 _ => false,
             };
         if settled && !removing {
+            // Without a prior durable intent the failed operation has no publication to
+            // resume. Its original inode and both named entries remain protected.
+            if !fence.has_publication_intent() {
+                s.namespace
+                    .end_prepared_parent_exclusion(&worker.origin.operation_id);
+            }
             s.ftp.active.remove(&id);
         }
     }
