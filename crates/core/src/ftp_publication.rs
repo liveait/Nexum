@@ -4,7 +4,10 @@
 
 mod catalog;
 mod recovery;
-pub use catalog::{FtpProtectionCatalog, FtpRecoveryCandidate, ServerPublicationRecovery};
+pub use catalog::{
+    FtpPrefixRecoveryCandidate, FtpProtectionCatalog, FtpRecoveryCandidate,
+    FtpStagingProtectionCatalog, ServerPublicationRecovery,
+};
 pub use recovery::{ClaimedFtpRecovery, FtpRecoveryRearm, FtpRecoverySnapshot};
 
 use std::{cell::RefCell, fmt, fs::File};

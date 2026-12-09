@@ -21,7 +21,10 @@ use std::{
 
 use nexum_core::{Core, CoreError, ftp_resume::FtpResumeAttempt};
 use nexum_domain::{Destination, DownloadSource, Progress, TaskId};
-use nexum_engine::ftp::{self, FtpCompletionRequest, FtpCredentials, FtpTransferControl};
+use nexum_engine::ftp::{
+    self, FtpCompletionRequest, FtpCredentials, FtpPathMode, FtpResumeBinding,
+    FtpStagingReservation, FtpTransferControl,
+};
 use nexum_scheduler::{Priority, SchedulerConfig, SchedulerEvent};
 use nexum_storage::{
     SqliteRepository, StorageError, StoredTask, TaskRepository,
@@ -158,6 +161,101 @@ fn seeded() -> (Fixture, Owner, FtpResumeAttempt) {
     let saved = receive(&mut owner, &fixture.0, endpoint);
     origin.join().unwrap();
     (fixture, owner, saved)
+}
+
+fn seeded_prefix() -> (Fixture, Owner) {
+    let fixture = Fixture::new();
+    let mut owner = open(&fixture.0);
+    let endpoint = "127.0.0.1:21".parse().unwrap();
+    let origin = create(&mut owner, &fixture.0, endpoint);
+    owner.recover().unwrap();
+    owner.queue_task(&id(), Priority::NORMAL).unwrap();
+    assert!(owner.claim_queued(&id()).unwrap());
+    let binding = FtpResumeBinding {
+        server_instance_id: owner.repository.instance_id().unwrap(),
+        task_id: origin.task_id.clone(),
+        operation_id: origin.operation_id.clone(),
+        source_origin: origin.origin.clone(),
+        command_path: origin.command_path.clone(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: origin.destination.clone(),
+        credential: None,
+    };
+    let directory = File::open(fixture.0.join("downloads")).unwrap();
+    let token = FtpStagingReservation::new(&binding, &directory, "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    let attempt = owner
+        .claim_ftp_attempt_with_staging_reservation(&id(), None, token)
+        .unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(fixture.0.join("downloads/partial"))
+        .unwrap();
+    file.write_all(b"first").unwrap();
+    let proof = ftp::checkpoint(
+        ftp::FtpCheckpointRequest {
+            binding: attempt.binding(),
+            attempt_generation: attempt.generation(),
+            trusted_bytes: 5,
+            total_bytes: Some(8),
+        },
+        &mut file,
+        &directory,
+        &FtpTransferControl::default(),
+    )
+    .unwrap();
+    owner.save_ftp_checkpoint(&attempt, &proof).unwrap();
+    (fixture, owner)
+}
+
+#[test]
+fn reserved_recovery_protects_the_name_without_a_file_identity() {
+    let fixture = Fixture::new();
+    let mut owner = open(&fixture.0);
+    let origin = create(&mut owner, &fixture.0, "127.0.0.1:21".parse().unwrap());
+    owner.recover().unwrap();
+    owner.queue_task(&id(), Priority::NORMAL).unwrap();
+    assert!(owner.claim_queued(&id()).unwrap());
+    let binding = FtpResumeBinding {
+        server_instance_id: owner.repository.instance_id().unwrap(),
+        task_id: origin.task_id.clone(),
+        operation_id: origin.operation_id.clone(),
+        source_origin: origin.origin.clone(),
+        command_path: origin.command_path.clone(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: origin.destination.clone(),
+        credential: None,
+    };
+    let directory = File::open(fixture.0.join("downloads")).unwrap();
+    let token = FtpStagingReservation::new(&binding, &directory, "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    owner
+        .claim_ftp_attempt_with_staging_reservation(&id(), None, token)
+        .unwrap();
+    drop(owner);
+
+    let mut restarted = open(&fixture.0);
+    let recovery = restarted
+        .recover_server_publications(|_| panic!("reserved FTP attempt entered HTTP fallback"))
+        .unwrap();
+    assert!(recovery.candidates.is_empty());
+    assert!(recovery.prefix_candidates.is_empty());
+    let parent = ftp::FtpNamespaceIdentity::of_directory(&directory).unwrap();
+    assert!(
+        recovery
+            .staging_protections
+            .protects_leaf(&parent, "partial")
+    );
+    let (_, _, leaf, file) = recovery.staging_protections.protections().next().unwrap();
+    assert_eq!(leaf, "partial");
+    assert!(file.is_none());
+    assert!(!fixture.0.join("downloads/partial").exists());
 }
 
 fn assert_task(owner: &Owner, state: TaskState, active: usize) {
@@ -1068,6 +1166,68 @@ fn ftp_recovery_orphan_header_is_independent_of_plan() {
 }
 
 #[test]
+fn prefix_recovery_is_separate_from_publication_and_protects_held_staging() {
+    let (fixture, owner) = seeded_prefix();
+    drop(owner);
+    let mut restarted = open(&fixture.0);
+    let recovery = restarted
+        .recover_server_publications(|_| panic!("prefix candidate entered HTTP fallback"))
+        .unwrap();
+    assert!(recovery.candidates.is_empty());
+    assert_eq!(recovery.prefix_candidates.len(), 1);
+    assert!(recovery.protections.is_empty());
+    let candidate = &recovery.prefix_candidates[0];
+    assert_eq!(candidate.task_id(), &id());
+    assert!(candidate.attempt().completion().is_none());
+    assert_eq!(
+        candidate.attempt().staging_proof_generation(),
+        candidate
+            .attempt()
+            .proof()
+            .map(|proof| proof.attempt_generation())
+    );
+    let directory = File::open(fixture.0.join("downloads")).unwrap();
+    let parent = ftp::FtpNamespaceIdentity::of_directory(&directory).unwrap();
+    let file = ftp::FtpNamespaceIdentity::of_entry(&fixture.0.join("downloads/partial"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        recovery
+            .staging_protections
+            .protects_leaf(&parent, "partial")
+    );
+    assert!(recovery.staging_protections.protects_file(&file));
+    assert_eq!(recovery.staging_protections.protections().count(), 1);
+    assert_eq!(recovery.staging_protections.instance_error(), None);
+}
+
+#[test]
+fn invalid_or_missing_locator_evidence_is_quarantined_without_prefix_candidates() {
+    for mutation in [
+        "UPDATE ftp_attempts SET staging_locator=json_set(CAST(staging_locator AS TEXT),'$.proof_generation','alien')",
+        "UPDATE ftp_attempts SET staging_locator=json_set(CAST(staging_locator AS TEXT),'$.token',json('[1,2,3]'))",
+        "UPDATE ftp_attempts SET staging_locator=NULL",
+    ] {
+        let (fixture, owner) = seeded_prefix();
+        drop(owner);
+        sql(&fixture.0, mutation);
+        let mut restarted = open(&fixture.0);
+        let recovery = restarted
+            .recover_server_publications(|_| panic!("damaged prefix entered HTTP fallback"))
+            .unwrap_or_else(|error| panic!("{mutation}: {error:?}"));
+        assert!(recovery.candidates.is_empty(), "{mutation}");
+        assert!(recovery.prefix_candidates.is_empty(), "{mutation}");
+        assert!(
+            recovery.staging_protections.instance_error().is_some(),
+            "{mutation}"
+        );
+        assert!(recovery.staging_protections.diagnostics().next().is_some());
+        assert_eq!(restarted.tasks.get(&id()).unwrap().state, TaskState::Failed);
+        assert!(restarted.tasks.get(&id()).unwrap().last_error.is_some());
+    }
+}
+
+#[test]
 fn ftp_recovery_provenance_and_corruption_use_trustworthy_witnesses() {
     for mutation in [
         "UPDATE task_origins SET record='{'",
@@ -1352,7 +1512,16 @@ fn ftp_recovery_prefix_only_has_no_namespace_authority() {
         .recover_server_publications(|_| panic!("typed fallback"))
         .unwrap();
     assert!(recovery.candidates.is_empty());
+    assert!(recovery.prefix_candidates.is_empty());
     assert!(recovery.protections.is_empty());
+    assert!(recovery.staging_protections.instance_error().is_some());
+    assert!(
+        recovery
+            .staging_protections
+            .diagnostics()
+            .any(|message| message.contains("locator"))
+    );
+    assert_eq!(restarted.tasks.get(&id()).unwrap().state, TaskState::Failed);
     assert_eq!(
         restarted.tasks.get(&id()).unwrap().progress,
         Progress::new(5, Some(8))

@@ -5,12 +5,13 @@ use nexum_engine::{
     EngineError,
     ftp::{
         self, FtpCompletionProof, FtpCompletionRequest, FtpCredentialBinding, FtpPathMode,
-        FtpPrefixProof, FtpResumeBinding, FtpTransferControl,
+        FtpPrefixProof, FtpReservedProtection, FtpResumeBinding, FtpStagingProtection,
+        FtpStagingReservation, FtpTransferControl,
     },
 };
 use nexum_storage::{
     SqliteRepository, StorageError,
-    ftp_resume::{FtpAttempt, FtpCheckpoint, FtpCompletion},
+    ftp_resume::{FtpAttempt, FtpCheckpoint, FtpCompletion, FtpLocatorState},
     origin::OriginRecord,
 };
 
@@ -46,6 +47,16 @@ pub struct FtpResumeAttempt {
     binding: FtpResumeBinding,
     proof: Option<FtpPrefixProof>,
     completion: Option<FtpCompletionProof>,
+    staging: Option<FtpStagingView>,
+}
+
+#[derive(Clone)]
+pub enum FtpStagingView {
+    Reserved(FtpStagingReservation),
+    Held {
+        reservation: FtpStagingReservation,
+        proof_generation: String,
+    },
 }
 
 impl std::fmt::Debug for FtpResumeAttempt {
@@ -77,6 +88,43 @@ impl FtpResumeAttempt {
             .completion
             .as_ref()
             .map(|c| c.producing_generation.as_str())
+    }
+
+    pub fn staging(&self) -> Option<&FtpStagingView> {
+        self.staging.as_ref()
+    }
+
+    pub fn staging_owner_generation(&self) -> Option<&str> {
+        self.stored
+            .locator
+            .as_ref()
+            .map(|locator| locator.owner_generation.as_str())
+    }
+
+    pub fn staging_proof_generation(&self) -> Option<&str> {
+        self.stored
+            .locator
+            .as_ref()
+            .and_then(|locator| locator.proof_generation.as_deref())
+    }
+
+    pub fn reserved_staging_protection(&self) -> Result<FtpReservedProtection, CoreError> {
+        let Some(FtpStagingView::Reserved(reservation)) = &self.staging else {
+            return Err(invalid());
+        };
+        reservation
+            .reserved_protection(&self.binding)
+            .map_err(|_| invalid())
+    }
+
+    pub fn held_staging_protection(&self) -> Result<FtpStagingProtection, CoreError> {
+        let Some(FtpStagingView::Held { reservation, .. }) = &self.staging else {
+            return Err(invalid());
+        };
+        let proof = self.proof.as_ref().ok_or_else(invalid)?;
+        proof
+            .staging_protection(reservation, &self.binding, self.generation())
+            .map_err(|_| invalid())
     }
 }
 
@@ -155,11 +203,49 @@ pub(super) fn typed(stored: FtpAttempt) -> Result<FtpResumeAttempt, CoreError> {
             Ok(proof)
         })
         .transpose()?;
+    let staging = match (&stored.locator, stored.locator_expected) {
+        (None, false) => None,
+        (Some(locator), true) => {
+            if locator.owner_generation != stored.generation {
+                return Err(invalid());
+            }
+            let reservation =
+                FtpStagingReservation::decode(&locator.token).map_err(|_| invalid())?;
+            match locator.state {
+                FtpLocatorState::Reserved => {
+                    if locator.proof_generation.is_some() || stored.checkpoint.is_some() {
+                        return Err(invalid());
+                    }
+                    reservation
+                        .reserved_protection(&binding)
+                        .map_err(|_| invalid())?;
+                    Some(FtpStagingView::Reserved(reservation))
+                }
+                FtpLocatorState::Held => {
+                    let proof = proof.as_ref().ok_or_else(invalid)?;
+                    let proof_generation =
+                        locator.proof_generation.as_deref().ok_or_else(invalid)?;
+                    if proof_generation != proof.attempt_generation() {
+                        return Err(invalid());
+                    }
+                    reservation
+                        .reserved_protection(&binding)
+                        .map_err(|_| invalid())?;
+                    Some(FtpStagingView::Held {
+                        reservation,
+                        proof_generation: proof_generation.to_owned(),
+                    })
+                }
+            }
+        }
+        _ => return Err(invalid()),
+    };
     Ok(FtpResumeAttempt {
         stored,
         binding,
         proof,
         completion,
+        staging,
     })
 }
 
@@ -177,20 +263,59 @@ impl Core<SqliteRepository> {
         expected: Option<&FtpResumeAttempt>,
     ) -> Result<FtpResumeAttempt, CoreError> {
         let origin = self.repository.active_origin(id)?.ok_or_else(invalid)?;
-        let instance = self.repository.instance_id()?;
-        let binding = binding(&origin, &instance)?;
         if self.tasks.get(id).is_none() {
             return Err(StorageError::NotFound(id.clone()).into());
         }
         let stored = self
             .repository
             .claim_ftp_attempt(&origin, expected.map(|attempt| &attempt.stored))?;
-        Ok(FtpResumeAttempt {
-            stored,
-            binding,
-            proof: expected.and_then(|attempt| attempt.proof.clone()),
-            completion: expected.and_then(|attempt| attempt.completion.clone()),
-        })
+        typed(stored)
+    }
+
+    /// Creates a locator-backed reserved attempt from an Engine reservation token.
+    pub fn claim_ftp_attempt_with_staging_reservation(
+        &mut self,
+        id: &TaskId,
+        expected: Option<&FtpResumeAttempt>,
+        token: Vec<u8>,
+    ) -> Result<FtpResumeAttempt, CoreError> {
+        if expected.is_some() {
+            return Err(invalid());
+        }
+        let origin = self.repository.active_origin(id)?.ok_or_else(invalid)?;
+        let instance = self.repository.instance_id()?;
+        let binding = binding(&origin, &instance)?;
+        let reservation = FtpStagingReservation::decode(&token).map_err(|_| invalid())?;
+        reservation
+            .reserved_protection(&binding)
+            .map_err(|_| invalid())?;
+        if self.tasks.get(id).is_none() {
+            return Err(StorageError::NotFound(id.clone()).into());
+        }
+        let stored = self
+            .repository
+            .claim_ftp_attempt_with_locator(&origin, None, Some(token))?;
+        typed(stored)
+    }
+
+    /// CAS-rearms a held attempt for a new writer while retaining its proof generation.
+    pub fn rearm_ftp_attempt(
+        &mut self,
+        id: &TaskId,
+        expected: &FtpResumeAttempt,
+    ) -> Result<FtpResumeAttempt, CoreError> {
+        if expected.binding().task_id != id.as_str()
+            || !matches!(expected.staging(), Some(FtpStagingView::Held { .. }))
+        {
+            return Err(invalid());
+        }
+        let origin = self.repository.active_origin(id)?.ok_or_else(invalid)?;
+        let stored = self.repository.claim_ftp_attempt_with_locator(
+            &origin,
+            Some(&expected.stored),
+            None,
+        )?;
+        typed(stored)
     }
 
     /// The Engine must have synced the proof's held file after its writer was
@@ -219,12 +344,7 @@ impl Core<SqliteRepository> {
             .repository
             .save_ftp_checkpoint(&attempt.stored, &checkpoint)?;
         self.tasks = tasks;
-        Ok(FtpResumeAttempt {
-            stored: saved,
-            binding: attempt.binding.clone(),
-            proof: Some(proof.clone()),
-            completion: None,
-        })
+        typed(saved)
     }
 
     /// The producer has completed and synced its held file; this commits proof

@@ -29,6 +29,99 @@ pub struct FtpProtectionCatalog {
     errors: Vec<String>,
     instance_error: Option<String>,
 }
+
+struct StagingEntry {
+    parent: PathBuf,
+    parent_identity: FtpNamespaceIdentity,
+    staging_leaf: String,
+    file_identity: Option<FtpNamespaceIdentity>,
+}
+
+#[derive(Default)]
+pub struct FtpStagingProtectionCatalog {
+    entries: Vec<StagingEntry>,
+    errors: Vec<String>,
+    instance_error: Option<String>,
+}
+
+impl FtpStagingProtectionCatalog {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.instance_error.is_none()
+    }
+
+    pub fn protects_file(&self, file: &FtpNamespaceIdentity) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.file_identity.as_ref() == Some(file))
+    }
+
+    pub fn protects_leaf(&self, parent: &FtpNamespaceIdentity, leaf: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| &entry.parent_identity == parent && entry.staging_leaf == leaf)
+    }
+
+    pub fn protections(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &Path,
+            &FtpNamespaceIdentity,
+            &str,
+            Option<&FtpNamespaceIdentity>,
+        ),
+    > {
+        self.entries.iter().map(|entry| {
+            (
+                entry.parent.as_path(),
+                &entry.parent_identity,
+                entry.staging_leaf.as_str(),
+                entry.file_identity.as_ref(),
+            )
+        })
+    }
+
+    pub fn instance_error(&self) -> Option<&str> {
+        self.instance_error.as_deref()
+    }
+
+    pub fn diagnostics(&self) -> impl Iterator<Item = &str> {
+        self.errors.iter().map(String::as_str)
+    }
+
+    fn diagnostic(&mut self, message: String) {
+        self.instance_error.get_or_insert_with(|| message.clone());
+        self.errors.push(message);
+    }
+
+    fn install_reserved(&mut self, attempt: &FtpResumeAttempt) -> Result<(), CoreError> {
+        let protection = attempt.reserved_staging_protection()?;
+        self.entries.push(StagingEntry {
+            parent: Path::new(&attempt.binding().destination)
+                .parent()
+                .ok_or_else(invalid)?
+                .to_owned(),
+            parent_identity: protection.parent_identity().clone(),
+            staging_leaf: protection.staging_leaf().to_owned(),
+            file_identity: None,
+        });
+        Ok(())
+    }
+
+    fn install_held(&mut self, attempt: &FtpResumeAttempt) -> Result<(), CoreError> {
+        let protection = attempt.held_staging_protection()?;
+        self.entries.push(StagingEntry {
+            parent: Path::new(&attempt.binding().destination)
+                .parent()
+                .ok_or_else(invalid)?
+                .to_owned(),
+            parent_identity: protection.parent_identity().clone(),
+            staging_leaf: protection.staging_leaf().to_owned(),
+            file_identity: Some(protection.file_identity().clone()),
+        });
+        Ok(())
+    }
+}
 impl FtpProtectionCatalog {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.instance_error.is_none()
@@ -123,6 +216,21 @@ pub struct FtpRecoveryCandidate {
     pub(super) plan: FtpPublicationPlan,
     protection: Arc<FtpPublicationProtection>,
 }
+
+pub struct FtpPrefixRecoveryCandidate {
+    pub(super) task: StoredTask,
+    pub(super) attempt: FtpResumeAttempt,
+}
+
+impl FtpPrefixRecoveryCandidate {
+    pub fn task_id(&self) -> &TaskId {
+        &self.task.id
+    }
+
+    pub fn attempt(&self) -> &FtpResumeAttempt {
+        &self.attempt
+    }
+}
 impl FtpRecoveryCandidate {
     pub fn task_id(&self) -> &TaskId {
         &self.task.id
@@ -139,6 +247,8 @@ pub struct ServerPublicationRecovery {
     pub restored: usize,
     pub candidates: Vec<FtpRecoveryCandidate>,
     pub protections: FtpProtectionCatalog,
+    pub prefix_candidates: Vec<FtpPrefixRecoveryCandidate>,
+    pub staging_protections: FtpStagingProtectionCatalog,
 }
 
 #[derive(Default)]
@@ -146,6 +256,8 @@ struct Selection {
     catalog: FtpProtectionCatalog,
     prepared: Vec<FtpRecoveryCandidate>,
     failures: Vec<(StoredTask, OriginRecord, String)>,
+    prefix: Vec<FtpPrefixRecoveryCandidate>,
+    staging: FtpStagingProtectionCatalog,
 }
 
 fn independent_protection(
@@ -246,13 +358,34 @@ impl Selection {
                 self.catalog.install_plan(&plan, false)?;
                 Ok(())
             }
-            Witness::Active { task, .. } => {
-                let attempt = obs
-                    .active_attempt()
-                    .map_err(inconsistent)?
-                    .cloned()
-                    .map(typed)
-                    .transpose()?;
+            Witness::Active { task, origin } => {
+                let valid_active_binding = crate::ftp_resume::binding(origin, instance).is_ok()
+                    && task.source.as_str() == origin.canonical_url
+                    && task.destination.as_str() == origin.destination;
+                let stored_attempt = match obs.active_attempt() {
+                    Ok(attempt) => attempt.cloned(),
+                    Err(message) if plan.is_none() && valid_active_binding => {
+                        self.staging.diagnostic(message.to_owned());
+                        return Err(inconsistent(message));
+                    }
+                    Err(message) => return Err(inconsistent(message)),
+                };
+                let attempt = match stored_attempt.map(typed).transpose() {
+                    Ok(attempt) => attempt,
+                    Err(error)
+                        if plan.is_none()
+                            && valid_active_binding
+                            && obs.active_attempt().ok().flatten().is_some_and(|attempt| {
+                                attempt.checkpoint.is_some() && attempt.completion.is_none()
+                            }) =>
+                    {
+                        let message = format!("{error:?}");
+                        self.staging.diagnostic(message.clone());
+                        self.failures.push((task.clone(), origin.clone(), message));
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
                 if let Some(plan) = plan {
                     let attempt = attempt.ok_or_else(invalid)?;
                     let intent = attempt.stored.publication.as_ref().ok_or_else(invalid)?;
@@ -280,6 +413,40 @@ impl Selection {
                         independent_protection(obs, instance).ok_or_else(invalid)?,
                         false,
                     );
+                } else if let Some(attempt) = attempt {
+                    if attempt.proof().is_none() {
+                        if matches!(
+                            attempt.staging(),
+                            Some(crate::ftp_resume::FtpStagingView::Reserved(_))
+                        ) {
+                            self.staging.install_reserved(&attempt)?;
+                        } else if attempt.completion().is_none() {
+                            let message =
+                                "unfinished FTP attempt is missing required locator evidence";
+                            self.staging.diagnostic(message.into());
+                            self.failures
+                                .push((task.clone(), origin.clone(), message.into()));
+                        }
+                    } else {
+                        match attempt.staging() {
+                            Some(crate::ftp_resume::FtpStagingView::Held { .. }) => {
+                                self.prefix.push(FtpPrefixRecoveryCandidate {
+                                    task: task.clone(),
+                                    attempt,
+                                });
+                            }
+                            Some(crate::ftp_resume::FtpStagingView::Reserved(_)) => {
+                                return Err(invalid());
+                            }
+                            None => {
+                                let message =
+                                    "FTP prefix checkpoint is missing required locator evidence";
+                                self.staging.diagnostic(message.into());
+                                self.failures
+                                    .push((task.clone(), origin.clone(), message.into()));
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -306,13 +473,29 @@ impl Core<SqliteRepository> {
         mut has_http_receipt: impl FnMut(&StoredTask) -> bool,
     ) -> Result<ServerPublicationRecovery, CoreError> {
         let mut selected = self.select_publications()?;
+        let mut rearmed = Vec::with_capacity(selected.prefix.len());
+        for mut candidate in selected.prefix.drain(..) {
+            match self.rearm_ftp_attempt(&candidate.task.id, &candidate.attempt) {
+                Ok(attempt) => {
+                    candidate.attempt = attempt;
+                    if let Err(error) = selected.staging.install_held(&candidate.attempt) {
+                        selected.staging.diagnostic(format!("{error:?}"));
+                        continue;
+                    }
+                    rearmed.push(candidate);
+                }
+                Err(error) => selected.staging.diagnostic(format!("{error:?}")),
+            }
+        }
+        selected.prefix = rearmed;
         for (task, origin, diagnostic) in &selected.failures {
             self.repository
                 .fail_unclaimed_ftp_publication(task, origin, diagnostic)?;
         }
         let restored = self.recover_selecting(|repo, task| {
             if repo.has_ftp_provenance(&task.id)? {
-                return Ok(selected.prepared.iter().any(|c| c.task == *task));
+                return Ok(selected.prepared.iter().any(|c| c.task == *task)
+                    || selected.prefix.iter().any(|c| c.task == *task));
             }
             Ok(has_http_receipt(task))
         })?;
@@ -322,10 +505,18 @@ impl Core<SqliteRepository> {
             c.task.progress.eta_seconds = None;
             self.match_publication_task(&c.task)?;
         }
+        for c in &mut selected.prefix {
+            c.task.state = TaskState::Queued;
+            c.task.progress.speed_bytes_per_second = 0;
+            c.task.progress.eta_seconds = None;
+            self.match_publication_task(&c.task)?;
+        }
         Ok(ServerPublicationRecovery {
             restored,
             candidates: selected.prepared,
             protections: selected.catalog,
+            prefix_candidates: selected.prefix,
+            staging_protections: selected.staging,
         })
     }
 }

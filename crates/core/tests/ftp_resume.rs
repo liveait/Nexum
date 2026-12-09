@@ -11,8 +11,8 @@ use std::thread;
 use nexum_core::{Core, ftp_resume::FtpResumeAttempt};
 use nexum_domain::{Destination, DownloadSource, Progress, TaskId};
 use nexum_engine::ftp::{
-    self, FtpCheckpointRequest, FtpCredentials, FtpPrefixProof, FtpReceiveError, FtpResumeRequest,
-    FtpTransferControl,
+    self, FtpCheckpointRequest, FtpCredentials, FtpPathMode, FtpPrefixProof, FtpReceiveError,
+    FtpResumeBinding, FtpResumeRequest, FtpStagingReservation, FtpTransferControl,
 };
 use nexum_scheduler::SchedulerConfig;
 use nexum_storage::{
@@ -105,6 +105,123 @@ fn proof(
         &FtpTransferControl::default(),
     )
     .unwrap()
+}
+
+#[test]
+fn locator_claim_projects_a_reserved_name_without_claiming_leaf_absence() {
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    create(&mut core);
+    let id = TaskId::from("ftp");
+    let binding = FtpResumeBinding {
+        server_instance_id: core.repository.instance_id().unwrap(),
+        task_id: "ftp".into(),
+        operation_id: core
+            .repository
+            .active_origin(&id)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        source_origin: "ftp://example.com:21".into(),
+        command_path: "pub/a.bin".into(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: "/test/file.bin".into(),
+        credential: None,
+    };
+    let dir = File::open(&fixture.0).unwrap();
+    let token = FtpStagingReservation::new(&binding, &dir, "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    let attempt = core
+        .claim_ftp_attempt_with_staging_reservation(&id, None, token)
+        .unwrap();
+    let reserved = attempt.reserved_staging_protection().unwrap();
+    assert_eq!(
+        reserved.parent_identity(),
+        &ftp::FtpNamespaceIdentity::of_directory(&dir).unwrap()
+    );
+    assert_eq!(reserved.staging_leaf(), "partial");
+    assert!(!fixture.0.join("partial").exists());
+    assert_eq!(
+        attempt.generation(),
+        attempt.staging_owner_generation().unwrap()
+    );
+    assert!(attempt.proof().is_none());
+}
+
+#[test]
+fn locator_claim_rejects_a_reservation_bound_to_another_destination() {
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    create(&mut core);
+    let id = TaskId::from("ftp");
+    let origin = core.repository.active_origin(&id).unwrap().unwrap();
+    let binding = FtpResumeBinding {
+        server_instance_id: core.repository.instance_id().unwrap(),
+        task_id: origin.task_id,
+        operation_id: origin.operation_id,
+        source_origin: origin.origin,
+        command_path: origin.command_path,
+        path_mode: FtpPathMode::LoginRelative,
+        destination: "/other/file.bin".into(),
+        credential: None,
+    };
+    let token = FtpStagingReservation::new(&binding, &File::open(&fixture.0).unwrap(), "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(
+        core.claim_ftp_attempt_with_staging_reservation(&id, None, token)
+            .is_err()
+    );
+    assert!(core.load_ftp_attempt(&id).unwrap().is_none());
+    assert!(core.drain_task_events().is_empty());
+}
+
+#[test]
+fn held_owner_handoff_keeps_the_old_proof_generation_until_checkpoint() {
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    create(&mut core);
+    let id = TaskId::from("ftp");
+    let origin = core.repository.active_origin(&id).unwrap().unwrap();
+    let binding = FtpResumeBinding {
+        server_instance_id: core.repository.instance_id().unwrap(),
+        task_id: origin.task_id.clone(),
+        operation_id: origin.operation_id.clone(),
+        source_origin: origin.origin.clone(),
+        command_path: origin.command_path.clone(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: origin.destination.clone(),
+        credential: None,
+    };
+    let token = FtpStagingReservation::new(&binding, &File::open(&fixture.0).unwrap(), "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    let first = core
+        .claim_ftp_attempt_with_staging_reservation(&id, None, token)
+        .unwrap();
+    let mut file = fixture.file();
+    file.write_all(b"first").unwrap();
+    let proof = proof(&mut file, &File::open(&fixture.0).unwrap(), &first, 5);
+    let saved = core.save_ftp_checkpoint(&first, &proof).unwrap();
+    let handed = core.rearm_ftp_attempt(&id, &saved).unwrap();
+    assert!(core.rearm_ftp_attempt(&id, &saved).is_err());
+    assert_ne!(handed.generation(), proof.attempt_generation());
+    assert_eq!(
+        handed.staging_proof_generation(),
+        Some(proof.attempt_generation())
+    );
+    assert_eq!(
+        handed.proof().unwrap().attempt_generation(),
+        proof.attempt_generation()
+    );
+    assert_eq!(
+        handed.held_staging_protection().unwrap().staging_leaf(),
+        "partial"
+    );
 }
 
 #[test]
