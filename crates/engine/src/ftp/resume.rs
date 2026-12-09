@@ -527,6 +527,11 @@ mod staging_protection_tests {
 
         assert!(!fixture.root.join("uncreated-staging").exists());
         assert_eq!(protection.staging_leaf(), "uncreated-staging");
+        let directory = File::open(&fixture.root).unwrap();
+        let parent_identity =
+            FtpNamespaceIdentity::from_file_identity(&held_identity(&directory, true).unwrap());
+        assert_eq!(protection.parent_identity(), &parent_identity);
+        #[cfg(target_os = "macos")]
         assert_eq!(
             protection.parent_identity(),
             &FtpNamespaceIdentity::of_directory(&fixture.directory).unwrap()
@@ -558,10 +563,20 @@ mod staging_protection_tests {
             .unwrap();
 
         assert_eq!(protection.staging_leaf(), "staging");
+        let directory = File::open(&fixture.root).unwrap();
+        let parent_identity =
+            FtpNamespaceIdentity::from_file_identity(&held_identity(&directory, true).unwrap());
+        assert_eq!(protection.parent_identity(), &parent_identity);
+        #[cfg(target_os = "macos")]
         assert_eq!(
             protection.parent_identity(),
             &FtpNamespaceIdentity::of_directory(&fixture.directory).unwrap()
         );
+        let file = File::open(&fixture.file_path).unwrap();
+        let file_identity =
+            FtpNamespaceIdentity::from_file_identity(&held_identity(&file, false).unwrap());
+        assert_eq!(protection.file_identity(), &file_identity);
+        #[cfg(target_os = "macos")]
         assert_eq!(
             protection.file_identity(),
             FtpNamespaceIdentity::of_entry(&fixture.file_path)
