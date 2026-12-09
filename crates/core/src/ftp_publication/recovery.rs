@@ -80,6 +80,35 @@ impl PreparedFtpPublication {
             attempt: self.attempt.clone(),
         }
     }
+    pub fn publish_on_worker<'p>(
+        &'p self,
+        worker: &FtpPublicationWorkerRepository,
+        directory: &File,
+        control: &FtpTransferControl,
+    ) -> Result<PublishedFtpCompletion<'p>, CoreError> {
+        let failure = RefCell::new(None);
+        let result = ftp::publish_completion_with_guard(
+            directory,
+            &self.plan,
+            self.completion
+                .request(&self.attempt.generation, &self.authorization),
+            control,
+            || {
+                CompletionGuard::capture(
+                    worker.guard_ftp_publication(&self.task, &self.attempt),
+                    &failure,
+                )
+            },
+        );
+        if let Some(error) = failure.into_inner() {
+            return Err(error.into());
+        }
+        Ok(PublishedFtpCompletion {
+            prepared: self,
+            evidence: result.map_err(engine_error)?,
+        })
+    }
+
     pub fn reconcile_on_worker<'p>(
         &'p self,
         worker: &FtpPublicationWorkerRepository,
