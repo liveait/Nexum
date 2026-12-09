@@ -809,10 +809,18 @@ impl SqliteRepository {
             let mut downloading = queued.clone();
             downloading.state = nexum_task::TaskState::Downloading;
             downloading.last_error = None;
+            // A live progress sample can survive a crash ahead of the synced prefix.
+            downloading.progress = claimed
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| {
+                    nexum_domain::Progress::new(checkpoint.trusted_bytes, checkpoint.total_bytes)
+                })
+                .unwrap_or_default();
             if transaction
                 .execute(
-                    "UPDATE tasks SET state='downloading',last_error=NULL WHERE id=?1",
-                    [queued.id.as_str()],
+                    "UPDATE tasks SET state='downloading',last_error=NULL,downloaded_bytes=?2,total_bytes=?3,speed_bytes_per_second=0,eta_seconds=NULL WHERE id=?1",
+                    params![queued.id.as_str(), downloading.progress.downloaded_bytes, downloading.progress.total_bytes],
                 )
                 .map_err(origin::database_error)?
                 != 1

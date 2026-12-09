@@ -308,17 +308,15 @@ impl Core<SqliteRepository> {
             .and_then(FtpResumeAttempt::proof)
             .map(FtpPrefixProof::progress)
             .unwrap_or_default();
-        if current.progress.downloaded_bytes != progress.downloaded_bytes
-            || current.progress.total_bytes != progress.total_bytes
-        {
-            return Err(invalid());
-        }
         let mut scheduler = self.scheduler.clone();
         let mut tasks = self.tasks.clone();
         if !scheduler.claim_queued(&mut tasks, &id)? {
             return Ok(None);
         }
         tasks.set_error(&id, None)?;
+        if current.progress != progress {
+            tasks.update_progress(&id, progress)?;
+        }
         let stored = self.repository.claim_queued_ftp_staging(
             &current.clone().into(),
             origin,

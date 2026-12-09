@@ -1596,3 +1596,66 @@ fn queued_locator_claim_and_failed_worker_settlement_commit_only_at_the_current_
         TaskState::Failed
     );
 }
+
+#[test]
+fn queued_restart_claim_rolls_back_live_progress_to_its_held_proof() {
+    use nexum_scheduler::Priority;
+    let fixture = Fixture::new();
+    let mut writer = core(fixture.db());
+    let origin = create(&mut writer);
+    let id = TaskId::from(origin.task_id.clone());
+    let dir = File::open(&fixture.0).unwrap();
+    let token = FtpStagingReservation::new(
+        &writer.ftp_binding_for_origin(&origin).unwrap(),
+        &dir,
+        "partial",
+    )
+    .unwrap();
+    writer.queue_task(&id, Priority::NORMAL).unwrap();
+    let attempt = writer
+        .claim_queued_ftp_staging(&origin, None, &token)
+        .unwrap()
+        .unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(fixture.0.join("partial"))
+        .unwrap();
+    let proof = ftp::checkpoint(
+        FtpCheckpointRequest {
+            binding: attempt.binding(),
+            attempt_generation: attempt.generation(),
+            trusted_bytes: 0,
+            total_bytes: None,
+        },
+        &mut file,
+        &dir,
+        &FtpTransferControl::default(),
+    )
+    .unwrap();
+    writer.save_ftp_checkpoint(&attempt, &proof).unwrap();
+    file.write_all(b"first").unwrap();
+    drop(writer);
+    let db = rusqlite::Connection::open(fixture.db()).unwrap();
+    db.execute(
+        "UPDATE tasks SET downloaded_bytes=5,total_bytes=8 WHERE id='ftp'",
+        [],
+    )
+    .unwrap();
+    let mut restarted = core(fixture.db());
+    let recovered = restarted.recover_server_publications(|_| false).unwrap();
+    let previous = recovered.prefix_candidates.first().unwrap().attempt();
+    let claim = restarted
+        .claim_queued_ftp_staging(&origin, Some(previous), &token)
+        .unwrap()
+        .unwrap();
+    assert_ne!(claim.generation(), previous.generation());
+    assert_eq!(claim.proof().unwrap().progress(), proof.progress());
+    assert_eq!(restarted.tasks.get(&id).unwrap().progress, proof.progress());
+    assert_eq!(
+        restarted.repository.get(&id).unwrap().unwrap().progress,
+        proof.progress()
+    );
+    assert_eq!(file.metadata().unwrap().len(), 5);
+}
