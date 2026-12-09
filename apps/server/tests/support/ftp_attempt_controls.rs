@@ -118,9 +118,10 @@ fn ftp_worker_pauses_joined_retr_and_resumes_only_the_durable_prefix() {
         assert!(!dest.exists());
         assert_eq!(server.call("task.resume", id.clone()), true);
         server.wait_for_state("p", "Completed");
-        let complete = repo.ftp_attempt(&typed).unwrap().unwrap();
+        let observations = repo.observe_ftp_publications().unwrap();
+        let complete = observations[0].active_attempt().unwrap().unwrap();
         assert_ne!(complete.generation, attempt.generation);
-        assert_eq!(complete.completion.unwrap().trusted_bytes, 8);
+        assert_eq!(complete.completion.as_ref().unwrap().trusted_bytes, 8);
         assert_eq!(fs::read(&dest).unwrap(), b"firstend");
         producer.join().unwrap();
         server.stop();
