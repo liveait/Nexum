@@ -11,8 +11,9 @@ pub use completion::{
     verify_completion_with_guard,
 };
 pub use resume::{
-    FtpCheckpointRequest, FtpCredentialBinding, FtpPathMode, FtpPrefixProof, FtpResumeBinding,
-    FtpResumeRequest, checkpoint, repair_uncommitted_tail, resume,
+    FtpCheckpointRequest, FtpCredentialBinding, FtpPathMode, FtpPrefixProof, FtpReservedProtection,
+    FtpResumeBinding, FtpResumeRequest, FtpStagingProtection, FtpStagingReservation, checkpoint,
+    repair_uncommitted_tail, resume,
 };
 
 use std::fmt;

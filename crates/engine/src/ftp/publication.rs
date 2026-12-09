@@ -89,6 +89,10 @@ impl FtpPublicationProtection {
 pub struct FtpNamespaceIdentity(FileIdentity);
 
 impl FtpNamespaceIdentity {
+    pub(in crate::ftp) fn from_file_identity(identity: &FileIdentity) -> Self {
+        Self(identity.clone())
+    }
+
     pub fn of_directory(directory: &File) -> std::result::Result<Self, EngineError> {
         platform::directory_identity(directory)
     }

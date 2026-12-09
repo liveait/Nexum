@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FtpCredentials, FtpReceiveError, FtpTransferControl, begin, local_io, transfer, valid_arg,
+    FtpCredentials, FtpNamespaceIdentity, FtpReceiveError, FtpTransferControl, begin, local_io,
+    transfer, valid_arg,
 };
 use crate::file_identity::{FileIdentity, identity};
 
 const MAX_PROOF_BYTES: usize = 64 * 1024;
 const FORMAT: &str = "ftp-held-prefix/v1";
+const RESERVATION_FORMAT: &str = "ftp-staging-reservation/v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +61,80 @@ pub struct FtpResumeRequest<'a> {
     pub proof: &'a FtpPrefixProof,
 }
 
+/// Bounded binding between a staging name and its held parent identity.
+/// It does not establish that the name is absent or create an entry.
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FtpStagingReservation {
+    format: String,
+    binding: FtpResumeBinding,
+    parent_identity: FileIdentity,
+    staging_leaf: String,
+}
+
+impl FtpStagingReservation {
+    pub fn new(
+        binding: &FtpResumeBinding,
+        parent: &File,
+        staging_leaf: &str,
+    ) -> Result<Self, FtpReceiveError> {
+        validate_binding(binding)?;
+        if !valid_staging_leaf(staging_leaf) {
+            return Err(FtpReceiveError::InvalidRequest);
+        }
+        let reservation = Self {
+            format: RESERVATION_FORMAT.into(),
+            binding: binding.clone(),
+            parent_identity: held_identity(parent, true)?,
+            staging_leaf: staging_leaf.into(),
+        };
+        reservation.validate()?;
+        Ok(reservation)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, FtpReceiveError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| FtpReceiveError::InvalidProof)?;
+        if bytes.len() > MAX_PROOF_BYTES {
+            return Err(FtpReceiveError::InvalidProof);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, FtpReceiveError> {
+        if bytes.len() > MAX_PROOF_BYTES {
+            return Err(FtpReceiveError::InvalidProof);
+        }
+        let reservation: Self =
+            serde_json::from_slice(bytes).map_err(|_| FtpReceiveError::InvalidProof)?;
+        reservation.validate()?;
+        Ok(reservation)
+    }
+
+    pub fn reserved_protection(
+        &self,
+        binding: &FtpResumeBinding,
+    ) -> Result<FtpReservedProtection, FtpReceiveError> {
+        self.validate()?;
+        validate_binding(binding)?;
+        if &self.binding != binding {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        Ok(FtpReservedProtection {
+            parent: FtpNamespaceIdentity::from_file_identity(&self.parent_identity),
+            staging_leaf: self.staging_leaf.clone(),
+        })
+    }
+
+    fn validate(&self) -> Result<(), FtpReceiveError> {
+        validate_binding(&self.binding)?;
+        if self.format != RESERVATION_FORMAT || !valid_staging_leaf(&self.staging_leaf) {
+            return Err(FtpReceiveError::InvalidProof);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FtpPrefixProof {
@@ -83,6 +159,33 @@ impl FtpPrefixProof {
 
     pub fn progress(&self) -> Progress {
         Progress::new(self.trusted_bytes, self.total_bytes)
+    }
+
+    /// Projects only namespace protection for a staging entry. The caller must
+    /// first CAS the current owner generation during recovery. That generation
+    /// must differ from the generation that produced this proof.
+    pub fn staging_protection(
+        &self,
+        reservation: &FtpStagingReservation,
+        binding: &FtpResumeBinding,
+        owner_generation: &str,
+    ) -> Result<FtpStagingProtection, FtpReceiveError> {
+        self.validate()?;
+        reservation.validate()?;
+        validate_binding(binding)?;
+        if &self.binding != binding
+            || &reservation.binding != binding
+            || self.parent_identity != reservation.parent_identity
+            || !valid_arg(owner_generation, 256, false)
+            || owner_generation == self.attempt_generation
+        {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        Ok(FtpStagingProtection {
+            parent: FtpNamespaceIdentity::from_file_identity(&self.parent_identity),
+            file: FtpNamespaceIdentity::from_file_identity(&self.partial_identity),
+            staging_leaf: reservation.staging_leaf.clone(),
+        })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, FtpReceiveError> {
@@ -116,6 +219,49 @@ impl FtpPrefixProof {
         }
         Ok(())
     }
+}
+
+/// Read-only name and parent protection for a reserved staging entry.
+#[derive(Debug, Eq, PartialEq)]
+pub struct FtpReservedProtection {
+    parent: FtpNamespaceIdentity,
+    staging_leaf: String,
+}
+
+impl FtpReservedProtection {
+    pub fn parent_identity(&self) -> &FtpNamespaceIdentity {
+        &self.parent
+    }
+
+    pub fn staging_leaf(&self) -> &str {
+        &self.staging_leaf
+    }
+}
+
+/// Read-only protection for one proof-bound staging namespace entry.
+#[derive(Debug, Eq, PartialEq)]
+pub struct FtpStagingProtection {
+    parent: FtpNamespaceIdentity,
+    file: FtpNamespaceIdentity,
+    staging_leaf: String,
+}
+
+impl FtpStagingProtection {
+    pub fn parent_identity(&self) -> &FtpNamespaceIdentity {
+        &self.parent
+    }
+
+    pub fn file_identity(&self) -> &FtpNamespaceIdentity {
+        &self.file
+    }
+
+    pub fn staging_leaf(&self) -> &str {
+        &self.staging_leaf
+    }
+}
+
+fn valid_staging_leaf(value: &str) -> bool {
+    valid_arg(value, 255, false) && !matches!(value, "." | "..") && !value.contains(['/', '\\'])
 }
 
 pub(super) fn validate_binding(binding: &FtpResumeBinding) -> Result<(), FtpReceiveError> {
@@ -172,6 +318,237 @@ fn minimum_length(file: &File, trusted: u64) -> Result<u64, FtpReceiveError> {
         return Err(FtpReceiveError::LocalPrefixMismatch);
     }
     Ok(length)
+}
+
+#[cfg(test)]
+mod staging_protection_tests {
+    use super::*;
+    use crate::ftp::FtpNamespaceIdentity;
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        file_path: std::path::PathBuf,
+        directory: File,
+        file: File,
+        binding: FtpResumeBinding,
+        proof: FtpPrefixProof,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "nexum-ftp-prefix-protection-{}-{}",
+                std::process::id(),
+                crate::NEXT_TEMP_DOWNLOAD.fetch_add(1, Ordering::Relaxed)
+            ));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&root)
+                    .unwrap();
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir(&root).unwrap();
+            let directory = File::open(&root).unwrap();
+            let file_path = root.join("staging");
+            let mut file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&file_path)
+                .unwrap();
+            file.write_all(b"prefix").unwrap();
+            let binding = FtpResumeBinding {
+                server_instance_id: "server".into(),
+                task_id: "task".into(),
+                operation_id: "operation".into(),
+                source_origin: "ftp://localhost:21".into(),
+                command_path: "file.bin".into(),
+                path_mode: FtpPathMode::LoginRelative,
+                destination: root.join("destination").to_string_lossy().into_owned(),
+                credential: None,
+            };
+            let proof = checkpoint(
+                FtpCheckpointRequest {
+                    binding: &binding,
+                    attempt_generation: "producer-generation",
+                    trusted_bytes: 6,
+                    total_bytes: Some(10),
+                },
+                &mut file,
+                &directory,
+                &FtpTransferControl::default(),
+            )
+            .unwrap();
+            Self {
+                root,
+                file_path,
+                directory,
+                file,
+                binding,
+                proof,
+            }
+        }
+
+        fn reservation(&self, leaf: &str) -> Result<FtpStagingReservation, FtpReceiveError> {
+            FtpStagingReservation::new(&self.binding, &self.directory, leaf)
+        }
+
+        fn protection(
+            &self,
+            reservation: &FtpStagingReservation,
+            binding: &FtpResumeBinding,
+            owner: &str,
+        ) -> Result<FtpStagingProtection, FtpReceiveError> {
+            self.proof.staging_protection(reservation, binding, owner)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn reserved_token_roundtrips_and_projects_only_parent_and_name_protection() {
+        let fixture = Fixture::new();
+        let token = fixture.reservation("uncreated-staging").unwrap();
+        let encoded = token.encode().unwrap();
+        let decoded = FtpStagingReservation::decode(&encoded).unwrap();
+        let protection = decoded.reserved_protection(&fixture.binding).unwrap();
+
+        assert!(!fixture.root.join("uncreated-staging").exists());
+        assert_eq!(protection.staging_leaf(), "uncreated-staging");
+        assert_eq!(
+            protection.parent_identity(),
+            &FtpNamespaceIdentity::of_directory(&fixture.directory).unwrap()
+        );
+        let _: &FtpNamespaceIdentity = protection.parent_identity();
+        let _: &str = protection.staging_leaf();
+        assert_eq!(token.encode().unwrap(), decoded.encode().unwrap());
+    }
+
+    #[test]
+    fn reserved_projection_rejects_a_binding_mismatch() {
+        let fixture = Fixture::new();
+        let token = fixture.reservation("uncreated-staging").unwrap();
+        let mut binding = fixture.binding.clone();
+        binding.operation_id.push_str("-other");
+
+        assert_eq!(
+            token.reserved_protection(&binding).err(),
+            Some(FtpReceiveError::ResumeBindingMismatch)
+        );
+    }
+
+    #[test]
+    fn held_projection_requires_the_matching_reservation_and_projects_file_identity() {
+        let fixture = Fixture::new();
+        let token = fixture.reservation("staging").unwrap();
+        let protection = fixture
+            .protection(&token, &fixture.binding, "current-owner-generation")
+            .unwrap();
+
+        assert_eq!(protection.staging_leaf(), "staging");
+        assert_eq!(
+            protection.parent_identity(),
+            &FtpNamespaceIdentity::of_directory(&fixture.directory).unwrap()
+        );
+        assert_eq!(
+            protection.file_identity(),
+            FtpNamespaceIdentity::of_entry(&fixture.file_path)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+        );
+        let _: &FtpNamespaceIdentity = protection.parent_identity();
+        let _: &FtpNamespaceIdentity = protection.file_identity();
+        let _: &str = protection.staging_leaf();
+        assert_eq!(fixture.file.metadata().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn staging_protection_rejects_a_binding_mismatch() {
+        let fixture = Fixture::new();
+        let token = fixture.reservation("staging").unwrap();
+        let mut binding = fixture.binding.clone();
+        binding.operation_id.push_str("-other");
+
+        assert_eq!(
+            fixture.protection(&token, &binding, "current-owner-generation"),
+            Err(FtpReceiveError::ResumeBindingMismatch)
+        );
+    }
+
+    #[test]
+    fn held_projection_rejects_a_reservation_from_another_parent() {
+        let fixture = Fixture::new();
+        let other_parent = fixture.root.join("other-parent");
+        std::fs::create_dir(&other_parent).unwrap();
+        let other_directory = File::open(other_parent).unwrap();
+        let token =
+            FtpStagingReservation::new(&fixture.binding, &other_directory, "staging").unwrap();
+
+        assert_eq!(
+            fixture.protection(&token, &fixture.binding, "current-owner-generation"),
+            Err(FtpReceiveError::ResumeBindingMismatch)
+        );
+        drop(other_directory);
+    }
+
+    #[test]
+    fn staging_protection_rejects_owner_equal_to_proof_producer_generation() {
+        let fixture = Fixture::new();
+        let token = fixture.reservation("staging").unwrap();
+
+        assert_eq!(
+            fixture.protection(&token, &fixture.binding, "producer-generation"),
+            Err(FtpReceiveError::ResumeBindingMismatch)
+        );
+    }
+
+    #[test]
+    fn staging_protection_rejects_invalid_leaf_names() {
+        let fixture = Fixture::new();
+
+        for leaf in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(
+                matches!(
+                    fixture.reservation(leaf),
+                    Err(FtpReceiveError::InvalidRequest)
+                ),
+                "accepted invalid staging reservation leaf {leaf:?}"
+            );
+        }
+        assert!(matches!(
+            fixture.reservation(&"x".repeat(256)),
+            Err(FtpReceiveError::InvalidRequest)
+        ));
+    }
+
+    #[test]
+    fn staging_reservation_decode_rejects_invalid_leaf_names() {
+        let fixture = Fixture::new();
+        let token = fixture.reservation("staging").unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&token.encode().unwrap()).unwrap();
+
+        for leaf in ["", ".", "..", "a/b", "a\\b"] {
+            value["staging_leaf"] = leaf.into();
+            assert!(
+                matches!(
+                    FtpStagingReservation::decode(&serde_json::to_vec(&value).unwrap()),
+                    Err(FtpReceiveError::InvalidProof)
+                ),
+                "decoded invalid staging reservation leaf {leaf:?}"
+            );
+        }
+    }
 }
 
 fn verify_request(request: &FtpResumeRequest<'_>) -> Result<(), FtpReceiveError> {
