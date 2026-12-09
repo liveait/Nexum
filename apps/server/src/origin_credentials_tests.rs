@@ -6,6 +6,7 @@ struct MemoryProvider {
     put_error: Mutex<Option<ProviderError>>,
     existing_on_put: Mutex<Option<OriginSecret>>,
     get_error: Mutex<Option<ProviderError>>,
+    get_gate: Mutex<Option<Arc<Gate>>>,
     remove_error: Mutex<Option<ProviderError>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
@@ -49,6 +50,18 @@ impl CredentialProvider for MemoryProvider {
         Ok(())
     }
     fn get(&self, reference: &CredentialRef, owner: &str) -> Result<OriginSecret, ProviderError> {
+        if let Some(gate) = self.get_gate.lock().unwrap().clone() {
+            let mut state = gate.state.lock().unwrap();
+            state.0 = true;
+            gate.signal.notify_all();
+            let (state, _) = gate
+                .signal
+                .wait_timeout_while(state, Duration::from_secs(20), |s| !s.1)
+                .unwrap();
+            if !state.1 {
+                return Err(ProviderError::Unavailable);
+            }
+        }
         if let Some(error) = *self.get_error.lock().unwrap() {
             return Err(error);
         }
@@ -863,3 +876,97 @@ fn ftp_worker_retains_queued_owner_when_its_durable_origin_disappears() {
 #[cfg(target_os = "macos")]
 #[path = "ftp_credential_transport_tests.rs"]
 mod transport;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_worker_remove_timeout_keeps_slot_and_parent_until_blocked_provider_exits() {
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = Fixture::new();
+    let output = fixture.root.with_file_name(random_id().unwrap());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&output)
+        .unwrap();
+    let output = output.canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fixture
+        .state
+        .lock_state()
+        .core
+        .engines
+        .register(Box::new(crate::ftp_attempt::Adapter));
+    let rpc = |method: &str, id: &str| {
+        dispatch_server_request(
+            &fixture.state,
+            &RpcRequest::new(1, method, Some(json!({"id":id}))),
+        )
+        .unwrap()
+    };
+    for id in ["blocked-read", "next"] {
+        let mut input = fixture.input(id);
+        input["destination"] = json!(output.join(id));
+        input["source"]["source_url"] = json!(format!(
+            "ftp://{}/pub/a.bin",
+            listener.local_addr().unwrap()
+        ));
+        fixture
+            .origins()
+            .create(&fixture.state, &input, true)
+            .unwrap();
+    }
+    let gate = Arc::new(Gate::default());
+    *fixture.provider.get_gate.lock().unwrap() = Some(gate.clone());
+    assert!(rpc("task.queue", "blocked-read").is_success());
+    {
+        let state = gate.state.lock().unwrap();
+        let (state, _) = gate
+            .signal
+            .wait_timeout_while(state, Duration::from_secs(3), |s| !s.0)
+            .unwrap();
+        assert!(state.0);
+    }
+    let remove = rpc("task.remove", "blocked-read");
+    assert!(remove.error.unwrap().message.contains("join timed out"));
+    let id: TaskId = "blocked-read".into();
+    {
+        let s = fixture.state.lock_state();
+        assert!(s.ftp.removing(&id));
+        assert_eq!(s.core.tasks.get(&id).unwrap().state, TaskState::Downloading);
+        assert_eq!(
+            s.core.repository.get(&id).unwrap().unwrap().state,
+            TaskState::Downloading
+        );
+        assert_eq!(s.core.scheduler.active_len(), 1);
+    }
+    assert!(rpc("task.queue", "next").error.is_some());
+    let partial = std::fs::read_dir(&output).unwrap().next().unwrap().unwrap();
+    assert_eq!(partial.metadata().unwrap().len(), 0);
+    {
+        let mut state = gate.state.lock().unwrap();
+        state.1 = true;
+        gate.signal.notify_all();
+    }
+    assert!(rpc("task.remove", "blocked-read").is_success());
+    assert_eq!(fixture.state.lock_state().core.scheduler.active_len(), 0);
+    assert!(
+        fixture
+            .state
+            .lock_state()
+            .core
+            .repository
+            .get(&id)
+            .unwrap()
+            .is_none()
+    );
+    *fixture.provider.get_error.lock().unwrap() = Some(ProviderError::Missing);
+    assert!(rpc("task.queue", "next").is_success());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rpc("task.get", "next").result.unwrap()["state"] != "Failed" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+    assert!(rpc("task.remove", "next").is_success());
+    std::fs::remove_dir_all(output).unwrap();
+}
