@@ -79,6 +79,7 @@ fn actual_cli_reads_anonymous_stdin_and_sends_only_typed_method_after_capabiliti
         methods
     });
     let output = run(&input(json!({"kind":"anonymous"})).to_string(), &address);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("unencrypted"));
     let methods = worker.join().unwrap();
     assert!(
         output.status.success(),
@@ -93,6 +94,37 @@ fn actual_cli_reads_anonymous_stdin_and_sends_only_typed_method_after_capabiliti
             "task.create_transfer"
         ]
     );
+}
+
+#[test]
+fn actual_cli_warns_before_connecting_for_both_plain_ftp_password_inputs() {
+    let explicit =
+        input(json!({"kind":"password","username":"USER_SENTINEL","password":"PASSWORD_SENTINEL"}));
+    let mut embedded = explicit.clone();
+    embedded["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("authentication");
+    embedded["source"]["source_url"] =
+        json!("ftp://USER_SENTINEL:PASSWORD_SENTINEL@example.com/PRIVATE_PATH");
+
+    for request in [explicit, embedded] {
+        // A closed TLS endpoint lets us observe the warning even before a
+        // Server can receive the request or any credential.
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let output = run(&request.to_string(), &format!("tls://{address}"));
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("FTP origin") && stderr.contains("unencrypted"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("SENTINEL") && !stderr.contains("PRIVATE_PATH"));
+        assert!(output.stdout.is_empty());
+    }
 }
 #[test]
 fn actual_cli_rejects_plaintext_password_and_malformed_stdin_with_static_errors() {

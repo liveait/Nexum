@@ -475,13 +475,19 @@ fn main() {
             let input = transfer_stdin(&mut std::io::stdin().lock()).and_then(|value| {
                 let parsed = nexum_protocol::transfer::CreateTransferRequest::parse(&value)
                     .map_err(|error| error.message)?;
-                if parsed.secret.is_some()
-                    && !matches!(
+                if parsed.secret.is_some() {
+                    if !matches!(
                         parse_transport_address(&address)?,
                         TransportAddress::Tls { .. }
                     )
-                {
-                    return Err("password credentials require verified TLS".into());
+                    {
+                        return Err("password credentials require verified TLS".into());
+                    }
+                    if parsed.origin.security == "plain" {
+                        eprintln!(
+                            "warning: When this task downloads, Nexum Server sends the username and password to the FTP origin unencrypted."
+                        );
+                    }
                 }
                 Ok(value)
             });
