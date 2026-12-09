@@ -19,7 +19,12 @@ impl Launch {
                 let state = shared.clone();
                 let worker = std::thread::Builder::new()
                     .name("ftp-attempt".into())
-                    .spawn(move || self.run(&state));
+                    .spawn(move || {
+                        let outcome = self.run(&state);
+                        #[cfg(test)]
+                        ftp_recovery::hook(&state, "before-network-owner-exit");
+                        outcome
+                    });
                 let outcome = worker
                     .ok()
                     .and_then(|handle| handle.join().ok())
@@ -458,8 +463,16 @@ fn settle(owner: &Owner, state: &Arc<Mutex<ServerState>>, outcome: Settlement) {
     {
         let mut s = state.lock_state();
         let id = TaskId::from(owner.origin.task_id.clone());
-        if matches!(outcome, Settlement::Paused | Settlement::Failed) && !s.ftp.removing(&id) {
-            s.namespace.deactivate_staging(&owner.origin.operation_id);
+        if !s.ftp.removing(&id) {
+            match outcome {
+                Settlement::Completed => s
+                    .namespace
+                    .remove_staging_protections(&owner.origin.operation_id),
+                Settlement::Paused | Settlement::Failed => {
+                    s.namespace.deactivate_staging(&owner.origin.operation_id)
+                }
+                Settlement::Removing | Settlement::Unresolved => {}
+            }
         }
         let mut joined = owner.joined.0.lock().unwrap();
         *joined = Some(outcome);

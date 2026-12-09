@@ -550,11 +550,9 @@ impl DownloadNamespace {
         &mut self,
         published: &PublishedFtpCompletion<'_>,
     ) -> Result<(), NamespaceConflict> {
-        let operation_id = &published.binding().operation_id;
         Arc::make_mut(&mut self.catalog)
             .install_published(published)
             .map_err(|_| unavailable("invalid FTP publication protections"))?;
-        self.remove_staging_protections(operation_id);
         self.bump_version();
         Ok(())
     }

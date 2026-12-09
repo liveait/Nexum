@@ -61,3 +61,36 @@ fn ftp_failed_publication_keeps_orphan_alias_protected_after_typed_remove() {
     assert_eq!(fs::read(&alias).unwrap(), b"firstend");
     assert_eq!(fs::read(destination).unwrap(), b"foreign bytes");
 }
+
+#[test]
+fn completed_ftp_holds_the_shared_directory_until_its_network_owner_exits() {
+    let (root, state) = network_fixture();
+    let (first, original) = ftp_producer::ftp_server::origin(false);
+    let (next, successor) = ftp_producer::ftp_server::origin(false);
+    for (id, address) in [("ftp", first), ("next", next)] {
+        let dest = root.0.join("downloads").join(id);
+        let input = json!({"version":1,"id":id,"destination":dest,"source":{"kind":"ftp","security":"plain","source_url":format!("ftp://{address}/pub/a.bin"),"authentication":{"kind":"anonymous"}}});
+        assert!(request(&state, "task.create_transfer", input).is_success());
+    }
+    let (committed, finish) = block(&state, "before-network-owner-exit");
+    assert!(rpc(&state, "task.queue").is_success());
+    committed.recv_timeout(WAIT).unwrap();
+    assert_eq!(view(&state), TaskState::Completed);
+    let admission = request(&state, "task.queue", json!({"id":"next"}));
+    state.lock_state().ftp.hook = None;
+    finish.send(()).unwrap();
+    assert!(admission.error.is_some());
+    wait(|| request(&state, "task.queue", json!({"id":"next"})).is_success());
+    wait(|| {
+        request(&state, "task.get", json!({"id":"next"}))
+            .result
+            .unwrap()["state"]
+            == "Completed"
+    });
+    original.join().unwrap();
+    successor.join().unwrap();
+    assert_eq!(
+        fs::read(root.0.join("downloads/next")).unwrap(),
+        b"firstend"
+    );
+}
