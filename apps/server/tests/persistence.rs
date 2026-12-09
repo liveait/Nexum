@@ -2,6 +2,10 @@
 #[path = "support/ftp_producer.rs"]
 mod ftp_producer;
 
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_stream.rs"]
+mod ftp_stream;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nexum_core::nexum_domain::TaskId;
 use nexum_core::nexum_domain::{Destination, DownloadSource, Progress};
@@ -4822,17 +4826,7 @@ fn check_receipt_lookup_retry(restart_while_denied: bool) {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() {
-    let _guard = server_test_guard();
-    let dir = TestDir::new();
-    let destination = dir
-        .root
-        .join("downloads")
-        .canonicalize()
-        .unwrap()
-        .join("result");
-    let mut server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+fn preview_cli_binary() -> String {
     let built = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -4849,7 +4843,7 @@ fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() 
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let cli = String::from_utf8(built.stdout)
+    String::from_utf8(built.stdout)
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -4857,33 +4851,63 @@ fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() 
         .unwrap()["executable"]
         .as_str()
         .unwrap()
-        .to_owned();
+        .to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn run_ftp_cli(
+    cli: &str,
+    server: &ServerProcess,
+    config: &Path,
+    args: &[&str],
+    input: Option<&Value>,
+) {
+    let mut command = Command::new(cli);
+    command
+        .arg("--server")
+        .arg(format!("127.0.0.1:{}", server.port))
+        .args(args)
+        .env("XDG_CONFIG_HOME", config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(input) = input {
+        writeln!(child.stdin.take().unwrap(), "{input}").unwrap()
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let destination = dir
+        .root
+        .join("downloads")
+        .canonicalize()
+        .unwrap()
+        .join("result");
+    let mut server = ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+    let cli = preview_cli_binary();
     let mut events = server.subscribe_events();
     let (endpoint, origin) = ftp_producer::ftp_server::origin(false);
     let input = json!({"version":1,"id":"network","destination":destination,"source":{"kind":"ftp","security":"plain","source_url":format!("ftp://{endpoint}/pub/a.bin"),"authentication":{"kind":"anonymous"}}});
-    let invoke = |args: &[&str], input: Option<&Value>| {
-        let mut command = Command::new(&cli);
-        command
-            .arg("--server")
-            .arg(format!("127.0.0.1:{}", server.port))
-            .args(args)
-            .env("XDG_CONFIG_HOME", dir.root.join("config"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        if let Some(input) = input {
-            writeln!(child.stdin.take().unwrap(), "{input}").unwrap()
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    invoke(&["task", "create-transfer"], Some(&input));
-    invoke(&["task", "queue", "network"], None);
+    let config = dir.root.join("config");
+    run_ftp_cli(
+        &cli,
+        &server,
+        &config,
+        &["task", "create-transfer"],
+        Some(&input),
+    );
+    run_ftp_cli(&cli, &server, &config, &["task", "queue", "network"], None);
     server.wait_for_state("network", "Completed");
     origin.join().unwrap();
     ftp_recovery::check_digest(&destination, |command| command.spawn().unwrap());

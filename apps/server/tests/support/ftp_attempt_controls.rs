@@ -1,55 +1,10 @@
 use super::*;
 
 fn serve(listener: &TcpListener, gate: Option<mpsc::Sender<()>>) {
-    let until = Instant::now() + Duration::from_secs(5);
-    let stream = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
-                thread::sleep(Duration::from_millis(5))
-            }
-            other => panic!("origin accept: {other:?}"),
-        }
-    };
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut input = BufReader::new(stream);
-    fn exchange(input: &mut BufReader<TcpStream>, expected: &str, response: &str) {
-        let mut line = String::new();
-        input.read_line(&mut line).unwrap();
-        assert_eq!(line.trim_end(), expected);
-        input.get_mut().write_all(response.as_bytes()).unwrap();
-    }
-    input.get_mut().write_all(b"220 Ready\r\n").unwrap();
-    exchange(&mut input, "USER anonymous", "230 OK\r\n");
-    exchange(&mut input, "TYPE I", "200 OK\r\n");
-    exchange(&mut input, "SIZE pub/a.bin", "213 8\r\n");
-    let data = TcpListener::bind("127.0.0.1:0").unwrap();
-    exchange(
-        &mut input,
-        "EPSV",
-        &format!(
-            "229 Passive (|||{}|)\r\n",
-            data.local_addr().unwrap().port()
-        ),
-    );
-    exchange(&mut input, "RETR pub/a.bin", "150 OK\r\n");
-    let mut socket = data.accept().unwrap().0;
     if let Some(gate) = gate {
-        socket.write_all(b"first").unwrap();
-        gate.send(()).unwrap();
-        assert_eq!(
-            input.read(&mut [0]).unwrap(),
-            0,
-            "pause must close the original control connection"
-        );
+        ftp_stream::stalled_retr(listener, b"first", gate);
     } else {
-        socket.write_all(b"firstend").unwrap();
-        drop(socket);
-        input.get_mut().write_all(b"226 Complete\r\n").unwrap();
-        exchange(&mut input, "SIZE pub/a.bin", "213 8\r\n");
+        ftp_stream::completed_retr(listener);
     }
 }
 
@@ -75,18 +30,7 @@ fn ftp_worker_pauses_joined_retr_and_resumes_only_the_durable_prefix() {
         let id = Some(json!({"id":"p"}));
         server.call("task.queue", id.clone());
         first.recv_timeout(Duration::from_secs(5)).unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        let staging = loop {
-            if let Some(entry) = fs::read_dir(&downloads)
-                .unwrap()
-                .map(Result::unwrap)
-                .find(|entry| entry.metadata().unwrap().len() == 5)
-            {
-                break entry.path();
-            }
-            assert!(Instant::now() < until);
-            thread::sleep(Duration::from_millis(5));
-        };
+        let staging = ftp_stream::staging_with_len(&downloads, 5);
         let database = dir.path().join("nexum.sqlite");
         let db = rusqlite::Connection::open(&database).unwrap();
         if rollback {
@@ -208,4 +152,112 @@ fn ftp_transient_origin_failure_stops_after_one_retry_per_owner() {
     assert_eq!(counter.load(Ordering::Relaxed), 2);
     assert!(!dest.exists());
     server.stop();
+}
+
+#[test]
+fn ftp_preview_cli_recovers_a_killed_retr_from_the_verified_checkpoint() {
+    use std::os::unix::{fs::MetadataExt, process::ExitStatusExt};
+
+    let _guard = server_test_guard();
+    let cli = preview_cli_binary();
+    for changed_prefix in [false, true] {
+        let dir = TestDir::new();
+        let downloads = dir.root.join("downloads").canonicalize().unwrap();
+        let dest = downloads.join("final");
+        let config = dir.root.join("config");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, receiving) = mpsc::channel();
+        let first_connections = listener.try_clone().unwrap();
+        let before_crash = thread::spawn(move || {
+            ftp_stream::stalled_retr(&first_connections, b"first", sent.clone());
+            ftp_stream::stalled_retr(&first_connections, b"firstXX", sent);
+        });
+        let mut server =
+            ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+        let input = json!({"version":1,"id":"restart","destination":dest,"source":{
+            "kind":"ftp","security":"plain","source_url":format!("ftp://{address}/pub/a.bin"),"authentication":{"kind":"anonymous"}
+        }});
+        run_ftp_cli(
+            &cli,
+            &server,
+            &config,
+            &["task", "create-transfer"],
+            Some(&input),
+        );
+        run_ftp_cli(&cli, &server, &config, &["task", "queue", "restart"], None);
+        receiving.recv_timeout(Duration::from_secs(5)).unwrap();
+        let staging = ftp_stream::staging_with_len(&downloads, 5);
+        let inode = fs::metadata(&staging).unwrap().ino();
+        run_ftp_cli(&cli, &server, &config, &["task", "pause", "restart"], None);
+        let database = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+        let id = TaskId::from("restart");
+        let origin = database.active_origin(&id).unwrap().unwrap();
+        let paused = database.ftp_attempt(&origin).unwrap().unwrap();
+        assert_eq!(paused.checkpoint.as_ref().unwrap().trusted_bytes, 5);
+        run_ftp_cli(&cli, &server, &config, &["task", "resume", "restart"], None);
+        receiving.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ftp_stream::staging_with_len(&downloads, 7), staging);
+        assert_eq!(fs::read(&staging).unwrap(), b"firstXX");
+        server.child.kill().unwrap();
+        assert_eq!(server.child.wait().unwrap().signal(), Some(9));
+        before_crash.join().unwrap();
+        assert_eq!(
+            database.get(&id).unwrap().unwrap().state,
+            TaskState::Downloading
+        );
+        let interrupted = database.ftp_attempt(&origin).unwrap().unwrap();
+        assert_eq!(interrupted.checkpoint, paused.checkpoint);
+        assert!(!dest.exists());
+
+        let response: &[u8] = if changed_prefix {
+            b"wrongend"
+        } else {
+            b"firstend"
+        };
+        let original_staging = staging.clone();
+        let after_crash = thread::spawn(move || {
+            ftp_stream::retr(&listener, |data| {
+                assert_eq!(fs::metadata(&original_staging).unwrap().ino(), inode);
+                assert_eq!(
+                    fs::read(original_staging).unwrap(),
+                    b"first",
+                    "the uncommitted tail must be removed before RETR"
+                );
+                data.write_all(response).unwrap();
+                if changed_prefix {
+                    ftp_stream::RetrEnd::Disconnected
+                } else {
+                    ftp_stream::RetrEnd::Completed
+                }
+            });
+        });
+        let mut restarted =
+            ServerProcess::start_with_extra_args(dir.path(), &["--ftp-transfer-preview"]);
+        if changed_prefix {
+            restarted.wait_for_state("restart", "Failed");
+            assert!(!dest.exists());
+            let failed = database.get(&id).unwrap().unwrap();
+            assert_eq!(failed.state, TaskState::Failed);
+            assert!(
+                failed
+                    .last_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("origin prefix does not match")
+            );
+            assert_eq!(fs::read(&staging).unwrap(), b"first");
+        } else {
+            restarted.wait_for_state("restart", "Completed");
+            ftp_recovery::check_digest(&dest, |cmd| cmd.spawn().unwrap());
+            assert_eq!(fs::metadata(&dest).unwrap().ino(), inode);
+            let done = database.get(&id).unwrap().unwrap();
+            assert_eq!(done.state, TaskState::Completed);
+            assert_eq!(done.progress, Progress::new(8, Some(8)));
+            assert_eq!(done.last_error, None);
+        }
+        after_crash.join().unwrap();
+        restarted.stop();
+    }
 }

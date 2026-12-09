@@ -4,6 +4,10 @@
 #[path = "support/ftp_producer.rs"]
 mod ftp_producer;
 
+#[cfg(target_os = "macos")]
+#[path = "support/ftp_stream.rs"]
+mod ftp_stream;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::fs;
@@ -314,11 +318,16 @@ struct ManagedChild {
 
 impl ManagedChild {
     fn spawn(data: &Path) -> Self {
+        Self::spawn_with_args(data, &[])
+    }
+
+    fn spawn_with_args(data: &Path, extra_args: &[&str]) -> Self {
         assert!(data.is_absolute());
         let mut child = {
             let _spawn = PROCESS_SPAWN.lock().unwrap();
             Command::new(env!("CARGO_BIN_EXE_nexum-server"))
                 .arg("--managed")
+                .args(extra_args)
                 .arg("--data-dir")
                 .arg(data)
                 .stdin(Stdio::piped())
@@ -1245,4 +1254,75 @@ fn ftp_recovery_managed_converges_after_eof_shutdown_and_restart() {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_ftp_preview_keeps_restarted_checkpoint_paused_until_resume() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&downloads)
+        .unwrap();
+    let downloads = downloads.canonicalize().unwrap();
+    let dest = downloads.join("result");
+    let start_preview = || {
+        let mut child = ManagedChild::spawn_with_args(&dir.data, &["--ftp-transfer-preview"]);
+        child.frame(&startup(TOKEN));
+        child.ready();
+        child
+    };
+    let mut child = start_preview();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let first = listener.try_clone().unwrap();
+    let (sent, received) = mpsc::channel();
+    let pending = thread::spawn(move || ftp_stream::stalled_retr(&first, b"first", sent));
+    let input = json!({"version":1,"id":"parked","destination":dest,"source":{
+        "kind":"ftp","security":"plain","source_url":format!("ftp://{endpoint}/pub/a.bin"),"authentication":{"kind":"anonymous"}
+    }});
+    let id = Some(json!({"id":"parked"}));
+    child.call("task.create_transfer", Some(input));
+    assert_eq!(child.call("task.queue", id.clone()), true);
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let staging = ftp_stream::staging_with_len(&downloads, 5);
+    assert_eq!(child.call("task.pause", id.clone()), true);
+    pending.join().unwrap();
+    child.eof();
+    assert!(child.exit(Duration::from_secs(3)).success());
+
+    let mut reopened = start_preview();
+    let current = reopened.call("task.get", id.clone());
+    assert_eq!(current["state"], "Paused");
+    assert_eq!(current["downloaded_bytes"], 5);
+    assert_eq!(fs::read(staging).unwrap(), b"first");
+    assert!(!dest.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let finished = thread::spawn(move || ftp_stream::completed_retr(&listener));
+    assert_eq!(reopened.call("task.resume", id.clone()), true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = reopened.call("task.get", id.clone());
+        if view["state"] == "Completed" {
+            assert_eq!(view["downloaded_bytes"], 8);
+            assert_eq!(view["total_bytes"], 8);
+            break;
+        }
+        assert!(Instant::now() < deadline, "resumed managed task: {view}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    finished.join().unwrap();
+    ftp_recovery::check_digest(&dest, |command| {
+        let _spawn = PROCESS_SPAWN.lock().unwrap();
+        command.spawn().unwrap()
+    });
+    reopened.eof();
+    assert!(reopened.exit(Duration::from_secs(3)).success());
 }
