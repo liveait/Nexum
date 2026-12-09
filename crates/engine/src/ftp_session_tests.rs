@@ -319,8 +319,14 @@ fn ftp_session_returns_joined_handles_and_completion_proof_for_publication() {
         control,
     );
     let session = FtpSessionFactory.start(request).unwrap();
-    let outcome = session.wait();
     origin.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while session.state() == EngineTaskState::Downloading && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(session.state(), EngineTaskState::Completed);
+    assert!(!session.pause().unwrap());
+    let outcome = session.wait();
     let proof = outcome.result.unwrap();
     assert_eq!(outcome.progress, proof.progress());
     assert_eq!(outcome.progress.downloaded_bytes, 5);
@@ -469,6 +475,7 @@ fn ftp_session_redacts_credentials_from_request_debug_and_login_error() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(session.state(), EngineTaskState::Failed);
+    assert!(!session.pause().unwrap());
     assert_eq!(
         session.error(),
         Some(FtpReceiveError::Rejected(crate::ftp::FtpStage::Login, 530))
@@ -523,15 +530,27 @@ fn ftp_session_pause_waits_for_acknowledgement_and_resumes() {
     let (release_tx, release_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (endpoint, origin) = staged_server(release_rx, ready_tx, true, false);
+    let control = FtpTransferControl::default();
     let (request, _) = dir.request(
         endpoint,
         FtpSessionCredentials::Anonymous,
         binding(endpoint, false),
-        FtpTransferControl::default(),
+        control.clone(),
     );
     let session = FtpSessionFactory.start(request).unwrap();
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    session.pause().unwrap();
+    let other_dir = TestDir::new();
+    let (other, _) = other_dir.request(
+        endpoint,
+        FtpSessionCredentials::Anonymous,
+        binding(endpoint, false),
+        control,
+    );
+    assert!(matches!(
+        FtpSessionFactory.start(other),
+        Err(FtpReceiveError::ControlAlreadyUsed)
+    ));
+    assert!(session.pause().unwrap());
     assert_eq!(session.state(), EngineTaskState::Paused);
     session.resume().unwrap();
     assert_eq!(session.state(), EngineTaskState::Downloading);
