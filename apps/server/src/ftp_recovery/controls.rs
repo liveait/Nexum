@@ -152,6 +152,10 @@ pub(crate) fn begin_remove(
 ) -> Result<FtpRemovalFence, RpcErrorObject> {
     let id = TaskId::from(origin.task_id.clone());
     if s.namespace.mutation_busy(&id)
+        || s.ftp
+            .prefixes
+            .get(&id)
+            .is_some_and(|p| p.attempt().binding().operation_id != origin.operation_id)
         || s.ftp.removing.get(&id).is_some_and(|o| o != origin)
         || s.ftp
             .active

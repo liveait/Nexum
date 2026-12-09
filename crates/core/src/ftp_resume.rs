@@ -404,14 +404,15 @@ impl Core<SqliteRepository> {
         typed(stored)
     }
 
-    /// CAS-rearms a held attempt for a new writer while retaining its proof generation.
+    /// CAS-rearms a reserved or held attempt, retaining any checkpoint producer.
     pub fn rearm_ftp_attempt(
         &mut self,
         id: &TaskId,
         expected: &FtpResumeAttempt,
     ) -> Result<FtpResumeAttempt, CoreError> {
         if expected.binding().task_id != id.as_str()
-            || !matches!(expected.staging(), Some(FtpStagingView::Held { .. }))
+            || expected.staging().is_none()
+            || expected.completion().is_some()
         {
             return Err(invalid());
         }

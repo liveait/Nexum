@@ -94,6 +94,12 @@ pub struct PublishedFtpCompletion<'p> {
     evidence: FtpPublishedCompletion,
 }
 
+impl PublishedFtpCompletion<'_> {
+    pub fn binding(&self) -> &FtpResumeBinding {
+        self.evidence.plan().binding()
+    }
+}
+
 impl fmt::Debug for PublishedFtpCompletion<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PublishedFtpCompletion")

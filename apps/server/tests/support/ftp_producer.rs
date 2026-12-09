@@ -17,7 +17,7 @@ use nexum_core::{
 };
 use std::{fs::File, net::SocketAddr, path::Path};
 pub(super) type Owner = Core<SqliteRepository>;
-fn create(
+pub(super) fn create(
     id: &TaskId,
     owner: &mut Owner,
     destination: &Path,

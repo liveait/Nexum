@@ -1,7 +1,9 @@
 //! Metadata-only protection and executable startup selection have separate
 //! representations. A journal without a live origin can only protect names.
 use super::*;
-use nexum_engine::ftp::{FtpNamespaceIdentity, FtpPublicationProtection};
+use nexum_engine::ftp::{
+    FtpNamespaceIdentity, FtpPublicationProtection, FtpReservedProtection, FtpStagingReservation,
+};
 use nexum_storage::{
     ftp_publication::{
         FtpPublicationObservation as Observation, FtpPublicationPhase as Phase,
@@ -10,6 +12,7 @@ use nexum_storage::{
     origin::OriginRecord,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -30,16 +33,58 @@ pub struct FtpProtectionCatalog {
     instance_error: Option<String>,
 }
 
-struct StagingEntry {
+#[derive(Clone)]
+pub struct RegisteredFtpStaging {
+    excludes_parent: bool,
+    destination_leaf: String,
+    binding: FtpResumeBinding,
     parent: PathBuf,
     parent_identity: FtpNamespaceIdentity,
     staging_leaf: String,
     file_identity: Option<FtpNamespaceIdentity>,
 }
 
-#[derive(Default)]
+impl RegisteredFtpStaging {
+    pub fn operation(&self) -> &str {
+        &self.binding.operation_id
+    }
+    pub fn parent(&self) -> &Path {
+        &self.parent
+    }
+    pub fn parent_identity(&self) -> &FtpNamespaceIdentity {
+        &self.parent_identity
+    }
+    pub fn file_identity(&self) -> Option<&FtpNamespaceIdentity> {
+        self.file_identity.as_ref()
+    }
+    pub fn leaves(&self) -> [&str; 2] {
+        [&self.staging_leaf, &self.destination_leaf]
+    }
+    pub fn excludes_parent(&self) -> bool {
+        self.excludes_parent
+    }
+}
+
+fn staging_destination_leaf(binding: &FtpResumeBinding) -> Result<String, CoreError> {
+    let path = Path::new(&binding.destination);
+    if !path.is_absolute()
+        || binding
+            .destination
+            .split('/')
+            .skip(1)
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(invalid());
+    }
+    path.file_name()
+        .and_then(|leaf| leaf.to_str())
+        .map(str::to_owned)
+        .ok_or_else(invalid)
+}
+
+#[derive(Clone, Default)]
 pub struct FtpStagingProtectionCatalog {
-    entries: Vec<StagingEntry>,
+    entries: Vec<RegisteredFtpStaging>,
     errors: Vec<String>,
     instance_error: Option<String>,
 }
@@ -47,6 +92,20 @@ pub struct FtpStagingProtectionCatalog {
 impl FtpStagingProtectionCatalog {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.instance_error.is_none()
+    }
+
+    pub fn registered(&self) -> impl Iterator<Item = &RegisteredFtpStaging> {
+        self.entries.iter()
+    }
+
+    pub fn release_parent(&mut self, operation: &str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.operation() == operation)
+        {
+            entry.excludes_parent = false;
+        }
     }
 
     pub fn protects_file(&self, file: &FtpNamespaceIdentity) -> bool {
@@ -59,6 +118,12 @@ impl FtpStagingProtectionCatalog {
         self.entries
             .iter()
             .any(|entry| &entry.parent_identity == parent && entry.staging_leaf == leaf)
+    }
+
+    /// Release only the removed origin incarnation's staging names and identities.
+    pub fn remove_operation(&mut self, operation_id: &str) {
+        self.entries
+            .retain(|entry| entry.binding.operation_id != operation_id);
     }
 
     pub fn protections(
@@ -94,10 +159,37 @@ impl FtpStagingProtectionCatalog {
         self.errors.push(message);
     }
 
-    fn install_reserved(&mut self, attempt: &FtpResumeAttempt) -> Result<(), CoreError> {
-        let protection = attempt.reserved_staging_protection()?;
-        self.entries.push(StagingEntry {
-            parent: Path::new(&attempt.binding().destination)
+    pub fn parent_for_operation(&self, operation_id: &str) -> Option<&FtpNamespaceIdentity> {
+        self.entries
+            .iter()
+            .find(|entry| entry.binding.operation_id == operation_id)
+            .map(|entry| &entry.parent_identity)
+    }
+
+    pub fn insert_reservation(
+        &mut self,
+        binding: &FtpResumeBinding,
+        reservation: &FtpStagingReservation,
+    ) -> Result<(), CoreError> {
+        let protection = reservation
+            .reserved_protection(binding)
+            .map_err(|_| invalid())?;
+        self.insert_reserved(binding, protection)
+    }
+
+    fn insert_reserved(
+        &mut self,
+        binding: &FtpResumeBinding,
+        protection: FtpReservedProtection,
+    ) -> Result<(), CoreError> {
+        if self.parent_for_operation(&binding.operation_id).is_some() {
+            return Err(invalid());
+        }
+        self.entries.push(RegisteredFtpStaging {
+            excludes_parent: true,
+            destination_leaf: staging_destination_leaf(binding)?,
+            binding: binding.clone(),
+            parent: Path::new(&binding.destination)
                 .parent()
                 .ok_or_else(invalid)?
                 .to_owned(),
@@ -108,9 +200,40 @@ impl FtpStagingProtectionCatalog {
         Ok(())
     }
 
+    pub fn update_held(&mut self, attempt: &FtpResumeAttempt) -> Result<(), CoreError> {
+        let Some(crate::ftp_resume::FtpStagingView::Held { reservation, .. }) = attempt.staging()
+        else {
+            return Err(invalid());
+        };
+        let protection = attempt
+            .proof()
+            .ok_or_else(invalid)?
+            .writer_staging_protection(reservation, attempt.binding(), attempt.generation())
+            .map_err(|_| invalid())?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| &entry.binding == attempt.binding())
+            .ok_or_else(invalid)?;
+        if &entry.parent_identity != protection.parent_identity()
+            || entry.staging_leaf != protection.staging_leaf()
+            || entry
+                .file_identity
+                .as_ref()
+                .is_some_and(|id| id != protection.file_identity())
+        {
+            return Err(invalid());
+        }
+        entry.file_identity = Some(protection.file_identity().clone());
+        Ok(())
+    }
+
     fn install_held(&mut self, attempt: &FtpResumeAttempt) -> Result<(), CoreError> {
         let protection = attempt.held_staging_protection()?;
-        self.entries.push(StagingEntry {
+        self.entries.push(RegisteredFtpStaging {
+            excludes_parent: true,
+            destination_leaf: staging_destination_leaf(attempt.binding())?,
+            binding: attempt.binding().clone(),
             parent: Path::new(&attempt.binding().destination)
                 .parent()
                 .ok_or_else(invalid)?
@@ -135,6 +258,12 @@ impl FtpProtectionCatalog {
         self.entries
             .iter()
             .any(|e| e.excluding_operation.is_some() && e.protection.parent_identity() == parent)
+    }
+    pub fn prepared_operation(&self, operation: &str) -> Option<&FtpPublicationProtection> {
+        self.entries
+            .iter()
+            .find(|entry| entry.excluding_operation.as_deref() == Some(operation))
+            .map(|entry| entry.protection.as_ref())
     }
     pub fn named_entries_in<'a>(
         &'a self,
@@ -175,6 +304,14 @@ impl FtpProtectionCatalog {
     }
     pub fn diagnostics(&self) -> impl Iterator<Item = &str> {
         self.errors.iter().map(String::as_str)
+    }
+
+    pub fn install_published(
+        &mut self,
+        published: &PublishedFtpCompletion<'_>,
+    ) -> Result<(), CoreError> {
+        self.install_plan(published.evidence.plan(), false)?;
+        Ok(())
     }
 
     fn install_plan(
@@ -242,6 +379,25 @@ impl FtpPrefixRecoveryCandidate {
         &self.task.id
     }
 
+    fn normalize_task(&self, task: &mut StoredTask) -> Result<(), CoreError> {
+        if self.task != *task {
+            return Err(inconsistent("FTP staging task changed during startup"));
+        }
+        match task.state {
+            TaskState::Queued | TaskState::Downloading | TaskState::Retrying => {
+                task.state = TaskState::Queued;
+            }
+            TaskState::Paused => {}
+            TaskState::Failed | TaskState::Created | TaskState::Completed => return Ok(()),
+        }
+        task.progress = self
+            .attempt
+            .proof()
+            .map(|proof| proof.progress())
+            .unwrap_or_default();
+        Ok(())
+    }
+
     pub fn attempt(&self) -> &FtpResumeAttempt {
         &self.attempt
     }
@@ -263,6 +419,9 @@ pub struct ServerPublicationRecovery {
     pub candidates: Vec<FtpRecoveryCandidate>,
     pub protections: FtpProtectionCatalog,
     pub prefix_candidates: Vec<FtpPrefixRecoveryCandidate>,
+    pub reserved_candidates: Vec<FtpPrefixRecoveryCandidate>,
+    /// Retained only for an explicit resume after restart.
+    pub paused_staging: Vec<FtpPrefixRecoveryCandidate>,
     pub staging_protections: FtpStagingProtectionCatalog,
 }
 
@@ -473,38 +632,22 @@ impl Selection {
                         }
                     }
                 } else if let Some(attempt) = attempt {
-                    if attempt.proof().is_none() {
-                        if matches!(
-                            attempt.staging(),
-                            Some(crate::ftp_resume::FtpStagingView::Reserved(_))
-                        ) {
-                            self.staging.install_reserved(&attempt)?;
-                        } else if attempt.completion().is_none() {
-                            let message =
-                                "unfinished FTP attempt is missing required locator evidence";
-                            self.staging.diagnostic(message.into());
-                            self.failures
-                                .push((task.clone(), origin.clone(), message.into()));
-                        }
+                    if matches!(
+                        attempt.staging(),
+                        Some(
+                            crate::ftp_resume::FtpStagingView::Reserved(_)
+                                | crate::ftp_resume::FtpStagingView::Held { .. }
+                        )
+                    ) {
+                        self.prefix.push(FtpPrefixRecoveryCandidate {
+                            task: task.clone(),
+                            attempt,
+                        });
                     } else {
-                        match attempt.staging() {
-                            Some(crate::ftp_resume::FtpStagingView::Held { .. }) => {
-                                self.prefix.push(FtpPrefixRecoveryCandidate {
-                                    task: task.clone(),
-                                    attempt,
-                                });
-                            }
-                            Some(crate::ftp_resume::FtpStagingView::Reserved(_)) => {
-                                return Err(invalid());
-                            }
-                            None => {
-                                let message =
-                                    "FTP prefix checkpoint is missing required locator evidence";
-                                self.staging.diagnostic(message.into());
-                                self.failures
-                                    .push((task.clone(), origin.clone(), message.into()));
-                            }
-                        }
+                        let message = "unfinished FTP attempt is missing required locator evidence";
+                        self.staging.diagnostic(message.into());
+                        self.failures
+                            .push((task.clone(), origin.clone(), message.into()));
                     }
                 }
                 Ok(())
@@ -537,7 +680,19 @@ impl Core<SqliteRepository> {
             match self.rearm_ftp_attempt(&candidate.task.id, &candidate.attempt) {
                 Ok(attempt) => {
                     candidate.attempt = attempt;
-                    if let Err(error) = selected.staging.install_held(&candidate.attempt) {
+                    let protection = if candidate.attempt.proof().is_some() {
+                        selected.staging.install_held(&candidate.attempt)
+                    } else {
+                        candidate
+                            .attempt
+                            .reserved_staging_protection()
+                            .and_then(|protection| {
+                                selected
+                                    .staging
+                                    .insert_reserved(candidate.attempt.binding(), protection)
+                            })
+                    };
+                    if let Err(error) = protection {
                         let message = format!("{error:?}");
                         selected.staging.diagnostic(message.clone());
                         selected.failures.push((
@@ -546,6 +701,17 @@ impl Core<SqliteRepository> {
                             message,
                         ));
                         continue;
+                    }
+                    if matches!(
+                        candidate.task.state,
+                        TaskState::Created
+                            | TaskState::Failed
+                            | TaskState::Paused
+                            | TaskState::Completed
+                    ) {
+                        selected
+                            .staging
+                            .release_parent(&candidate.attempt.binding().operation_id);
                     }
                     rearmed.push(candidate);
                 }
@@ -562,33 +728,55 @@ impl Core<SqliteRepository> {
         }
         selected.prefix = rearmed;
         for (task, origin, diagnostic) in &selected.failures {
-            self.repository
-                .fail_unclaimed_ftp_publication(task, origin, diagnostic)?;
-        }
-        let restored = self.recover_selecting(|repo, task| {
-            if repo.has_ftp_provenance(&task.id)? {
-                return Ok(selected.prepared.iter().any(|c| c.task == *task)
-                    || selected.prefix.iter().any(|c| c.task == *task));
+            if task.state != TaskState::Completed {
+                self.repository
+                    .fail_unclaimed_ftp_publication(task, origin, diagnostic)?;
             }
-            Ok(has_http_receipt(task))
+        }
+        let staging_by_task: HashMap<_, _> = selected
+            .prefix
+            .iter()
+            .map(|candidate| (candidate.task_id(), candidate))
+            .collect();
+        let restored = self.recover_normalizing(|repo, task| {
+            if let Some(candidate) = staging_by_task.get(&task.id) {
+                return candidate.normalize_task(task);
+            }
+            let pending = task.state == TaskState::Failed
+                && if repo.has_ftp_provenance(&task.id)? {
+                    selected.prepared.iter().any(|c| c.task == *task)
+                } else {
+                    has_http_receipt(task)
+                };
+            Self::normalize_ordinary_recovery(task, pending);
+            Ok(())
         })?;
         for c in &mut selected.prepared {
-            c.task.state = TaskState::Queued;
-            c.task.progress.speed_bytes_per_second = 0;
-            c.task.progress.eta_seconds = None;
+            Self::normalize_ordinary_recovery(&mut c.task, true);
             self.match_publication_task(&c.task)?;
         }
-        for c in &mut selected.prefix {
-            c.task.state = TaskState::Queued;
-            c.task.progress.speed_bytes_per_second = 0;
-            c.task.progress.eta_seconds = None;
-            self.match_publication_task(&c.task)?;
+        let mut prefix_candidates = Vec::new();
+        let mut reserved_candidates = Vec::new();
+        let mut paused_staging = Vec::new();
+        for mut c in selected.prefix {
+            let mut normalized = c.task.clone();
+            c.normalize_task(&mut normalized)?;
+            self.match_publication_task(&normalized)?;
+            c.task = normalized;
+            match c.task.state {
+                TaskState::Paused => paused_staging.push(c),
+                TaskState::Queued if c.attempt.proof().is_some() => prefix_candidates.push(c),
+                TaskState::Queued => reserved_candidates.push(c),
+                _ => {}
+            }
         }
         Ok(ServerPublicationRecovery {
             restored,
             candidates: selected.prepared,
             protections: selected.catalog,
-            prefix_candidates: selected.prefix,
+            prefix_candidates,
+            reserved_candidates,
+            paused_staging,
             staging_protections: selected.staging,
         })
     }
