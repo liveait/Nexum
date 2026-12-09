@@ -348,7 +348,14 @@ fn ftp_session_returns_joined_handles_and_completion_proof_for_publication() {
             authorization: "authorization-1",
         },
     );
-    assert!(plan.is_ok(), "publication prepare failed: {plan:?}");
+    if cfg!(target_os = "macos") {
+        assert!(plan.is_ok(), "publication prepare failed: {plan:?}");
+    } else {
+        assert!(matches!(
+            plan,
+            Err(crate::ftp::FtpPublicationError::UnsupportedPlatform)
+        ));
+    }
 }
 
 #[test]
