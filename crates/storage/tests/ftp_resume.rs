@@ -630,3 +630,71 @@ fn bounded_checkpoint_metadata_and_progress_never_regress() {
     assert!(repo.save_ftp_checkpoint(&saved, &smaller).is_err());
     assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(saved));
 }
+
+#[test]
+fn joined_pause_requires_a_held_prefix_and_fences_completion_and_wrong_task() {
+    use nexum_task::TaskState;
+    let mut repo = SqliteRepository::open_in_memory().unwrap();
+    let origin = create(&mut repo);
+    let id = TaskId::from("ftp");
+    let mut task = repo.get(&id).unwrap().unwrap();
+    task.state = TaskState::Downloading;
+    repo.update(task.clone()).unwrap();
+    let reserved = repo
+        .claim_ftp_attempt_with_locator(&origin, None, Some(b"opaque token".to_vec()))
+        .unwrap();
+    let new = checkpoint();
+    assert!(repo.pause_ftp_checkpoint(&task, &reserved, &new).is_err());
+    assert!(
+        repo.pause_ftp_at_repaired_checkpoint(&task, &reserved)
+            .is_err()
+    );
+    let held = repo.save_ftp_checkpoint(&reserved, &new).unwrap();
+    let downloading = repo.get(&id).unwrap().unwrap();
+    let mut another = downloading.clone();
+    another.id = TaskId::from("other");
+    repo.insert(another.clone()).unwrap();
+    assert!(repo.pause_ftp_checkpoint(&another, &held, &new).is_err());
+    assert!(
+        repo.pause_ftp_at_repaired_checkpoint(&another, &held)
+            .is_err()
+    );
+    assert_eq!(repo.get(&another.id).unwrap(), Some(another));
+    let completion = FtpCompletion {
+        proof: b"completed".to_vec(),
+        producing_generation: held.generation.clone(),
+        trusted_bytes: 8,
+    };
+    let complete = repo.save_ftp_completion(&held, &completion).unwrap();
+    let after = repo.get(&id).unwrap().unwrap();
+    assert!(
+        repo.pause_ftp_checkpoint(&downloading, &held, &new)
+            .is_err()
+    );
+    assert!(repo.pause_ftp_checkpoint(&after, &complete, &new).is_err());
+    assert!(
+        repo.pause_ftp_at_repaired_checkpoint(&after, &complete)
+            .is_err()
+    );
+    assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(complete));
+    assert_eq!(repo.get(&id).unwrap(), Some(after));
+}
+
+#[test]
+fn joined_resume_rejects_paused_progress_that_disagrees_with_the_held_proof() {
+    use nexum_task::TaskState;
+    let mut repo = SqliteRepository::open_in_memory().unwrap();
+    let origin = create(&mut repo);
+    let id = TaskId::from("ftp");
+    let reserved = repo
+        .claim_ftp_attempt_with_locator(&origin, None, Some(b"opaque locator".to_vec()))
+        .unwrap();
+    let held = repo.save_ftp_checkpoint(&reserved, &checkpoint()).unwrap();
+    let mut paused = repo.get(&id).unwrap().unwrap();
+    paused.state = TaskState::Paused;
+    paused.progress.downloaded_bytes += 1;
+    repo.update(paused.clone()).unwrap();
+    assert!(repo.resume_ftp_checkpoint(&paused, &held).is_err());
+    assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(held));
+    assert_eq!(repo.get(&id).unwrap(), Some(paused));
+}

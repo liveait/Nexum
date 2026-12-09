@@ -33,6 +33,10 @@ The candidate's Tokio control implementation traces rendered commands. Library l
 
 ## 来源与凭据契约 / Source and credential contract
 
+普通 FTP 允许用户名和密码登录。提交凭据前，CLI 在标准错误中提示，下载时 Nexum Server 会以明文向 FTP 源站发送用户名和密码。Desktop 接入 FTP 后，在提交按钮旁展示相同含义的本地化提示。提示不含用户名、密码或来源 URL。客户端通过已验证的 TLS 连接将凭据提交给 Nexum Server。
+
+Plain FTP permits username/password login. Before submitting credentials, the CLI warns on stderr that Nexum Server will send the username and password to the FTP origin unencrypted during download. The Desktop FTP form will show the same localized warning beside its submit button. The warning omits the username, password and source URL. Clients submit credentials to Nexum Server over verified TLS.
+
 ### 旧来源入口保护切片 / Legacy source boundary slice
 
 本切片基线为 `c1bd721d828349e31b395056085ed41656db69d9`。旧 `task.create` 共用参数预检，检查 id、source、destination 的字符串参数，并按 Resolver 的两端空白与 ASCII 大小写规则只接受 HTTP／HTTPS scheme。Server 在清理完成凭证之前预检，通用 dispatcher 使用同一校验。非 HTTP 请求在任务持久化及事件产生前返回固定错误，非 HTTP 通知在相同边界被拒绝并保持无响应。

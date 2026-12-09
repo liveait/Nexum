@@ -202,6 +202,29 @@ impl Coordinator {
         }
     }
 
+    /// The caller fences this active origin and attempt before and after the
+    /// off-lock provider access. Only a TLS creation can own a password item.
+    pub(super) fn transfer_credentials(
+        &self,
+        origin: &OriginRecord,
+    ) -> Result<nexum_core::nexum_engine::ftp::FtpSessionCredentials, RpcErrorObject> {
+        use nexum_core::nexum_engine::ftp::FtpSessionCredentials;
+        match (origin.authenticated, &origin.credential) {
+            (false, None) => Ok(FtpSessionCredentials::Anonymous),
+            (true, Some(reference)) if self.owns(origin, reference) && self.provider.durable() => {
+                let secret = self
+                    .provider
+                    .get(reference, &origin.operation_id)
+                    .map_err(provider_error)?;
+                Ok(FtpSessionCredentials::Password {
+                    username: secret.username,
+                    password: secret.password,
+                })
+            }
+            _ => Err(internal()),
+        }
+    }
+
     fn owns(&self, record: &OriginRecord, reference: &CredentialRef) -> bool {
         reference.instance_id == self.instance_id
             && reference.origin == record.origin

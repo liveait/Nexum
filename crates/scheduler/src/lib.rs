@@ -295,17 +295,10 @@ impl Scheduler {
                 });
             }
             TaskState::Failed => {
-                let attempt = self.retry_counts.entry(task_id.clone()).or_insert(0);
-                if *attempt < self.config.retry_policy.max_retries {
-                    *attempt += 1;
-                    let attempt_number = *attempt;
+                if self.record_retry(task_id, self.config.retry_policy.max_retries) {
                     task_service.transition(task_id, TaskState::Retrying)?;
                     task_service.transition(task_id, TaskState::Queued)?;
                     self.push_queue(task_id, Priority::NORMAL);
-                    self.events.push(SchedulerEvent::Retrying {
-                        task_id: task_id.clone(),
-                        attempt: attempt_number,
-                    });
                 } else {
                     self.retry_counts.remove(task_id);
                     self.events.push(SchedulerEvent::Failed {
@@ -315,6 +308,38 @@ impl Scheduler {
             }
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    /// Account for a retry performed by a worker that retains its slot.
+    pub fn record_retry(&mut self, task_id: &TaskId, limit: u32) -> bool {
+        let count = self.retry_counts.entry(task_id.clone()).or_default();
+        if *count >= limit.min(self.config.retry_policy.max_retries) {
+            return false;
+        }
+        *count += 1;
+        self.events.push(SchedulerEvent::Retrying {
+            task_id: task_id.clone(),
+            attempt: *count,
+        });
+        true
+    }
+
+    pub fn reset_retry_count(&mut self, id: &TaskId) {
+        self.retry_counts.remove(id);
+    }
+
+    /// Settle a stopped worker whose failure is terminal under its protocol policy.
+    pub fn fail_without_retry(
+        &mut self,
+        tasks: &mut TaskService,
+        id: &TaskId,
+    ) -> Result<(), SchedulerError> {
+        tasks.transition(id, TaskState::Failed)?;
+        self.forget_task(id, TaskState::Downloading);
+        self.events.push(SchedulerEvent::Failed {
+            task_id: id.clone(),
+        });
         Ok(())
     }
 

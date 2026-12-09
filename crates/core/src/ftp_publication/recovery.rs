@@ -1,6 +1,6 @@
 //! The main Core owns scheduler/task changes. The worker owns its own exact
 //! SQLite guard, the opened files and the stack-borrowed publication result.
-use super::catalog::FtpRecoveryCandidate;
+use super::catalog::{FtpRecoveryCandidate, RecoverySource};
 use super::*;
 use nexum_engine::ftp::FtpRecoveryObjects;
 use nexum_scheduler::Scheduler;
@@ -16,7 +16,7 @@ pub struct FtpRecoverySnapshot {
 pub struct ClaimedFtpRecovery {
     snapshot: FtpRecoverySnapshot,
     completion: Completion,
-    plan: FtpPublicationPlan,
+    source: RecoverySource,
 }
 
 pub struct FtpRecoveryRearm {
@@ -39,32 +39,37 @@ impl ClaimedFtpRecovery {
         )?)
     }
     pub fn locate(&self, data_dir: &Path) -> Result<FtpRecoveryObjects, CoreError> {
-        let previous = self
-            .snapshot
-            .attempt
-            .publication
-            .as_ref()
-            .ok_or_else(invalid)?;
-        self.plan
-            .open_recovery_objects(
-                &self
-                    .completion
-                    .request(&previous.owner_generation, &previous.authorization),
-                data_dir,
-            )
-            .map_err(engine_error)
+        match &self.source {
+            RecoverySource::Prepared(plan) => {
+                let previous = self
+                    .snapshot
+                    .attempt
+                    .publication
+                    .as_ref()
+                    .ok_or_else(invalid)?;
+                plan.open_recovery_objects(
+                    &self
+                        .completion
+                        .request(&previous.owner_generation, &previous.authorization),
+                    data_dir,
+                )
+            }
+            RecoverySource::Staged(staged) => staged.open_recovery_objects(data_dir),
+        }
+        .map_err(engine_error)
     }
     pub fn plan_rearm(&self, objects: &FtpRecoveryObjects) -> Result<FtpRecoveryRearm, CoreError> {
         let authorization = random_id()?;
-        let plan = self
-            .plan
-            .rearm(
-                objects.file(),
-                objects.directory(),
-                self.completion
-                    .request(&self.snapshot.attempt.generation, &authorization),
-            )
-            .map_err(engine_error)?;
+        let request = self
+            .completion
+            .request(&self.snapshot.attempt.generation, &authorization);
+        let plan = match &self.source {
+            RecoverySource::Prepared(plan) => {
+                plan.rearm(objects.file(), objects.directory(), request)
+            }
+            RecoverySource::Staged(staged) => staged.prepare(objects, request),
+        }
+        .map_err(engine_error)?;
         Ok(FtpRecoveryRearm {
             previous: self.snapshot.clone(),
             authorization,
@@ -80,6 +85,35 @@ impl PreparedFtpPublication {
             attempt: self.attempt.clone(),
         }
     }
+    pub fn publish_on_worker<'p>(
+        &'p self,
+        worker: &FtpPublicationWorkerRepository,
+        directory: &File,
+        control: &FtpTransferControl,
+    ) -> Result<PublishedFtpCompletion<'p>, CoreError> {
+        let failure = RefCell::new(None);
+        let result = ftp::publish_completion_with_guard(
+            directory,
+            &self.plan,
+            self.completion
+                .request(&self.attempt.generation, &self.authorization),
+            control,
+            || {
+                CompletionGuard::capture(
+                    worker.guard_ftp_publication(&self.task, &self.attempt),
+                    &failure,
+                )
+            },
+        );
+        if let Some(error) = failure.into_inner() {
+            return Err(error.into());
+        }
+        Ok(PublishedFtpCompletion {
+            prepared: self,
+            evidence: result.map_err(engine_error)?,
+        })
+    }
+
     pub fn reconcile_on_worker<'p>(
         &'p self,
         worker: &FtpPublicationWorkerRepository,
@@ -87,8 +121,7 @@ impl PreparedFtpPublication {
         control: &FtpTransferControl,
     ) -> Result<PublishedFtpCompletion<'p>, CoreError> {
         let failure = RefCell::new(None);
-        let result = ftp::reconcile_publication_with_guard(
-            objects.directory(),
+        let result = objects.publish_with_guard(
             &self.plan,
             self.completion
                 .request(&self.attempt.generation, &self.authorization),
@@ -126,7 +159,7 @@ impl Core<SqliteRepository> {
                 attempt: claimed.stored,
             },
             completion,
-            plan: candidate.plan.clone(),
+            source: candidate.source.clone(),
         }))
     }
     pub fn persist_ftp_recovery_rearm(
@@ -140,12 +173,20 @@ impl Core<SqliteRepository> {
         let previous = &claim.snapshot;
         self.match_publication_task(&previous.task)?;
         let plan = rearm.plan.encode().map_err(engine_error)?;
-        let attempt = self.repository.rearm_ftp_publication(
-            &previous.task,
-            &previous.attempt,
-            &rearm.authorization,
-            &plan,
-        )?;
+        let attempt = match &claim.source {
+            RecoverySource::Prepared(_) => self.repository.rearm_ftp_publication(
+                &previous.task,
+                &previous.attempt,
+                &rearm.authorization,
+                &plan,
+            ),
+            RecoverySource::Staged(_) => self.repository.prepare_ftp_publication(
+                &previous.task,
+                &previous.attempt,
+                &rearm.authorization,
+                &plan,
+            ),
+        }?;
         Ok(PreparedFtpPublication {
             task: previous.task.clone(),
             attempt,

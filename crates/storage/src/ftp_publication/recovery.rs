@@ -122,7 +122,11 @@ impl SqliteRepository {
                 TaskState::Paused,
                 TaskState::Downloading | TaskState::Failed
             )
-        ) || attempt.publication.is_none()
+        ) || (attempt.publication.is_none()
+            && !(attempt.completion.is_some()
+                && attempt.locator.as_ref().is_some_and(|locator| {
+                    locator.state == crate::ftp_resume::FtpLocatorState::Held
+                })))
             || expected.id != updated.id
             || expected.source != updated.source
             || expected.destination != updated.destination

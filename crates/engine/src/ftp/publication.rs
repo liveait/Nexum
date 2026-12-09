@@ -18,14 +18,96 @@ pub struct FtpPublicationRequest<'a> {
 #[derive(Clone)]
 pub struct FtpPublicationPlan(PlanData);
 
+/// Bounded startup evidence for a completed receive whose first publication intent
+/// has not yet been written. The recorded staging name is the only lookup source.
+#[derive(Clone)]
+pub struct FtpStagedCompletion {
+    proof: FtpCompletionProof,
+    staging: String,
+    destination: String,
+}
+
+impl FtpStagedCompletion {
+    pub fn from_proofs(
+        request: &FtpCompletionRequest<'_>,
+        proof: &FtpCompletionProof,
+        reservation: &FtpStagingReservation,
+        prefix: &FtpPrefixProof,
+    ) -> Result<Self> {
+        proof.check_request(request)?;
+        let reserved = reservation.reserved_protection(request.binding)?;
+        let identity = proof.protection_for(request)?;
+        let destination = destination_leaf(&request.binding.destination)?;
+        if prefix.binding() != request.binding
+            || !prefix.identifies_objects(&proof.inner.parent_identity, &proof.inner.file_identity)
+            || reserved.parent_identity() != identity.parent_identity()
+            || reserved.staging_leaf() == destination
+        {
+            return Err(FtpPublicationError::AuthorizationMismatch);
+        }
+        Ok(Self {
+            proof: proof.clone(),
+            staging: reserved.staging_leaf().to_owned(),
+            destination: destination.to_owned(),
+        })
+    }
+
+    pub fn protection(&self) -> FtpPublicationProtection {
+        FtpPublicationProtection {
+            leaves: Some([self.staging.clone(), self.destination.clone()]),
+            ..FtpPublicationProtection::from_proof(&self.proof.inner)
+        }
+    }
+
+    pub fn open_recovery_objects(&self, private_data_dir: &Path) -> Result<FtpRecoveryObjects> {
+        let directory = platform::open_recovery_parent(&self.proof.inner, private_data_dir)?;
+        let file = check_leaf(&directory, &self.staging, &self.proof)?;
+        Ok(FtpRecoveryObjects {
+            directory,
+            file,
+            prior_intent: false,
+        })
+    }
+
+    pub fn prepare(
+        &self,
+        objects: &FtpRecoveryObjects,
+        request: FtpPublicationRequest<'_>,
+    ) -> Result<FtpPublicationPlan> {
+        if request.proof.inner != self.proof.inner {
+            return Err(FtpPublicationError::AuthorizationMismatch);
+        }
+        FtpPublicationPlan::prepare(objects.file(), objects.directory(), &self.staging, request)
+    }
+}
+
 /// Held objects selected for offline recovery. Publication still revalidates
 /// them under a fresh guard with an independently authorized request.
 pub struct FtpRecoveryObjects {
+    prior_intent: bool,
     directory: File,
     file: File,
 }
 
 impl FtpRecoveryObjects {
+    /// Only an intent that existed before this claim may adopt an already-linked final.
+    pub fn publish_with_guard<G: FtpCompletionGuard>(
+        &self,
+        plan: &FtpPublicationPlan,
+        request: FtpPublicationRequest<'_>,
+        control: &FtpTransferControl,
+        guard: impl FnOnce() -> std::result::Result<G, FtpReceiveError>,
+    ) -> Result<FtpPublishedCompletion> {
+        Publication {
+            directory: &self.directory,
+            plan,
+            request,
+            control,
+            reconcile: self.prior_intent,
+        }
+        .run(guard, digest, File::sync_all)
+    }
+
     pub fn directory(&self) -> &File {
         &self.directory
     }
@@ -230,6 +312,47 @@ impl std::error::Error for FtpPublicationError {}
 
 type Result<T> = std::result::Result<T, FtpPublicationError>;
 
+/// Opens an existing, symlink-free destination parent outside Server's private tree.
+pub fn open_download_parent(binding: &FtpResumeBinding, private_data_dir: &Path) -> Result<File> {
+    validate_binding(binding)?;
+    destination_leaf(&binding.destination)?;
+    platform::download_parent(&binding.destination, private_data_dir)
+}
+
+/// The caller must durably claim the reservation and hold exclusive namespace ownership.
+pub fn create_reserved_staging(
+    directory: &File,
+    binding: &FtpResumeBinding,
+    reservation: &FtpStagingReservation,
+) -> Result<File> {
+    let protection = reservation.reserved_protection(binding)?;
+    if protection.parent_identity().0 != held_identity(directory, true)? {
+        return Err(FtpReceiveError::FileIdentityMismatch.into());
+    }
+    platform::writable_staging(directory, protection.staging_leaf(), None)
+}
+
+/// Open only the original file under the claimed parent and current binding.
+pub fn open_held_staging(
+    directory: &File,
+    reservation: &FtpStagingReservation,
+    request: FtpResumeRequest<'_>,
+) -> Result<File> {
+    let protection = request.proof.staging_protection(
+        reservation,
+        request.binding,
+        request.attempt_generation,
+    )?;
+    if protection.parent_identity().0 != held_identity(directory, true)? {
+        return Err(FtpReceiveError::FileIdentityMismatch.into());
+    }
+    platform::writable_staging(
+        directory,
+        protection.staging_leaf(),
+        Some(protection.file_identity()),
+    )
+}
+
 impl FtpPublicationPlan {
     /// Open the proof-bound recovery object under the recorded physical parent.
     /// Selection prefers the final name, falling back only when it is absent.
@@ -239,9 +362,13 @@ impl FtpPublicationPlan {
         private_data_dir: &Path,
     ) -> Result<FtpRecoveryObjects> {
         self.check_request(request)?;
-        let directory = platform::open_recovery_parent(self, private_data_dir)?;
+        let directory = platform::open_recovery_parent(&self.0.completion, private_data_dir)?;
         let (file, _) = self.locate_file(&directory, request.proof, true)?;
-        Ok(FtpRecoveryObjects { directory, file })
+        Ok(FtpRecoveryObjects {
+            directory,
+            file,
+            prior_intent: true,
+        })
     }
 
     pub fn protection(&self) -> FtpPublicationProtection {
@@ -631,16 +758,19 @@ mod platform {
         FtpPublicationError::Namespace(error.kind())
     }
 
-    fn open_parent(plan: &FtpPublicationPlan) -> Result<File> {
-        let parent = Path::new(&plan.binding().destination)
+    fn named_parent(destination: &str) -> Result<File> {
+        let parent = Path::new(destination)
             .parent()
             .ok_or(FtpPublicationError::InvalidPlan)?;
-        // Refuse symlinks at every component, including ancestor directories.
-        let named = File::options()
+        File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
             .open(parent)
-            .map_err(fs_error)?;
+            .map_err(fs_error)
+    }
+
+    fn open_parent(plan: &FtpPublicationPlan) -> Result<File> {
+        let named = named_parent(&plan.binding().destination)?;
         if held_identity(&named, true)? != plan.0.completion.parent_identity {
             return Err(FtpReceiveError::FileIdentityMismatch.into());
         }
@@ -656,10 +786,18 @@ mod platform {
     }
 
     pub(super) fn open_recovery_parent(
-        plan: &FtpPublicationPlan,
+        completion: &CompletionData,
         private_data_dir: &Path,
     ) -> Result<File> {
-        let directory = open_parent(plan)?;
+        let directory = download_parent(&completion.binding.destination, private_data_dir)?;
+        if held_identity(&directory, true)? != completion.parent_identity {
+            return Err(FtpReceiveError::FileIdentityMismatch.into());
+        }
+        Ok(directory)
+    }
+
+    pub(super) fn download_parent(destination: &str, private_data_dir: &Path) -> Result<File> {
+        let directory = named_parent(destination)?;
         // The configured data path can itself use another spelling or a
         // symlink. Compare its physical directory to each held ancestor.
         let private = File::options()
@@ -669,7 +807,7 @@ mod platform {
             .map_err(fs_error)?;
         let private_id = held_identity(&private, true)?;
         let mut ancestor = directory.try_clone().map_err(fs_error)?;
-        let mut ancestor_id = plan.0.completion.parent_identity.clone();
+        let mut ancestor_id = held_identity(&directory, true)?;
         loop {
             if ancestor_id == private_id {
                 return Err(FtpPublicationError::Namespace(
@@ -748,6 +886,45 @@ mod platform {
         }
         // SAFETY: successful fstatat initialized stat.
         Ok(Some(unsafe { stat.assume_init() }))
+    }
+
+    pub(super) fn writable_staging(
+        directory: &File,
+        leaf: &str,
+        expected: Option<&FtpNamespaceIdentity>,
+    ) -> Result<File> {
+        let name = CString::new(leaf).map_err(|_| FtpPublicationError::InvalidPlan)?;
+        let dir_fd = directory.as_raw_fd();
+        let mut flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW;
+        if let Some(expected) = expected {
+            let stat = entry_stat(dir_fd, &name)
+                .map_err(fs_error)?
+                .ok_or(FtpReceiveError::FileIdentityMismatch)?;
+            if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                || identity_from_stat(&stat) != expected.0
+            {
+                return Err(FtpReceiveError::FileIdentityMismatch.into());
+            }
+        } else {
+            flags |= libc::O_CREAT | libc::O_EXCL;
+        }
+        // SAFETY: the directory and name live through openat. The promoted mode is
+        // required by the variadic C signature whenever O_CREAT is present.
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, 0o600 as libc::c_int) };
+        if fd < 0 {
+            return Err(fs_error(io::Error::last_os_error()));
+        }
+        // SAFETY: successful openat created one owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let identity = held_identity(&file, false)?;
+        if expected.is_some_and(|expected| expected.0 != identity) {
+            return Err(FtpReceiveError::FileIdentityMismatch.into());
+        }
+        check_opened_name(directory, leaf, &file)?;
+        if expected.is_none() {
+            directory.sync_all().map_err(fs_error)?;
+        }
+        Ok(file)
     }
 
     pub(super) fn optional_leaf(
@@ -908,7 +1085,17 @@ mod platform {
 #[cfg(not(target_os = "macos"))]
 mod platform {
     use super::*;
-    pub(super) fn open_recovery_parent(_: &FtpPublicationPlan, _: &Path) -> Result<File> {
+    pub(super) fn download_parent(_: &str, _: &Path) -> Result<File> {
+        Err(FtpPublicationError::UnsupportedPlatform)
+    }
+    pub(super) fn writable_staging(
+        _: &File,
+        _: &str,
+        _: Option<&FtpNamespaceIdentity>,
+    ) -> Result<File> {
+        Err(FtpPublicationError::UnsupportedPlatform)
+    }
+    pub(super) fn open_recovery_parent(_: &CompletionData, _: &Path) -> Result<File> {
         Err(FtpPublicationError::UnsupportedPlatform)
     }
     pub(super) fn directory_identity(

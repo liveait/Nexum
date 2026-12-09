@@ -1,6 +1,7 @@
 //! Nexum TCP server with configuration support.
 
 mod download_namespace;
+mod ftp_attempt;
 mod ftp_recovery;
 mod managed;
 mod origin_credentials;
@@ -482,6 +483,7 @@ impl ProgressReporter {
 
 /// Server configuration loaded from a simple config file or defaults.
 pub struct ServerConfig {
+    pub ftp_transfer_preview: bool,
     pub port: u16,
     pub max_connections: usize,
     pub data_dir: PathBuf,
@@ -498,6 +500,7 @@ impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ServerConfig")
+            .field("ftp_transfer_preview", &self.ftp_transfer_preview)
             .field("port", &self.port)
             .field("max_connections", &self.max_connections)
             .field("data_dir", &self.data_dir)
@@ -518,6 +521,7 @@ impl std::fmt::Debug for ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            ftp_transfer_preview: false,
             port: 39100,
             max_connections: 100,
             data_dir: PathBuf::from("./data"),
@@ -598,6 +602,7 @@ impl ServerConfig {
         let mut rate_limit_rps = None;
         let mut rate_limit_burst = None;
         let mut bandwidth_policy = None;
+        let mut ftp_transfer_preview = false;
         let mut tls_cert_path = None;
         let mut tls_key_path = None;
         for line in content.lines() {
@@ -635,6 +640,12 @@ impl ServerConfig {
                             "rate_limit_burst must be a positive integer".to_owned()
                         })?);
                     }
+                    "ftp_transfer_preview" => {
+                        ftp_transfer_preview = value
+                            .trim()
+                            .parse::<bool>()
+                            .map_err(|_| "ftp_transfer_preview must be true or false")?
+                    }
                     "bandwidth" => {
                         bandwidth_policy = Some(parse_bandwidth_policy(value.trim())?);
                     }
@@ -650,6 +661,7 @@ impl ServerConfig {
             }
         }
         Ok(Self {
+            ftp_transfer_preview,
             port: port.unwrap_or(Self::default().port),
             max_connections: max_connections.unwrap_or(Self::default().max_connections),
             data_dir: data_dir.unwrap_or(Self::default().data_dir),
@@ -1448,6 +1460,14 @@ fn dispatch_available_http_tasks(state: &Arc<Mutex<ServerState>>) {
             }
             id
         };
+        match ftp_attempt::dispatch_candidate(state, &id) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("FTP dispatch: {}", error.message);
+                continue;
+            }
+        }
         let transfer =
             match claim_http_selected(state, Some(&id), |parent| std::fs::create_dir_all(parent)) {
                 Ok(Some(t)) => t,
@@ -2091,6 +2111,17 @@ fn dispatch_transport_request(
         && let Some(id) = request_task_id(request)
     {
         return create_legacy_task(state, request, id);
+    }
+    if matches!(
+        request.method.as_str(),
+        "task.queue" | "task.pause" | "task.resume"
+    ) && let Some(id) = request_task_id(request)
+        && let Some(result) = ftp_attempt::route(state, request, &id)
+    {
+        return match result {
+            Ok(value) => reply_bool(request, value),
+            Err(error) => reply_error(request, error),
+        };
     }
     let response = {
         let mut locked = state.lock_state();
@@ -2820,6 +2851,7 @@ fn parse_cli_args(args: &[String]) -> Result<(ServerConfig, PathBuf, bool, bool)
                     config.bandwidth_policy = parse_bandwidth_policy(&format!("{kind} {limit}"))?;
                 }
             }
+            "--ftp-transfer-preview" => config.ftp_transfer_preview = true,
             "--version" => show_version = true,
             "--help" | "-h" => show_help = true,
             flag if flag.starts_with("--rate-limit-") => {
@@ -2833,6 +2865,7 @@ fn parse_cli_args(args: &[String]) -> Result<(ServerConfig, PathBuf, bool, bool)
     // Load from config file if provided, applying file defaults only where CLI didn't override
     if !config_path.is_empty() {
         let file_config = ServerConfig::from_file(config_path.to_str().unwrap_or(""))?;
+        config.ftp_transfer_preview |= file_config.ftp_transfer_preview;
         if !has_cli_port {
             config.port = file_config.port;
         }
@@ -2887,6 +2920,7 @@ fn print_usage() {
     eprintln!(
         "  --bandwidth P       Download bandwidth: `unlimited`, `fixed <bytes/sec>`, or `shared <total bytes/sec>` (default: unlimited)"
     );
+    eprintln!("  --ftp-transfer-preview  Allow typed FTP transfers on macOS");
     eprintln!("  --tls-cert-path PATH PEM server certificate (enables TLS with key)");
     eprintln!("  --tls-key-path PATH PEM server private key (enables TLS with certificate)");
     eprintln!("  --version           Show server and protocol version");
@@ -2942,6 +2976,20 @@ fn is_http_source(source: &str) -> bool {
     source.trim().split_once(':').is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
+}
+
+fn configured_core(config: &ServerConfig) -> io::Result<OpenedCore> {
+    let mut opened = open_core(&config.data_dir, config.bandwidth_policy)?;
+    if config.ftp_transfer_preview {
+        if !cfg!(target_os = "macos") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FTP transfer preview requires macOS",
+            ));
+        }
+        opened.core.engines.register(Box::new(ftp_attempt::Adapter));
+    }
+    Ok(opened)
 }
 
 fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Result<OpenedCore> {
@@ -3169,7 +3217,7 @@ fn run_standalone(config: ServerConfig) -> io::Result<()> {
     let tls_server = load_tls_server_config(&config)?;
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
-    let opened = open_core(&config.data_dir, config.bandwidth_policy)?;
+    let opened = configured_core(&config)?;
     let inspections = Arc::new(torrent_inspection::Inspector::new()?);
     let _inspection_shutdown = inspections.shutdown_guard();
     let origins = origin_credentials::Coordinator::production(&opened.core.repository)?;

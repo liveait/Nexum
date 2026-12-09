@@ -1,5 +1,8 @@
 //! Engine-aware FTP checkpoint persistence. File writers remain caller-owned.
 
+mod pause;
+pub use pause::{FtpPauseCheckpoint, FtpPauseCommit, FtpPauseRepair, FtpRepairedCheckpoint};
+
 use nexum_domain::TaskId;
 use nexum_engine::{
     EngineError,
@@ -10,7 +13,7 @@ use nexum_engine::{
     },
 };
 use nexum_storage::{
-    SqliteRepository, StorageError,
+    SqliteRepository, StorageError, TaskRepository,
     ftp_resume::{FtpAttempt, FtpCheckpoint, FtpCompletion, FtpLocatorState},
     origin::OriginRecord,
 };
@@ -68,6 +71,10 @@ impl std::fmt::Debug for FtpResumeAttempt {
 }
 
 impl FtpResumeAttempt {
+    pub fn matches_snapshot(&self, other: &Self) -> bool {
+        self.stored == other.stored
+    }
+
     pub fn generation(&self) -> &str {
         &self.stored.generation
     }
@@ -106,6 +113,27 @@ impl FtpResumeAttempt {
             .locator
             .as_ref()
             .and_then(|locator| locator.proof_generation.as_deref())
+    }
+
+    fn checkpoint_record(&self, proof: &FtpPrefixProof) -> Result<FtpCheckpoint, CoreError> {
+        if proof.binding() != self.binding()
+            || proof.attempt_generation() != self.generation()
+            || self
+                .proof()
+                .is_some_and(|previous| !proof.same_staging_objects(previous))
+        {
+            return Err(invalid());
+        }
+        if matches!(self.staging(), Some(FtpStagingView::Reserved(reservation)) if !proof.matches_staging_reservation(reservation))
+        {
+            return Err(invalid());
+        }
+        let progress = proof.progress();
+        Ok(FtpCheckpoint {
+            proof: proof.encode().map_err(|_| invalid())?,
+            trusted_bytes: progress.downloaded_bytes,
+            total_bytes: progress.total_bytes,
+        })
     }
 
     pub fn reserved_staging_protection(&self) -> Result<FtpReservedProtection, CoreError> {
@@ -225,7 +253,9 @@ pub(super) fn typed(stored: FtpAttempt) -> Result<FtpResumeAttempt, CoreError> {
                     let proof = proof.as_ref().ok_or_else(invalid)?;
                     let proof_generation =
                         locator.proof_generation.as_deref().ok_or_else(invalid)?;
-                    if proof_generation != proof.attempt_generation() {
+                    if proof_generation != proof.attempt_generation()
+                        || !proof.matches_staging_reservation(&reservation)
+                    {
                         return Err(invalid());
                     }
                     reservation
@@ -250,6 +280,103 @@ pub(super) fn typed(stored: FtpAttempt) -> Result<FtpResumeAttempt, CoreError> {
 }
 
 impl Core<SqliteRepository> {
+    pub fn ftp_binding_for_origin(
+        &self,
+        origin: &OriginRecord,
+    ) -> Result<FtpResumeBinding, CoreError> {
+        let id = TaskId::from(origin.task_id.clone());
+        if self.repository.active_origin(&id)?.as_ref() != Some(origin) {
+            return Err(invalid());
+        }
+        binding(origin, &self.repository.instance_id()?)
+    }
+
+    /// Claim only the selected origin and locator after Server has acquired
+    /// the parent lease. No filesystem or network work runs in this method.
+    pub fn claim_queued_ftp_staging(
+        &mut self,
+        origin: &OriginRecord,
+        expected: Option<&FtpResumeAttempt>,
+        reservation: &FtpStagingReservation,
+    ) -> Result<Option<FtpResumeAttempt>, CoreError> {
+        let binding = self.ftp_binding_for_origin(origin)?;
+        reservation
+            .reserved_protection(&binding)
+            .map_err(|_| invalid())?;
+        let id = TaskId::from(origin.task_id.clone());
+        let current = self
+            .tasks
+            .get(&id)
+            .ok_or_else(|| StorageError::NotFound(id.clone()))?;
+        let progress = expected
+            .and_then(FtpResumeAttempt::proof)
+            .map(FtpPrefixProof::progress)
+            .unwrap_or_default();
+        let mut scheduler = self.scheduler.clone();
+        let mut tasks = self.tasks.clone();
+        if !scheduler.claim_queued(&mut tasks, &id)? {
+            return Ok(None);
+        }
+        tasks.set_error(&id, None)?;
+        if current.progress != progress {
+            tasks.update_progress(&id, progress)?;
+        }
+        let stored = self.repository.claim_queued_ftp_staging(
+            &current.clone().into(),
+            origin,
+            expected.map(|attempt| &attempt.stored),
+            &reservation.encode().map_err(|_| invalid())?,
+        )?;
+        let claimed = typed(stored)?;
+        scheduler.reset_retry_count(&id);
+        self.tasks = tasks;
+        self.scheduler = scheduler;
+        Ok(Some(claimed))
+    }
+
+    /// Issue at most one reconnect to the current writer without releasing its slot.
+    pub fn retry_ftp_staging(&mut self, attempt: &FtpResumeAttempt) -> Result<bool, CoreError> {
+        let id = TaskId::from(attempt.binding().task_id.clone());
+        let task = self.tasks.get(&id).ok_or_else(invalid)?;
+        if task.state != nexum_task::TaskState::Downloading
+            || !matches!(attempt.staging(), Some(FtpStagingView::Held { .. }))
+            || attempt.completion().is_some()
+        {
+            return Err(invalid());
+        }
+        let guard = self.repository.guard_ftp_attempt(&attempt.stored)?;
+        if self.repository.get(&id)? != Some(task.clone().into()) {
+            return Err(invalid());
+        }
+        let mut scheduler = self.scheduler.clone();
+        let granted = scheduler.record_retry(&id, 1);
+        guard.release()?;
+        self.scheduler = scheduler;
+        Ok(granted)
+    }
+
+    /// Call after the transfer and its writer have stopped.
+    pub fn fail_ftp_staging(
+        &mut self,
+        attempt: &FtpResumeAttempt,
+        diagnostic: &str,
+    ) -> Result<(), CoreError> {
+        let id = TaskId::from(attempt.binding().task_id.clone());
+        let current = self
+            .tasks
+            .get(&id)
+            .ok_or_else(|| StorageError::NotFound(id.clone()))?;
+        let mut tasks = self.tasks.clone();
+        let mut scheduler = self.scheduler.clone();
+        tasks.set_error(&id, Some(diagnostic.to_owned()))?;
+        scheduler.fail_without_retry(&mut tasks, &id)?;
+        self.repository
+            .fail_ftp_staging(&current.clone().into(), &attempt.stored, diagnostic)?;
+        self.tasks = tasks;
+        self.scheduler = scheduler;
+        Ok(())
+    }
+
     pub fn load_ftp_attempt(&self, id: &TaskId) -> Result<Option<FtpResumeAttempt>, CoreError> {
         let origin = self.repository.active_origin(id)?.ok_or_else(invalid)?;
         self.repository.ftp_attempt(&origin)?.map(typed).transpose()
@@ -327,25 +454,16 @@ impl Core<SqliteRepository> {
         attempt: &FtpResumeAttempt,
         proof: &FtpPrefixProof,
     ) -> Result<FtpResumeAttempt, CoreError> {
-        if proof.binding() != attempt.binding()
-            || proof.attempt_generation() != attempt.generation()
-        {
-            return Err(invalid());
-        }
+        let checkpoint = attempt.checkpoint_record(proof)?;
         let id = TaskId::from(attempt.stored.origin.task_id.clone());
         let mut tasks = self.tasks.clone();
         tasks.update_progress(&id, proof.progress())?;
-        let progress = proof.progress();
-        let checkpoint = FtpCheckpoint {
-            proof: proof.encode().map_err(|_| invalid())?,
-            trusted_bytes: progress.downloaded_bytes,
-            total_bytes: progress.total_bytes,
-        };
         let saved = self
             .repository
             .save_ftp_checkpoint(&attempt.stored, &checkpoint)?;
+        let saved = typed(saved)?;
         self.tasks = tasks;
-        typed(saved)
+        Ok(saved)
     }
 
     /// The producer has completed and synced its held file; this commits proof

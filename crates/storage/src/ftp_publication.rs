@@ -169,7 +169,7 @@ fn immediate(db: &Connection) -> Result<Transaction<'_>, StorageError> {
     Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(database_error)
 }
 
-fn match_task(db: &Connection, expected: &StoredTask) -> Result<(), StorageError> {
+pub(super) fn match_task(db: &Connection, expected: &StoredTask) -> Result<(), StorageError> {
     let current = db.query_row(
         "SELECT id,source,destination,state,downloaded_bytes,total_bytes,speed_bytes_per_second,eta_seconds,last_error
          FROM tasks WHERE id=?1",
