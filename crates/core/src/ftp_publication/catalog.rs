@@ -552,7 +552,11 @@ impl Selection {
                     && task.destination.as_str() == origin.destination;
                 let stored_attempt = match obs.active_attempt() {
                     Ok(attempt) => attempt.cloned(),
-                    Err(message) if plan.is_none() && valid_active_binding => {
+                    Err(message)
+                        if plan.is_none()
+                            && valid_active_binding
+                            && obs.independent_completion().is_none() =>
+                    {
                         self.staging.diagnostic(message.to_owned());
                         return Err(inconsistent(message));
                     }
