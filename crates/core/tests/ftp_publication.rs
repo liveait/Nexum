@@ -235,9 +235,13 @@ fn reserved_recovery_protects_the_name_without_a_file_identity() {
         .unwrap()
         .encode()
         .unwrap();
-    owner
+    let previous = owner
         .claim_ftp_attempt_with_staging_reservation(&id(), None, token)
         .unwrap();
+    sql(
+        &fixture.0,
+        "UPDATE tasks SET downloaded_bytes=7, total_bytes=8",
+    );
     drop(owner);
 
     let mut restarted = open(&fixture.0);
@@ -246,6 +250,19 @@ fn reserved_recovery_protects_the_name_without_a_file_identity() {
         .unwrap();
     assert!(recovery.candidates.is_empty());
     assert!(recovery.prefix_candidates.is_empty());
+    assert_eq!(recovery.reserved_candidates.len(), 1);
+    assert_eq!(recovery.reserved_candidates[0].task_id(), &id());
+    let rearmed = restarted.load_ftp_attempt(&id()).unwrap().unwrap();
+    assert_ne!(rearmed.generation(), previous.generation());
+    assert_eq!(
+        rearmed.staging_owner_generation(),
+        Some(rearmed.generation())
+    );
+    assert_eq!(restarted.tasks.get(&id()).unwrap().state, TaskState::Queued);
+    assert_eq!(
+        restarted.repository.get(&id()).unwrap().unwrap().progress,
+        Progress::default()
+    );
     let parent = ftp::FtpNamespaceIdentity::of_directory(&directory).unwrap();
     assert!(
         recovery
@@ -1199,6 +1216,89 @@ fn prefix_recovery_is_separate_from_publication_and_protects_held_staging() {
     assert!(recovery.staging_protections.protects_file(&file));
     assert_eq!(recovery.staging_protections.protections().count(), 1);
     assert_eq!(recovery.staging_protections.instance_error(), None);
+}
+
+#[test]
+fn current_writer_projects_its_held_file_only_into_the_registered_binding_and_leaf() {
+    use nexum_core::{ftp_publication::FtpStagingProtectionCatalog, ftp_resume::FtpStagingView};
+    let (fixture, mut owner) = seeded_prefix();
+    let attempt = owner.load_ftp_attempt(&id()).unwrap().unwrap();
+    let Some(FtpStagingView::Held { reservation, .. }) = attempt.staging() else {
+        panic!("expected held attempt")
+    };
+    let dir = File::open(fixture.0.join("downloads")).unwrap();
+    let other = FtpStagingReservation::new(attempt.binding(), &dir, "unrelated").unwrap();
+    let mut catalog = FtpStagingProtectionCatalog::default();
+    assert!(catalog.update_held(&attempt).is_err());
+    catalog
+        .insert_reservation(attempt.binding(), &other)
+        .unwrap();
+    assert!(catalog.update_held(&attempt).is_err());
+    catalog.remove_operation(&attempt.binding().operation_id);
+    catalog
+        .insert_reservation(attempt.binding(), reservation)
+        .unwrap();
+    assert!(attempt.held_staging_protection().is_err());
+    catalog.update_held(&attempt).unwrap();
+    let file = ftp::FtpNamespaceIdentity::of_entry(&fixture.0.join("downloads/partial"))
+        .unwrap()
+        .unwrap();
+    assert!(catalog.protects_file(&file));
+    let rearmed = owner.rearm_ftp_attempt(&id(), &attempt).unwrap();
+    assert!(rearmed.held_staging_protection().is_ok());
+    assert!(catalog.update_held(&rearmed).is_err());
+}
+
+#[test]
+fn prefix_recovery_preserves_parked_states_and_restores_only_proven_progress() {
+    for (state, restored, runnable) in [
+        ("created", TaskState::Created, false),
+        ("failed", TaskState::Failed, false),
+        ("paused", TaskState::Paused, false),
+        ("completed", TaskState::Completed, false),
+        ("downloading", TaskState::Queued, true),
+        ("queued", TaskState::Queued, true),
+        ("retrying", TaskState::Queued, true),
+    ] {
+        let (fixture, owner) = seeded_prefix();
+        drop(owner);
+        sql(
+            &fixture.0,
+            &format!(
+                "UPDATE tasks SET state='{state}', downloaded_bytes=7, total_bytes=9, speed_bytes_per_second=2, eta_seconds=1"
+            ),
+        );
+        let mut restarted = open(&fixture.0);
+        let recovered = restarted
+            .recover_server_publications(|_| panic!("prefix entered HTTP recovery"))
+            .unwrap_or_else(|error| panic!("{state}: {error:?}"));
+        let task = restarted.repository.get(&id()).unwrap().unwrap();
+        assert_eq!(task.state, restored, "{state}");
+        assert_eq!(restarted.tasks.get(&id()).unwrap().state, restored);
+        assert_eq!(restarted.scheduler.queued_len(), usize::from(runnable));
+        assert_eq!(recovered.prefix_candidates.len(), usize::from(runnable));
+        assert_eq!(
+            recovered.paused_staging.len(),
+            usize::from(restored == TaskState::Paused)
+        );
+        assert!(recovered.reserved_candidates.is_empty());
+        if runnable || restored == TaskState::Paused {
+            assert_eq!(task.progress, Progress::new(5, Some(8)), "{state}");
+            assert_eq!(task.progress, restarted.tasks.get(&id()).unwrap().progress);
+        }
+        let file = ftp::FtpNamespaceIdentity::of_entry(&fixture.0.join("downloads/partial"))
+            .unwrap()
+            .unwrap();
+        if restored == TaskState::Completed {
+            // A prefix without a completed journal cannot hand off a completed task.
+            assert!(recovered.staging_protections.instance_error().is_some());
+        } else {
+            assert!(
+                recovered.staging_protections.protects_file(&file),
+                "{state}"
+            );
+        }
+    }
 }
 
 #[test]

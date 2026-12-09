@@ -59,6 +59,10 @@ impl FtpPublicationProtection {
         &self.file
     }
 
+    pub fn protected_leaves(&self) -> impl Iterator<Item = &str> {
+        self.leaves.iter().flatten().map(String::as_str)
+    }
+
     /// Probe the current objects at any recorded names, including replacements
     /// and symlinks themselves. Uses the filesystem's lookup equivalence.
     pub fn probe_named_entries(
@@ -95,6 +99,14 @@ impl FtpNamespaceIdentity {
 
     pub fn of_directory(directory: &File) -> std::result::Result<Self, EngineError> {
         platform::directory_identity(directory)
+    }
+
+    /// Look up one validated leaf relative to the held physical directory.
+    pub fn of_leaf(directory: &File, leaf: &str) -> std::result::Result<Option<Self>, EngineError> {
+        if !valid_leaf(leaf) {
+            return Err(EngineError::Failed("invalid FTP staging leaf".into()));
+        }
+        platform::entry_identity(Some(directory), Path::new(leaf))
     }
 
     /// Look up an existing object's identity without following the last entry.

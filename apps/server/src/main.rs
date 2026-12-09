@@ -2977,6 +2977,9 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
     for diagnostic in recovered.protections.diagnostics() {
         eprintln!("FTP publication recovery: {diagnostic}");
     }
+    for diagnostic in recovered.staging_protections.diagnostics() {
+        eprintln!("FTP staging recovery: {diagnostic}");
+    }
     let mut completed_cleanup = HashSet::new();
     for task in core.tasks.list().cloned().collect::<Vec<_>>() {
         if core
@@ -3011,8 +3014,16 @@ fn open_core(data_dir: &Path, bandwidth_policy: BandwidthPolicyKind) -> io::Resu
             }
         }
     }
-    let mut namespace = DownloadNamespace::new(recovered.protections);
-    let mut ftp = ftp_recovery::FtpRecoveryWorkers::from_candidates(recovered.candidates);
+    let mut namespace =
+        DownloadNamespace::new(recovered.protections, recovered.staging_protections);
+    let mut ftp = ftp_recovery::FtpRecoveryWorkers::from_candidates(
+        recovered.candidates,
+        recovered
+            .reserved_candidates
+            .into_iter()
+            .chain(recovered.prefix_candidates)
+            .chain(recovered.paused_staging),
+    );
     ftp.reserve(&mut namespace);
     Ok(OpenedCore {
         core,

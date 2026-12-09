@@ -198,14 +198,37 @@ impl FtpPrefixProof {
         binding: &FtpResumeBinding,
         owner_generation: &str,
     ) -> Result<FtpStagingProtection, FtpReceiveError> {
+        if !valid_arg(owner_generation, 256, false) || owner_generation == self.attempt_generation {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        self.bound_staging_protection(reservation, binding)
+    }
+
+    /// Projects the identity produced by an active writer into its already
+    /// registered reservation. This grants neither open nor resume authority.
+    pub fn writer_staging_protection(
+        &self,
+        reservation: &FtpStagingReservation,
+        binding: &FtpResumeBinding,
+        writer_generation: &str,
+    ) -> Result<FtpStagingProtection, FtpReceiveError> {
+        if writer_generation != self.attempt_generation {
+            return Err(FtpReceiveError::ResumeBindingMismatch);
+        }
+        self.bound_staging_protection(reservation, binding)
+    }
+
+    fn bound_staging_protection(
+        &self,
+        reservation: &FtpStagingReservation,
+        binding: &FtpResumeBinding,
+    ) -> Result<FtpStagingProtection, FtpReceiveError> {
         self.validate()?;
         reservation.validate()?;
         validate_binding(binding)?;
         if &self.binding != binding
             || &reservation.binding != binding
             || self.parent_identity != reservation.parent_identity
-            || !valid_arg(owner_generation, 256, false)
-            || owner_generation == self.attempt_generation
         {
             return Err(FtpReceiveError::ResumeBindingMismatch);
         }
