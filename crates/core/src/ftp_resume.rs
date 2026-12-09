@@ -13,7 +13,7 @@ use nexum_engine::{
     },
 };
 use nexum_storage::{
-    SqliteRepository, StorageError,
+    SqliteRepository, StorageError, TaskRepository,
     ftp_resume::{FtpAttempt, FtpCheckpoint, FtpCompletion, FtpLocatorState},
     origin::OriginRecord,
 };
@@ -328,9 +328,31 @@ impl Core<SqliteRepository> {
             &reservation.encode().map_err(|_| invalid())?,
         )?;
         let claimed = typed(stored)?;
+        scheduler.reset_retry_count(&id);
         self.tasks = tasks;
         self.scheduler = scheduler;
         Ok(Some(claimed))
+    }
+
+    /// Issue at most one reconnect to the current writer without releasing its slot.
+    pub fn retry_ftp_staging(&mut self, attempt: &FtpResumeAttempt) -> Result<bool, CoreError> {
+        let id = TaskId::from(attempt.binding().task_id.clone());
+        let task = self.tasks.get(&id).ok_or_else(invalid)?;
+        if task.state != nexum_task::TaskState::Downloading
+            || !matches!(attempt.staging(), Some(FtpStagingView::Held { .. }))
+            || attempt.completion().is_some()
+        {
+            return Err(invalid());
+        }
+        let guard = self.repository.guard_ftp_attempt(&attempt.stored)?;
+        if self.repository.get(&id)? != Some(task.clone().into()) {
+            return Err(invalid());
+        }
+        let mut scheduler = self.scheduler.clone();
+        let granted = scheduler.record_retry(&id, 1);
+        guard.release()?;
+        self.scheduler = scheduler;
+        Ok(granted)
     }
 
     /// Call after the transfer and its writer have stopped.
@@ -347,8 +369,7 @@ impl Core<SqliteRepository> {
         let mut tasks = self.tasks.clone();
         let mut scheduler = self.scheduler.clone();
         tasks.set_error(&id, Some(diagnostic.to_owned()))?;
-        tasks.transition(&id, nexum_task::TaskState::Failed)?;
-        scheduler.forget_task(&id, nexum_task::TaskState::Downloading);
+        scheduler.fail_without_retry(&mut tasks, &id)?;
         self.repository
             .fail_ftp_staging(&current.clone().into(), &attempt.stored, diagnostic)?;
         self.tasks = tasks;

@@ -201,6 +201,7 @@ impl Core<SqliteRepository> {
             self.repository
                 .resume_ftp_checkpoint(&current, &paused.stored)?,
         )?;
+        scheduler.reset_retry_count(&current.id);
         self.tasks = tasks;
         self.scheduler = scheduler;
         Ok(Some(resumed))

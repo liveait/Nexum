@@ -1596,6 +1596,26 @@ fn queued_locator_claim_and_failed_worker_settlement_commit_only_at_the_current_
         .unwrap();
     assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Downloading);
     assert_eq!(core.scheduler.active_len(), 1);
+    let parent = File::open(&fixture.0).unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(fixture.0.join("partial"))
+        .unwrap();
+    let initial = proof(&mut file, &parent, &claim, 0);
+    let claim = core.save_ftp_checkpoint(&claim, &initial).unwrap();
+    core.drain_scheduler_events();
+    assert!(core.retry_ftp_staging(&claim).unwrap());
+    assert!(!core.retry_ftp_staging(&claim).unwrap());
+    assert_eq!(
+        core.drain_scheduler_events(),
+        vec![nexum_scheduler::SchedulerEvent::Retrying {
+            task_id: id.clone(),
+            attempt: 1
+        }]
+    );
+    assert_eq!(core.scheduler.active_len(), 1);
     // A later durable owner invalidates a pending failure from this worker.
     core.repository
         .claim_ftp_attempt_with_locator(
@@ -1604,10 +1624,18 @@ fn queued_locator_claim_and_failed_worker_settlement_commit_only_at_the_current_
             None,
         )
         .unwrap();
+    assert!(core.retry_ftp_staging(&claim).is_err());
     assert!(core.fail_ftp_staging(&claim, "transfer stopped").is_err());
+    assert!(core.drain_scheduler_events().is_empty());
     assert_eq!(core.scheduler.active_len(), 1);
     let current = core.load_ftp_attempt(&id).unwrap().unwrap();
     core.fail_ftp_staging(&current, "transfer stopped").unwrap();
+    assert_eq!(
+        core.drain_scheduler_events(),
+        vec![nexum_scheduler::SchedulerEvent::Failed {
+            task_id: id.clone()
+        }]
+    );
     assert_eq!(core.scheduler.active_len(), 0);
     assert_eq!(
         core.repository.get(&id).unwrap().unwrap().state,
