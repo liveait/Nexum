@@ -70,6 +70,7 @@ enum Settlement {
 pub(super) struct Owner {
     origin: OriginRecord,
     pause: mpsc::Sender<()>,
+    pause_requested: AtomicBool,
     cancelled: AtomicBool,
     control: Mutex<FtpTransferControl>,
     joined: (Mutex<Option<Settlement>>, Condvar),
@@ -316,6 +317,7 @@ fn claim(s: &mut ServerState, id: &TaskId, resume: bool) -> Result<Option<Launch
     let owner = Arc::new(Owner {
         origin,
         pause,
+        pause_requested: AtomicBool::new(false),
         control: Mutex::default(),
         cancelled: AtomicBool::new(false),
         joined: (Mutex::new(None), Condvar::new()),
@@ -365,20 +367,42 @@ pub(super) fn route(
             .filter(|entry| entry.origin == origin)
             .ok_or_else(busy)?;
         if request.method == "task.resume" {
-            if task_state == TaskState::Downloading {
-                if entry
+            let owner = entry.owner.clone();
+            if let Some(owner) = &owner
+                && owner.pause_requested.load(Ordering::Acquire)
+            {
+                drop(s);
+                match owner.wait(Instant::now() + HTTP_CONTROL_WAIT_TIMEOUT)? {
+                    Settlement::Paused => {}
+                    Settlement::Completed => return Ok(false),
+                    _ => return Err(busy()),
+                }
+                s = state.lock_state();
+                if typed_origin(&s, id)?.as_ref() != Some(&origin) {
+                    return Err(busy());
+                }
+                let entry = s.ftp.network.entries.get(id).ok_or_else(busy)?;
+                if !entry
                     .owner
                     .as_ref()
-                    .is_some_and(|o| *o.joined.0.lock().unwrap() == Some(Settlement::Unresolved))
+                    .is_some_and(|current| Arc::ptr_eq(current, owner))
+                {
+                    return Ok(false);
+                }
+            }
+            match s.core.tasks.get(id).ok_or_else(busy)?.state {
+                TaskState::Downloading
+                    if owner.as_ref().is_some_and(|o| {
+                        *o.joined.0.lock().unwrap() == Some(Settlement::Unresolved)
+                    }) =>
                 {
                     return Err(RpcErrorObject::internal_error(
                         "FTP worker exited with an unresolved durable disposition; inspect staging before removal",
                     ));
                 }
-                return Ok(false);
-            }
-            if task_state != TaskState::Paused {
-                return Err(busy());
+                TaskState::Downloading => return Ok(false),
+                TaskState::Paused => {}
+                _ => return Err(busy()),
             }
             let launch = claim(&mut s, id, true)?;
             drop(s);
@@ -397,9 +421,11 @@ pub(super) fn route(
             return Ok(true);
         }
         let owner = owner.ok_or_else(busy)?;
+        if !owner.pause_requested.swap(true, Ordering::AcqRel) {
+            let _ = owner.pause.send(());
+        }
         drop(s);
         let deadline = Instant::now() + HTTP_CONTROL_WAIT_TIMEOUT;
-        let _ = owner.pause.send(());
         match owner.wait(deadline)? {
             Settlement::Paused => Ok(true),
             Settlement::Completed => Ok(false),
