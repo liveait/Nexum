@@ -21,6 +21,13 @@ use std::{
 
 const ROOT: &str = "NEXUM_TEST_FTP_PRODUCER_ROOT";
 
+fn park() -> ! {
+    println!("NEXUM-FTP-PARKED");
+    std::io::stdout().flush().unwrap();
+    let _ = std::io::stdin().read_exact(&mut [0]);
+    panic!("producer released without kill");
+}
+
 pub fn child_mode() -> bool {
     let Some(root) = std::env::var_os(ROOT) else {
         return false;
@@ -31,7 +38,25 @@ pub fn child_mode() -> bool {
         .unwrap()
         .parse()
         .unwrap();
-    let linked = std::env::var("NEXUM_TEST_FTP_POINT").unwrap() != "source";
+    let point = std::env::var("NEXUM_TEST_FTP_POINT").unwrap();
+    if point == "proof" {
+        let mut owner = producer::Owner::with_repository(
+            nexum_core::nexum_scheduler::SchedulerConfig::default(),
+            nexum_core::nexum_storage::SqliteRepository::open(root.join("data/nexum.sqlite"))
+                .unwrap(),
+        )
+        .unwrap();
+        let parent = root.join(&id).canonicalize().unwrap();
+        producer::receive_with_locator(
+            &id.into(),
+            &mut owner,
+            &parent.join("final"),
+            "source",
+            endpoint,
+        );
+        park();
+    }
+    let linked = point != "source";
     producer::with_prepared(
         &root.join("data/nexum.sqlite"),
         &root.join(&id).join("final"),
@@ -46,10 +71,7 @@ pub fn child_mode() -> bool {
                     .unwrap();
                 assert!(control.is_committed());
             }
-            println!("NEXUM-FTP-PARKED");
-            std::io::stdout().flush().unwrap();
-            let _ = std::io::stdin().read_exact(&mut [0]);
-            panic!("producer released without kill");
+            park()
         },
     );
     true
@@ -93,13 +115,16 @@ pub fn prepare(
     let status = child.wait().unwrap();
     drop(gate);
     reader.join().unwrap();
-    ready.expect("producer never reached the durable prepared intent");
+    ready.expect("producer never reached the selected durable boundary");
     killed.unwrap();
     assert_eq!(status.signal(), Some(9));
     server.join().unwrap();
     assert!(TcpStream::connect(endpoint).is_err());
     let inode = fs::metadata(parent.join("source")).unwrap().ino();
-    assert_eq!(parent.join("final").exists(), point != "source");
+    assert_eq!(
+        parent.join("final").exists(),
+        !matches!(point, "source" | "proof")
+    );
     if point == "final" {
         fs::remove_file(parent.join("source")).unwrap();
     }

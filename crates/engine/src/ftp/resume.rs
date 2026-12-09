@@ -189,6 +189,10 @@ impl FtpPrefixProof {
         Progress::new(self.trusted_bytes, self.total_bytes)
     }
 
+    pub(super) fn identifies_objects(&self, parent: &FileIdentity, file: &FileIdentity) -> bool {
+        &self.parent_identity == parent && &self.partial_identity == file
+    }
+
     /// Projects only namespace protection for a staging entry. The caller must
     /// first CAS the current owner generation during recovery. That generation
     /// must differ from the generation that produced this proof.

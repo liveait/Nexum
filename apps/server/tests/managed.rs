@@ -1133,6 +1133,31 @@ mod ftp_recovery;
 
 #[cfg(target_os = "macos")]
 #[test]
+fn ftp_managed_recovers_after_completion_before_first_intent() {
+    if ftp_recovery::child_mode() {
+        return;
+    }
+    let dir = TestDir::new();
+    let inode = ftp_recovery::prepare(
+        &dir.root,
+        "ftp_managed_recovers_after_completion_before_first_intent",
+        "proof",
+        "ftp",
+        |cmd| {
+            let _spawn = PROCESS_SPAWN.lock().unwrap();
+            cmd.spawn().unwrap()
+        },
+    );
+    let mut child = ManagedChild::start(&dir.data);
+    ftp_recovery::check_completed(&dir.root, "ftp", inode, true, || {
+        child.call("task.get", Some(json!({"id":"ftp"})))
+    });
+    child.eof();
+    assert!(child.exit(Duration::from_secs(3)).success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn ftp_recovery_managed_converges_after_eof_shutdown_and_restart() {
     if ftp_recovery::child_mode() {
         return;

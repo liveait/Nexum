@@ -4467,6 +4467,68 @@ fn ftp_healthy_publication_survives_damaged_orphan_in_server() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn ftp_restart_between_completion_proof_and_intent_uses_only_original_staging() {
+    if ftp_recovery::child_mode() {
+        return;
+    }
+    let _guard = server_test_guard();
+    for case in ["original", "replacement", "occupied-final"] {
+        let dir = TestDir::new();
+        let inode = ftp_recovery::prepare(
+            &dir.root,
+            "ftp_restart_between_completion_proof_and_intent_uses_only_original_staging",
+            "proof",
+            "ftp",
+            |cmd| cmd.spawn().unwrap(),
+        );
+        let parent = dir.root.join("ftp");
+        let db = rusqlite::Connection::open(dir.data.join("nexum.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM ftp_publications", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        if case == "replacement" {
+            fs::rename(parent.join("source"), parent.join("original")).unwrap();
+            fs::write(parent.join("source"), b"new file").unwrap();
+        }
+        if case == "occupied-final" {
+            fs::hard_link(parent.join("source"), parent.join("final")).unwrap();
+        }
+        let server = ServerProcess::start(dir.path());
+        server.wait_for_state(
+            "ftp",
+            if case == "original" {
+                "Completed"
+            } else {
+                "Failed"
+            },
+        );
+        if case == "replacement" {
+            assert_eq!(fs::read(parent.join("source")).unwrap(), b"new file");
+            assert_eq!(fs::read(parent.join("original")).unwrap(), b"firstend");
+            assert!(!parent.join("final").exists());
+            let cause: String = db
+                .query_row("SELECT last_error FROM tasks WHERE id='ftp'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(!cause.is_empty());
+        } else if case == "occupied-final" {
+            assert_eq!(fs::read(parent.join("source")).unwrap(), b"firstend");
+            assert_eq!(fs::read(parent.join("final")).unwrap(), b"firstend");
+        } else {
+            ftp_recovery::check_completed(&dir.root, "ftp", inode, true, || {
+                server.call("task.get", Some(json!({"id":"ftp"})))
+            });
+            ftp_recovery::check_digest(&parent.join("final"), |cmd| cmd.spawn().unwrap());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn ftp_proof_only_renamed_parent_allows_unrelated_http_and_protects_alias() {
     use nexum_core::{Core, nexum_scheduler::SchedulerConfig};
     let _guard = server_test_guard();
@@ -4522,7 +4584,9 @@ fn ftp_proof_only_renamed_parent_allows_unrelated_http_and_protects_alias() {
         std::io::ErrorKind::WouldBlock
     );
     assert_eq!(fs::read(alias).unwrap(), b"firstend");
-    assert_eq!(server.task_state("ftp"), "Queued");
+    assert_eq!(server.task_state("ftp"), "Failed");
+    let task = server.call("task.get", Some(json!({"id":"ftp"})));
+    assert!(task["error"].as_str().unwrap().contains("staging locator"));
 }
 
 #[test]

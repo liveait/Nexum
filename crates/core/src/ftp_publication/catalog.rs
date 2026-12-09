@@ -182,15 +182,24 @@ impl FtpProtectionCatalog {
         plan: &FtpPublicationPlan,
         prepared: bool,
     ) -> Result<Arc<FtpPublicationProtection>, CoreError> {
-        let parent = Path::new(&plan.binding().destination)
+        self.install_named(plan.binding(), plan.protection(), prepared)
+    }
+
+    fn install_named(
+        &mut self,
+        binding: &FtpResumeBinding,
+        protection: FtpPublicationProtection,
+        pending: bool,
+    ) -> Result<Arc<FtpPublicationProtection>, CoreError> {
+        let parent = Path::new(&binding.destination)
             .parent()
             .ok_or_else(invalid)?;
-        let protection = Arc::new(plan.protection());
+        let protection = Arc::new(protection);
         self.entries.push(Entry {
             protection: protection.clone(),
             parent: parent.to_owned(),
             named: true,
-            excluding_operation: prepared.then(|| plan.binding().operation_id.clone()),
+            excluding_operation: pending.then(|| binding.operation_id.clone()),
             quarantined: false,
         });
         Ok(protection)
@@ -210,10 +219,16 @@ impl FtpProtectionCatalog {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum RecoverySource {
+    Prepared(FtpPublicationPlan),
+    Staged(ftp::FtpStagedCompletion),
+}
+
 pub struct FtpRecoveryCandidate {
     pub(super) task: StoredTask,
     pub(super) attempt: FtpResumeAttempt,
-    pub(super) plan: FtpPublicationPlan,
+    pub(super) source: RecoverySource,
     protection: Arc<FtpPublicationProtection>,
 }
 
@@ -404,15 +419,59 @@ impl Selection {
                         self.prepared.push(FtpRecoveryCandidate {
                             task: task.clone(),
                             attempt,
-                            plan,
+                            source: RecoverySource::Prepared(plan),
                             protection,
                         });
                     }
                 } else if attempt.as_ref().is_some_and(|a| a.completion().is_some()) {
-                    self.catalog.install_proof(
-                        independent_protection(obs, instance).ok_or_else(invalid)?,
-                        false,
-                    );
+                    let attempt = attempt.ok_or_else(invalid)?;
+                    if let Some(crate::ftp_resume::FtpStagingView::Held { reservation, .. }) =
+                        attempt.staging()
+                    {
+                        if !valid_active_binding {
+                            return Err(invalid());
+                        }
+                        let staged = ftp::FtpStagedCompletion::from_proofs(
+                            &FtpCompletionRequest {
+                                binding: attempt.binding(),
+                                attempt_generation: attempt
+                                    .completion_generation()
+                                    .ok_or_else(invalid)?,
+                            },
+                            attempt.completion().ok_or_else(invalid)?,
+                            reservation,
+                            attempt.proof().ok_or_else(invalid)?,
+                        )
+                        .map_err(engine_error)?;
+                        let pending = matches!(
+                            task.state,
+                            TaskState::Downloading | TaskState::Queued | TaskState::Retrying
+                        );
+                        let protection = self.catalog.install_named(
+                            attempt.binding(),
+                            staged.protection(),
+                            pending,
+                        )?;
+                        if pending {
+                            self.prepared.push(FtpRecoveryCandidate {
+                                task: task.clone(),
+                                attempt,
+                                source: RecoverySource::Staged(staged),
+                                protection,
+                            });
+                        }
+                    } else {
+                        self.catalog.install_proof(
+                            independent_protection(obs, instance).ok_or_else(invalid)?,
+                            false,
+                        );
+                        if !matches!(task.state, TaskState::Created | TaskState::Completed) {
+                            let message = "FTP completion has no trusted staging locator for offline publication";
+                            self.catalog.errors.push(message.into());
+                            self.failures
+                                .push((task.clone(), origin.clone(), message.into()));
+                        }
+                    }
                 } else if let Some(attempt) = attempt {
                     if attempt.proof().is_none() {
                         if matches!(

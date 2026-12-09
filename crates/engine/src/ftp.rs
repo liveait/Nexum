@@ -6,8 +6,8 @@ mod resume;
 pub use completion::{
     FtpCompletionGuard, FtpCompletionProof, FtpCompletionRequest, FtpNamespaceIdentity,
     FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection, FtpPublicationRequest,
-    FtpPublishedCompletion, FtpRecoveryObjects, publish_completion_with_guard, receive_complete,
-    reconcile_publication_with_guard, resume_complete, verify_completion,
+    FtpPublishedCompletion, FtpRecoveryObjects, FtpStagedCompletion, publish_completion_with_guard,
+    receive_complete, reconcile_publication_with_guard, resume_complete, verify_completion,
     verify_completion_with_guard,
 };
 pub use resume::{

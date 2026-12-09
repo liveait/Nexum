@@ -18,14 +18,96 @@ pub struct FtpPublicationRequest<'a> {
 #[derive(Clone)]
 pub struct FtpPublicationPlan(PlanData);
 
+/// Bounded startup evidence for a completed receive whose first publication intent
+/// has not yet been written. The recorded staging name is the only lookup source.
+#[derive(Clone)]
+pub struct FtpStagedCompletion {
+    proof: FtpCompletionProof,
+    staging: String,
+    destination: String,
+}
+
+impl FtpStagedCompletion {
+    pub fn from_proofs(
+        request: &FtpCompletionRequest<'_>,
+        proof: &FtpCompletionProof,
+        reservation: &FtpStagingReservation,
+        prefix: &FtpPrefixProof,
+    ) -> Result<Self> {
+        proof.check_request(request)?;
+        let reserved = reservation.reserved_protection(request.binding)?;
+        let identity = proof.protection_for(request)?;
+        let destination = destination_leaf(&request.binding.destination)?;
+        if prefix.binding() != request.binding
+            || !prefix.identifies_objects(&proof.inner.parent_identity, &proof.inner.file_identity)
+            || reserved.parent_identity() != identity.parent_identity()
+            || reserved.staging_leaf() == destination
+        {
+            return Err(FtpPublicationError::AuthorizationMismatch);
+        }
+        Ok(Self {
+            proof: proof.clone(),
+            staging: reserved.staging_leaf().to_owned(),
+            destination: destination.to_owned(),
+        })
+    }
+
+    pub fn protection(&self) -> FtpPublicationProtection {
+        FtpPublicationProtection {
+            leaves: Some([self.staging.clone(), self.destination.clone()]),
+            ..FtpPublicationProtection::from_proof(&self.proof.inner)
+        }
+    }
+
+    pub fn open_recovery_objects(&self, private_data_dir: &Path) -> Result<FtpRecoveryObjects> {
+        let directory = platform::open_recovery_parent(&self.proof.inner, private_data_dir)?;
+        let file = check_leaf(&directory, &self.staging, &self.proof)?;
+        Ok(FtpRecoveryObjects {
+            directory,
+            file,
+            prior_intent: false,
+        })
+    }
+
+    pub fn prepare(
+        &self,
+        objects: &FtpRecoveryObjects,
+        request: FtpPublicationRequest<'_>,
+    ) -> Result<FtpPublicationPlan> {
+        if request.proof.inner != self.proof.inner {
+            return Err(FtpPublicationError::AuthorizationMismatch);
+        }
+        FtpPublicationPlan::prepare(objects.file(), objects.directory(), &self.staging, request)
+    }
+}
+
 /// Held objects selected for offline recovery. Publication still revalidates
 /// them under a fresh guard with an independently authorized request.
 pub struct FtpRecoveryObjects {
+    prior_intent: bool,
     directory: File,
     file: File,
 }
 
 impl FtpRecoveryObjects {
+    /// Only an intent that existed before this claim may adopt an already-linked final.
+    pub fn publish_with_guard<G: FtpCompletionGuard>(
+        &self,
+        plan: &FtpPublicationPlan,
+        request: FtpPublicationRequest<'_>,
+        control: &FtpTransferControl,
+        guard: impl FnOnce() -> std::result::Result<G, FtpReceiveError>,
+    ) -> Result<FtpPublishedCompletion> {
+        Publication {
+            directory: &self.directory,
+            plan,
+            request,
+            control,
+            reconcile: self.prior_intent,
+        }
+        .run(guard, digest, File::sync_all)
+    }
+
     pub fn directory(&self) -> &File {
         &self.directory
     }
@@ -227,9 +309,13 @@ impl FtpPublicationPlan {
         private_data_dir: &Path,
     ) -> Result<FtpRecoveryObjects> {
         self.check_request(request)?;
-        let directory = platform::open_recovery_parent(self, private_data_dir)?;
+        let directory = platform::open_recovery_parent(&self.0.completion, private_data_dir)?;
         let (file, _) = self.locate_file(&directory, request.proof, true)?;
-        Ok(FtpRecoveryObjects { directory, file })
+        Ok(FtpRecoveryObjects {
+            directory,
+            file,
+            prior_intent: true,
+        })
     }
 
     pub fn protection(&self) -> FtpPublicationProtection {
@@ -619,8 +705,8 @@ mod platform {
         FtpPublicationError::Namespace(error.kind())
     }
 
-    fn open_parent(plan: &FtpPublicationPlan) -> Result<File> {
-        let parent = Path::new(&plan.binding().destination)
+    fn open_parent(completion: &CompletionData) -> Result<File> {
+        let parent = Path::new(&completion.binding.destination)
             .parent()
             .ok_or(FtpPublicationError::InvalidPlan)?;
         // Refuse symlinks at every component, including ancestor directories.
@@ -629,14 +715,14 @@ mod platform {
             .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
             .open(parent)
             .map_err(fs_error)?;
-        if held_identity(&named, true)? != plan.0.completion.parent_identity {
+        if held_identity(&named, true)? != completion.parent_identity {
             return Err(FtpReceiveError::FileIdentityMismatch.into());
         }
         Ok(named)
     }
 
     pub(super) fn check_parent(held: &File, plan: &FtpPublicationPlan) -> Result<()> {
-        let _named = open_parent(plan)?;
+        let _named = open_parent(&plan.0.completion)?;
         if held_identity(held, true)? != plan.0.completion.parent_identity {
             return Err(FtpReceiveError::FileIdentityMismatch.into());
         }
@@ -644,10 +730,10 @@ mod platform {
     }
 
     pub(super) fn open_recovery_parent(
-        plan: &FtpPublicationPlan,
+        completion: &CompletionData,
         private_data_dir: &Path,
     ) -> Result<File> {
-        let directory = open_parent(plan)?;
+        let directory = open_parent(completion)?;
         // The configured data path can itself use another spelling or a
         // symlink. Compare its physical directory to each held ancestor.
         let private = File::options()
@@ -657,7 +743,7 @@ mod platform {
             .map_err(fs_error)?;
         let private_id = held_identity(&private, true)?;
         let mut ancestor = directory.try_clone().map_err(fs_error)?;
-        let mut ancestor_id = plan.0.completion.parent_identity.clone();
+        let mut ancestor_id = completion.parent_identity.clone();
         loop {
             if ancestor_id == private_id {
                 return Err(FtpPublicationError::Namespace(
@@ -896,7 +982,7 @@ mod platform {
 #[cfg(not(target_os = "macos"))]
 mod platform {
     use super::*;
-    pub(super) fn open_recovery_parent(_: &FtpPublicationPlan, _: &Path) -> Result<File> {
+    pub(super) fn open_recovery_parent(_: &CompletionData, _: &Path) -> Result<File> {
         Err(FtpPublicationError::UnsupportedPlatform)
     }
     pub(super) fn directory_identity(

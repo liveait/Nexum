@@ -10,7 +10,7 @@ use resume::{digest, held_identity, prepare_resume, validate_binding};
 mod publication;
 pub use publication::{
     FtpNamespaceIdentity, FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection,
-    FtpPublicationRequest, FtpPublishedCompletion, FtpRecoveryObjects,
+    FtpPublicationRequest, FtpPublishedCompletion, FtpRecoveryObjects, FtpStagedCompletion,
     publish_completion_with_guard, reconcile_publication_with_guard,
 };
 
