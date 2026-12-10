@@ -2179,7 +2179,7 @@ fn dispatch_inspection_request(
 ) -> Option<RpcResponse> {
     // Only verified authentication configuration determines scope. Optional,
     // unverified credential fields never grant a separate principal.
-    let (inspections, principal) = {
+    let (inspections, principal, ftp_preview_registered) = {
         let locked = state.lock_state();
         if let Err(error) = locked.authentication.authorize(request) {
             return reply_error(request, error);
@@ -2191,12 +2191,17 @@ fn dispatch_inspection_request(
             } else {
                 torrent_inspection::Principal::Anonymous
             },
+            locked
+                .core
+                .engines
+                .ftp_session_factory_for_protocol("ftp")
+                .is_ok(),
         )
     };
     let params = request.params.as_ref().unwrap_or(&serde_json::Value::Null);
     let result = match request.method.as_str() {
         "server.capabilities" => {
-            let mut capabilities = origin_credentials::capabilities(tls);
+            let mut capabilities = origin_credentials::capabilities(tls, ftp_preview_registered);
             capabilities["torrent_inspect"] = torrent_inspection::Inspector::capabilities();
             Ok(capabilities)
         }

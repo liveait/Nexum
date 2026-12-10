@@ -399,14 +399,15 @@ pub fn project(state: &ServerState, task: &DownloadTask) -> Value {
     serde_json::to_value(view).expect("task view serializes")
 }
 
-pub fn capabilities(tls: bool) -> Value {
+pub fn capabilities(tls: bool, ftp_preview_registered: bool) -> Value {
     json!({
         "create_transfer": {"versions": [1]},
         "ftp": {
             "metadata_create": true,
             "durable_credentials": tls && SystemProvider.durable(),
             "security": ["plain"],
-            "transfer": false
+            "transfer": false,
+            "transfer_preview": cfg!(target_os = "macos") && ftp_preview_registered
         }
     })
 }
