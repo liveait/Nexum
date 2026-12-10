@@ -79,7 +79,7 @@ fn schema_four_migration_preserves_existing_checkpoint_and_progress() {
     let expected = repo.save_ftp_checkpoint(&attempt, &checkpoint()).unwrap();
     drop(repo);
     let db = rusqlite::Connection::open(fixture.db()).unwrap();
-    db.execute_batch("DROP TABLE ftp_publications; ALTER TABLE ftp_attempts DROP COLUMN publication_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_authorization; ALTER TABLE ftp_attempts DROP COLUMN completion_seen; ALTER TABLE ftp_attempts DROP COLUMN completion_version; ALTER TABLE ftp_attempts DROP COLUMN completion_proof; ALTER TABLE ftp_attempts DROP COLUMN completion_generation; ALTER TABLE ftp_attempts DROP COLUMN completion_bytes; UPDATE schema_version SET version=4;").unwrap();
+    db.execute_batch("DROP TABLE ftp_publications; ALTER TABLE ftp_attempts DROP COLUMN staging_locator; ALTER TABLE ftp_attempts DROP COLUMN staging_locator_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_authorization; ALTER TABLE ftp_attempts DROP COLUMN completion_seen; ALTER TABLE ftp_attempts DROP COLUMN completion_version; ALTER TABLE ftp_attempts DROP COLUMN completion_proof; ALTER TABLE ftp_attempts DROP COLUMN completion_generation; ALTER TABLE ftp_attempts DROP COLUMN completion_bytes; UPDATE schema_version SET version=4;").unwrap();
     drop(db);
     let repo = SqliteRepository::open(fixture.db()).unwrap();
     assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(expected));
@@ -90,6 +90,129 @@ fn schema_four_migration_preserves_existing_checkpoint_and_progress() {
             .progress
             .downloaded_bytes,
         5
+    );
+}
+
+#[test]
+fn schema_six_migration_preserves_attempt_completion_and_publication_without_locator() {
+    let fixture = Fixture::new();
+    let mut repo = SqliteRepository::open(fixture.db()).unwrap();
+    let origin = create(&mut repo);
+    let attempt = repo.claim_ftp_attempt(&origin, None).unwrap();
+    let attempt = repo.save_ftp_checkpoint(&attempt, &checkpoint()).unwrap();
+    let completion = FtpCompletion {
+        proof: b"opaque-completion".to_vec(),
+        producing_generation: attempt.generation.clone(),
+        trusted_bytes: 8,
+    };
+    let attempt = repo.save_ftp_completion(&attempt, &completion).unwrap();
+    let mut task = repo.get(&TaskId::from("ftp")).unwrap().unwrap();
+    task.state = nexum_task::TaskState::Downloading;
+    repo.update(task.clone()).unwrap();
+    let expected = repo
+        .prepare_ftp_publication(&task, &attempt, &random_id().unwrap(), b"publication plan")
+        .unwrap();
+    drop(repo);
+    downgrade_to_schema_six(&fixture.db());
+
+    let mut repo = SqliteRepository::open(fixture.db()).unwrap();
+    let version: i64 = rusqlite::Connection::open(fixture.db())
+        .unwrap()
+        .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    let migrated = repo.ftp_attempt(&origin).unwrap().unwrap();
+    assert_eq!(migrated, expected);
+    assert!(!migrated.locator_expected);
+    assert!(migrated.locator.is_none());
+    assert!(
+        repo.claim_ftp_attempt_with_locator(&origin, Some(&migrated), None)
+            .is_err()
+    );
+    assert_eq!(migrated.checkpoint, Some(checkpoint()));
+    assert_eq!(migrated.completion, Some(completion));
+    assert!(migrated.publication.is_some());
+    assert_eq!(
+        repo.get(&TaskId::from("ftp"))
+            .unwrap()
+            .unwrap()
+            .progress
+            .downloaded_bytes,
+        8
+    );
+    let worker = nexum_storage::ftp_publication::FtpPublicationWorkerRepository::open_existing(
+        &fixture.db(),
+        &migrated.instance_id,
+    )
+    .unwrap();
+    worker
+        .guard_ftp_publication(&task, &migrated)
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn schema_six_locator_migration_failure_rolls_back_schema_and_retry_preserves_attempt() {
+    let fixture = Fixture::new();
+    let mut repo = SqliteRepository::open(fixture.db()).unwrap();
+    let origin = create(&mut repo);
+    let attempt = repo.claim_ftp_attempt(&origin, None).unwrap();
+    let attempt = repo.save_ftp_checkpoint(&attempt, &checkpoint()).unwrap();
+    let completion = FtpCompletion {
+        proof: b"opaque-completion".to_vec(),
+        producing_generation: attempt.generation.clone(),
+        trusted_bytes: 8,
+    };
+    let attempt = repo.save_ftp_completion(&attempt, &completion).unwrap();
+    let mut task = repo.get(&TaskId::from("ftp")).unwrap().unwrap();
+    task.state = nexum_task::TaskState::Downloading;
+    repo.update(task.clone()).unwrap();
+    let expected = repo
+        .prepare_ftp_publication(&task, &attempt, &random_id().unwrap(), b"publication plan")
+        .unwrap();
+    drop(repo);
+    downgrade_to_schema_six(&fixture.db());
+
+    let db = rusqlite::Connection::open(fixture.db()).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_locator_migration BEFORE UPDATE OF version ON schema_version WHEN NEW.version=7 BEGIN SELECT RAISE(ABORT,'reject locator migration'); END").unwrap();
+    let before = migration_snapshot(&db);
+    let schema_before: Vec<(String, Option<String>)> = db
+        .prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(SqliteRepository::open(fixture.db()).is_err());
+    assert_eq!(migration_snapshot(&db), before);
+    let schema_after: Vec<(String, Option<String>)> = db
+        .prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(schema_after, schema_before);
+    assert_eq!(
+        db.query_row("SELECT version FROM schema_version", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    db.execute_batch("DROP TRIGGER reject_locator_migration")
+        .unwrap();
+    drop(db);
+
+    let repo = SqliteRepository::open(fixture.db()).unwrap();
+    assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(expected));
+    assert_eq!(
+        repo.get(&TaskId::from("ftp"))
+            .unwrap()
+            .unwrap()
+            .progress
+            .downloaded_bytes,
+        8
     );
 }
 
@@ -131,30 +254,65 @@ fn completion_transaction_failure_and_task_recreation_preserve_isolation() {
 }
 
 fn migration_snapshot(db: &rusqlite::Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
-    [
+    let mut tables = vec![
         "schema_version",
         "origin_instance",
         "task_origins",
         "tasks",
         "ftp_attempts",
-    ]
-    .iter()
-    .map(|table| {
-        let mut query = db
-            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+    ];
+    let has_publications: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ftp_publications')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if has_publications {
+        tables.push("ftp_publications");
+    }
+    tables
+        .iter()
+        .map(|table| {
+            let mut query = db
+                .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let count = query.column_count();
+            query
+                .query_map([], |row| {
+                    (0..count)
+                        .map(|index| row.get(index))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        })
+        .collect()
+}
+
+fn downgrade_to_schema_six(path: &std::path::Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let columns: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('ftp_attempts')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    if columns.iter().any(|column| column == "staging_locator") {
+        db.execute_batch("ALTER TABLE ftp_attempts DROP COLUMN staging_locator")
             .unwrap();
-        let count = query.column_count();
-        query
-            .query_map([], |row| {
-                (0..count)
-                    .map(|index| row.get(index))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    })
-    .collect()
+    }
+    if columns
+        .iter()
+        .any(|column| column == "staging_locator_seen")
+    {
+        db.execute_batch("ALTER TABLE ftp_attempts DROP COLUMN staging_locator_seen")
+            .unwrap();
+    }
+    db.execute("UPDATE schema_version SET version=6", [])
+        .unwrap();
 }
 
 #[test]
@@ -167,7 +325,7 @@ fn completion_migration_failure_rolls_back_all_columns_and_preserves_retry() {
         let expected = repo.save_ftp_checkpoint(&attempt, &checkpoint()).unwrap();
         drop(repo);
         let db = rusqlite::Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE ftp_publications; ALTER TABLE ftp_attempts DROP COLUMN publication_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_authorization; ALTER TABLE ftp_attempts DROP COLUMN completion_seen; ALTER TABLE ftp_attempts DROP COLUMN completion_version; ALTER TABLE ftp_attempts DROP COLUMN completion_proof; ALTER TABLE ftp_attempts DROP COLUMN completion_generation; ALTER TABLE ftp_attempts DROP COLUMN completion_bytes; UPDATE schema_version SET version=4;").unwrap();
+        db.execute_batch("DROP TABLE ftp_publications; ALTER TABLE ftp_attempts DROP COLUMN staging_locator; ALTER TABLE ftp_attempts DROP COLUMN staging_locator_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_seen; ALTER TABLE ftp_attempts DROP COLUMN publication_authorization; ALTER TABLE ftp_attempts DROP COLUMN completion_seen; ALTER TABLE ftp_attempts DROP COLUMN completion_version; ALTER TABLE ftp_attempts DROP COLUMN completion_proof; ALTER TABLE ftp_attempts DROP COLUMN completion_generation; ALTER TABLE ftp_attempts DROP COLUMN completion_bytes; UPDATE schema_version SET version=4;").unwrap();
         if mid_alter {
             // Deliberately malformed schema: the first ALTER can succeed but
             // the second must fail. It must leave no additional partial DDL.
@@ -363,10 +521,10 @@ fn migrates_schema_three_preserving_origins_tasks_and_instance_identity() {
     let version: i64 = connection
         .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     drop(repo);
     connection
-        .execute("UPDATE schema_version SET version=7", [])
+        .execute("UPDATE schema_version SET version=8", [])
         .unwrap();
     assert!(SqliteRepository::open(fixture.db()).is_err());
     assert_eq!(
@@ -471,4 +629,72 @@ fn bounded_checkpoint_metadata_and_progress_never_regress() {
     };
     assert!(repo.save_ftp_checkpoint(&saved, &smaller).is_err());
     assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(saved));
+}
+
+#[test]
+fn joined_pause_requires_a_held_prefix_and_fences_completion_and_wrong_task() {
+    use nexum_task::TaskState;
+    let mut repo = SqliteRepository::open_in_memory().unwrap();
+    let origin = create(&mut repo);
+    let id = TaskId::from("ftp");
+    let mut task = repo.get(&id).unwrap().unwrap();
+    task.state = TaskState::Downloading;
+    repo.update(task.clone()).unwrap();
+    let reserved = repo
+        .claim_ftp_attempt_with_locator(&origin, None, Some(b"opaque token".to_vec()))
+        .unwrap();
+    let new = checkpoint();
+    assert!(repo.pause_ftp_checkpoint(&task, &reserved, &new).is_err());
+    assert!(
+        repo.pause_ftp_at_repaired_checkpoint(&task, &reserved)
+            .is_err()
+    );
+    let held = repo.save_ftp_checkpoint(&reserved, &new).unwrap();
+    let downloading = repo.get(&id).unwrap().unwrap();
+    let mut another = downloading.clone();
+    another.id = TaskId::from("other");
+    repo.insert(another.clone()).unwrap();
+    assert!(repo.pause_ftp_checkpoint(&another, &held, &new).is_err());
+    assert!(
+        repo.pause_ftp_at_repaired_checkpoint(&another, &held)
+            .is_err()
+    );
+    assert_eq!(repo.get(&another.id).unwrap(), Some(another));
+    let completion = FtpCompletion {
+        proof: b"completed".to_vec(),
+        producing_generation: held.generation.clone(),
+        trusted_bytes: 8,
+    };
+    let complete = repo.save_ftp_completion(&held, &completion).unwrap();
+    let after = repo.get(&id).unwrap().unwrap();
+    assert!(
+        repo.pause_ftp_checkpoint(&downloading, &held, &new)
+            .is_err()
+    );
+    assert!(repo.pause_ftp_checkpoint(&after, &complete, &new).is_err());
+    assert!(
+        repo.pause_ftp_at_repaired_checkpoint(&after, &complete)
+            .is_err()
+    );
+    assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(complete));
+    assert_eq!(repo.get(&id).unwrap(), Some(after));
+}
+
+#[test]
+fn joined_resume_rejects_paused_progress_that_disagrees_with_the_held_proof() {
+    use nexum_task::TaskState;
+    let mut repo = SqliteRepository::open_in_memory().unwrap();
+    let origin = create(&mut repo);
+    let id = TaskId::from("ftp");
+    let reserved = repo
+        .claim_ftp_attempt_with_locator(&origin, None, Some(b"opaque locator".to_vec()))
+        .unwrap();
+    let held = repo.save_ftp_checkpoint(&reserved, &checkpoint()).unwrap();
+    let mut paused = repo.get(&id).unwrap().unwrap();
+    paused.state = TaskState::Paused;
+    paused.progress.downloaded_bytes += 1;
+    repo.update(paused.clone()).unwrap();
+    assert!(repo.resume_ftp_checkpoint(&paused, &held).is_err());
+    assert_eq!(repo.ftp_attempt(&origin).unwrap(), Some(held));
+    assert_eq!(repo.get(&id).unwrap(), Some(paused));
 }

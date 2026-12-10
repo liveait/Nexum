@@ -2,8 +2,8 @@
 
 use super::{
     AuthenticationConfig, CompletionReconciler, ConnectionLimiter, EventHub, ServerConfig,
-    ServerState, SharedStream, handle_connection, kick_transfer_dispatch, lock_data_dir, open_core,
-    reconcile_http_transfer, spawn_event_pump,
+    ServerState, SharedStream, configured_core, handle_connection, kick_transfer_dispatch,
+    lock_data_dir, reconcile_http_transfer, spawn_event_pump,
 };
 use nexum_protocol::RpcDispatcher;
 use nexum_protocol::managed::{
@@ -25,12 +25,14 @@ const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(super) fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
     let mut managed = false;
+    let mut ftp_transfer_preview = false;
     let mut data_dir = None;
     let mut max_connections = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--managed" if !managed => managed = true,
+            "--ftp-transfer-preview" if !ftp_transfer_preview => ftp_transfer_preview = true,
             "--data-dir" if data_dir.is_none() => {
                 index += 1;
                 let path = args
@@ -57,7 +59,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
             _ => {
                 // Never echo arguments: rejected values can contain credentials.
                 return Err(
-                    "managed mode accepts only --managed, --data-dir, and --max-connections"
+                    "managed mode accepts only --managed, --data-dir, --max-connections, and --ftp-transfer-preview"
                         .to_owned(),
                 );
             }
@@ -68,6 +70,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
         return Err("managed mode requires --managed".to_owned());
     }
     Ok(ServerConfig {
+        ftp_transfer_preview,
         port: 0,
         data_dir: data_dir.ok_or("managed mode requires an explicit --data-dir PATH")?,
         max_connections: max_connections.unwrap_or(ServerConfig::default().max_connections),
@@ -184,6 +187,22 @@ pub(super) fn run_with(
     reconcile_completion: CompletionReconciler,
     ready_output: &mut impl io::Write,
 ) -> io::Result<()> {
+    run_with_origins(
+        args,
+        reconcile_completion,
+        ready_output,
+        crate::origin_credentials::Coordinator::production,
+    )
+}
+
+pub(super) fn run_with_origins(
+    args: &[String],
+    reconcile_completion: CompletionReconciler,
+    ready_output: &mut impl io::Write,
+    origins: impl FnOnce(
+        &super::SqliteRepository,
+    ) -> io::Result<Arc<crate::origin_credentials::Coordinator>>,
+) -> io::Result<()> {
     let mut config =
         parse_args(args).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let controls = start_control_reader()?;
@@ -202,10 +221,10 @@ pub(super) fn run_with(
     }
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
-    let opened = open_core(&config.data_dir, config.bandwidth_policy)?;
+    let opened = configured_core(&config)?;
     let inspections = Arc::new(crate::torrent_inspection::Inspector::new()?);
     let _inspection_shutdown = inspections.shutdown_guard();
-    let origins = crate::origin_credentials::Coordinator::production(&opened.core.repository)?;
+    let origins = origins(&opened.core.repository)?;
     let state = Arc::new(Mutex::new(ServerState {
         origins,
         core: opened.core,

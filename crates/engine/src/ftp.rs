@@ -6,13 +6,15 @@ mod resume;
 pub use completion::{
     FtpCompletionGuard, FtpCompletionProof, FtpCompletionRequest, FtpNamespaceIdentity,
     FtpPublicationError, FtpPublicationPlan, FtpPublicationProtection, FtpPublicationRequest,
-    FtpPublishedCompletion, FtpRecoveryObjects, publish_completion_with_guard, receive_complete,
+    FtpPublishedCompletion, FtpRecoveryObjects, FtpStagedCompletion, create_reserved_staging,
+    open_download_parent, open_held_staging, publish_completion_with_guard, receive_complete,
     reconcile_publication_with_guard, resume_complete, verify_completion,
     verify_completion_with_guard,
 };
 pub use resume::{
-    FtpCheckpointRequest, FtpCredentialBinding, FtpPathMode, FtpPrefixProof, FtpResumeBinding,
-    FtpResumeRequest, checkpoint, repair_uncommitted_tail, resume,
+    FtpCheckpointRequest, FtpCredentialBinding, FtpPathMode, FtpPrefixProof, FtpReservedProtection,
+    FtpResumeBinding, FtpResumeRequest, FtpStagingProtection, FtpStagingReservation, checkpoint,
+    repair_uncommitted_tail, resume,
 };
 
 use std::fmt;
@@ -20,8 +22,10 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Seek, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nexum_domain::Progress;
@@ -29,6 +33,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::HttpTransferControl;
+use crate::{
+    EngineTaskState, FtpTransferSession, FtpTransferSessionFactory, FtpTransferSessionOutcome,
+};
 use reply::{Reply, read_reply};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,6 +82,7 @@ pub enum FtpReceiveError {
     LocalPrefixMismatch,
     RemotePrefixMismatch,
     UncommittedTail,
+    WorkerPanicked,
 }
 
 impl fmt::Display for FtpReceiveError {
@@ -97,11 +105,292 @@ impl fmt::Display for FtpReceiveError {
             Self::LocalPrefixMismatch => formatter.write_str("FTP local file does not match proof"),
             Self::RemotePrefixMismatch => formatter.write_str("FTP origin prefix does not match"),
             Self::UncommittedTail => formatter.write_str("FTP file has an uncommitted tail"),
+            Self::WorkerPanicked => formatter.write_str("FTP receive worker panicked"),
         }
     }
 }
 
 impl std::error::Error for FtpReceiveError {}
+
+pub enum FtpSessionCredentials {
+    Anonymous,
+    Password { username: String, password: String },
+}
+
+impl fmt::Debug for FtpSessionCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Anonymous => formatter.write_str("Anonymous"),
+            Self::Password { .. } => formatter.write_str("Password([REDACTED])"),
+        }
+    }
+}
+
+pub struct FtpTransferSessionRequest {
+    pub endpoint: SocketAddr,
+    pub command_path: String,
+    pub credentials: FtpSessionCredentials,
+    pub staging: File,
+    pub parent: File,
+    pub binding: FtpResumeBinding,
+    pub owner_generation: String,
+    pub prefix_proof: Option<FtpPrefixProof>,
+    pub control: FtpTransferControl,
+}
+
+impl fmt::Debug for FtpTransferSessionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FtpTransferSessionRequest")
+            .field("endpoint", &self.endpoint)
+            .field("command_path", &"[REDACTED]")
+            .field("credentials", &self.credentials)
+            .field("staging", &"[HELD FILE]")
+            .field("parent", &"[HELD FILE]")
+            .field("binding", &"[REDACTED]")
+            .field("owner_generation", &"[REDACTED]")
+            .field(
+                "prefix_proof",
+                &self.prefix_proof.as_ref().map(|_| "[PRESENT]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct FtpSessionFactory;
+
+impl FtpTransferSessionFactory for FtpSessionFactory {
+    fn start(
+        &self,
+        request: FtpTransferSessionRequest,
+    ) -> Result<Box<dyn FtpTransferSession>, FtpReceiveError> {
+        let invalid = request.endpoint.port() == 0
+            || request.command_path != request.binding.command_path
+            || !valid_arg(&request.command_path, 32768, false)
+            || !valid_arg(&request.owner_generation, 256, false)
+            || request.prefix_proof.as_ref().is_some_and(|proof| {
+                proof.encode().is_err()
+                    || proof.binding() != &request.binding
+                    || proof.attempt_generation() == request.owner_generation
+            });
+        if invalid {
+            request.control.finish_if_unstarted();
+            return Err(FtpReceiveError::InvalidRequest);
+        }
+        // Claim this control before publishing progress or exposing a session.
+        // Dropping the closure on a spawn error also finishes the attempt.
+        let worker = begin(&request.control)?;
+        if let Some(proof) = &request.prefix_proof {
+            request.control.record_progress_snapshot(proof.progress());
+        }
+
+        let session_control = request.control.clone();
+        let state = Arc::new(Mutex::new(SessionStatus::Downloading));
+        let error = Arc::new(Mutex::new(None));
+        let worker_state = Arc::clone(&state);
+        let worker_error = Arc::clone(&error);
+        let handle = thread::Builder::new()
+            .name("nexum-ftp-receive".into())
+            .spawn(move || {
+                let output = run_session(request, worker);
+                match &output.result {
+                    Ok(_) => {
+                        *worker_state
+                            .lock()
+                            .expect("FTP session state mutex poisoned") = SessionStatus::Completed
+                    }
+                    Err(error_value) => {
+                        *worker_state
+                            .lock()
+                            .expect("FTP session state mutex poisoned") = SessionStatus::Failed;
+                        *worker_error
+                            .lock()
+                            .expect("FTP session error mutex poisoned") = Some(error_value.clone());
+                    }
+                }
+                output
+            })
+            .map_err(local_io)?;
+        Ok(Box::new(FtpSession {
+            control: session_control,
+            worker: Mutex::new(Some(handle)),
+            state,
+            error,
+            control_transition: Mutex::new(()),
+        }))
+    }
+}
+
+struct WorkerOutput {
+    staging: File,
+    parent: File,
+    progress: Progress,
+    result: Result<FtpCompletionProof, FtpReceiveError>,
+}
+
+fn run_session(mut request: FtpTransferSessionRequest, worker: FinishOnDrop) -> WorkerOutput {
+    let initial_progress = request
+        .prefix_proof
+        .as_ref()
+        .map(FtpPrefixProof::progress)
+        .unwrap_or_default();
+    let operation = catch_unwind(AssertUnwindSafe(|| match request.prefix_proof.as_ref() {
+        Some(proof) => completion::resume_on_worker(
+            request.endpoint,
+            session_credentials(&request.credentials),
+            &mut request.staging,
+            &request.parent,
+            FtpResumeRequest {
+                binding: &request.binding,
+                attempt_generation: &request.owner_generation,
+                proof,
+            },
+            &worker,
+        ),
+        None => completion::receive_on_worker(
+            request.endpoint,
+            session_credentials(&request.credentials),
+            &mut request.staging,
+            &request.parent,
+            FtpCompletionRequest {
+                binding: &request.binding,
+                attempt_generation: &request.owner_generation,
+            },
+            &worker,
+        ),
+    }));
+    let result = operation.unwrap_or(Err(FtpReceiveError::WorkerPanicked));
+    let progress = match &result {
+        Ok(proof) => proof.progress(),
+        Err(_) => worker.control.progress().unwrap_or(initial_progress),
+    };
+    WorkerOutput {
+        staging: request.staging,
+        parent: request.parent,
+        progress,
+        result,
+    }
+}
+
+fn session_credentials(credentials: &FtpSessionCredentials) -> FtpCredentials<'_> {
+    match credentials {
+        FtpSessionCredentials::Anonymous => FtpCredentials::Anonymous,
+        FtpSessionCredentials::Password { username, password } => {
+            FtpCredentials::Password { username, password }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SessionStatus {
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+struct FtpSession {
+    control: FtpTransferControl,
+    worker: Mutex<Option<JoinHandle<WorkerOutput>>>,
+    state: Arc<Mutex<SessionStatus>>,
+    error: Arc<Mutex<Option<FtpReceiveError>>>,
+    control_transition: Mutex<()>,
+}
+
+impl FtpTransferSession for FtpSession {
+    fn progress(&self) -> Progress {
+        self.control.progress().unwrap_or_default()
+    }
+
+    fn state(&self) -> EngineTaskState {
+        match *self.state.lock().expect("FTP session state mutex poisoned") {
+            SessionStatus::Downloading => EngineTaskState::Downloading,
+            SessionStatus::Paused => EngineTaskState::Paused,
+            SessionStatus::Completed => EngineTaskState::Completed,
+            SessionStatus::Failed => EngineTaskState::Failed,
+        }
+    }
+
+    fn error(&self) -> Option<FtpReceiveError> {
+        self.error
+            .lock()
+            .expect("FTP session error mutex poisoned")
+            .clone()
+    }
+
+    fn pause(&self) -> Result<bool, FtpReceiveError> {
+        let _transition = self
+            .control_transition
+            .lock()
+            .expect("FTP session control mutex poisoned");
+        let acknowledged = self.control.request_pause()?;
+        let mut state = self.state.lock().expect("FTP session state mutex poisoned");
+        if acknowledged && matches!(*state, SessionStatus::Downloading) {
+            *state = SessionStatus::Paused;
+        }
+        Ok(acknowledged)
+    }
+
+    fn resume(&self) -> Result<(), FtpReceiveError> {
+        let _transition = self
+            .control_transition
+            .lock()
+            .expect("FTP session control mutex poisoned");
+        let mut state = self.state.lock().expect("FTP session state mutex poisoned");
+        self.control.resume()?;
+        if matches!(*state, SessionStatus::Paused) {
+            *state = SessionStatus::Downloading;
+        }
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        self.control.cancel();
+    }
+
+    fn wait(self: Box<Self>) -> FtpTransferSessionOutcome {
+        let handle = self
+            .worker
+            .lock()
+            .expect("FTP session worker mutex poisoned")
+            .take();
+        let output = handle
+            .expect("FTP worker handle is available until wait")
+            .join()
+            .expect("FTP worker catches operation panics and returns held handles");
+        match &output.result {
+            Ok(_) => {
+                *self.state.lock().expect("FTP session state mutex poisoned") =
+                    SessionStatus::Completed
+            }
+            Err(error) => {
+                *self.state.lock().expect("FTP session state mutex poisoned") =
+                    SessionStatus::Failed;
+                *self.error.lock().expect("FTP session error mutex poisoned") = Some(error.clone());
+            }
+        }
+        FtpTransferSessionOutcome {
+            progress: output.progress,
+            result: output.result,
+            staging: output.staging,
+            parent: output.parent,
+        }
+    }
+}
+
+impl Drop for FtpSession {
+    fn drop(&mut self) {
+        let handle = self
+            .worker
+            .get_mut()
+            .expect("FTP session worker mutex poisoned")
+            .take();
+        if let Some(handle) = handle {
+            self.control.cancel();
+            let _ = handle.join();
+        }
+    }
+}
 
 #[derive(Default)]
 struct ControlState {
@@ -114,6 +403,10 @@ struct ControlState {
 pub struct FtpTransferControl(Arc<ControlState>);
 
 impl FtpTransferControl {
+    fn record_progress_snapshot(&self, progress: Progress) {
+        self.0.worker.record_session_progress(progress);
+    }
+
     /// Waits for the worker to park. Returns false if the attempt finishes or
     /// a concurrent resume clears the pause request before it is observed.
     pub fn request_pause(&self) -> Result<bool, FtpReceiveError> {
@@ -262,11 +555,13 @@ impl FtpTransferControl {
     }
 }
 
-struct FinishOnDrop<'a>(&'a HttpTransferControl);
+struct FinishOnDrop {
+    control: FtpTransferControl,
+}
 
-impl Drop for FinishOnDrop<'_> {
+impl Drop for FinishOnDrop {
     fn drop(&mut self) {
-        self.0.mark_finished();
+        self.control.0.worker.mark_finished();
     }
 }
 
@@ -295,11 +590,13 @@ pub fn receive(
     transfer(endpoint, path, credentials, file, control, 0, None)
 }
 
-fn begin(control: &FtpTransferControl) -> Result<FinishOnDrop<'_>, FtpReceiveError> {
+fn begin(control: &FtpTransferControl) -> Result<FinishOnDrop, FtpReceiveError> {
     if control.0.started.swap(true, Ordering::AcqRel) {
         return Err(FtpReceiveError::ControlAlreadyUsed);
     }
-    Ok(FinishOnDrop(&control.0.worker))
+    Ok(FinishOnDrop {
+        control: control.clone(),
+    })
 }
 
 fn transfer(

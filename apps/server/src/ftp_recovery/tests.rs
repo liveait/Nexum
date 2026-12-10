@@ -1,4 +1,5 @@
 mod decisions;
+mod network;
 mod removal_cleanup;
 use crate::*;
 use decisions::{concurrent_removals_recheck_after_recreation, decision_panic};
@@ -219,6 +220,240 @@ fn assert_notification_inert(state: &State, method: &str) {
     let mut s = state.lock_state();
     assert!(!s.active_http.contains_key(&id));
     assert!(s.core.drain_task_events().is_empty() && s.core.drain_scheduler_events().is_empty());
+}
+
+fn seed_prefix(
+    database: &Path,
+    destination: &Path,
+    leaf: &str,
+    id: &TaskId,
+    held: bool,
+) -> nexum_core::ftp_resume::FtpResumeAttempt {
+    use nexum_core::nexum_engine::ftp::{
+        self, FtpCheckpointRequest, FtpPathMode, FtpResumeBinding, FtpStagingReservation,
+        FtpTransferControl,
+    };
+
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut owner = Core::with_repository(
+        SchedulerConfig::default(),
+        SqliteRepository::open(database).unwrap(),
+    )
+    .unwrap();
+    let origin = crate::ftp_producer::create(id, &mut owner, destination, endpoint);
+    owner.recover().unwrap();
+    owner.queue_task(id, Priority::NORMAL).unwrap();
+    assert!(owner.claim_queued(id).unwrap());
+    let binding = FtpResumeBinding {
+        server_instance_id: owner.repository.instance_id().unwrap(),
+        task_id: id.as_str().into(),
+        operation_id: origin.operation_id.clone(),
+        source_origin: origin.origin.clone(),
+        command_path: origin.command_path.clone(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: origin.destination.clone(),
+        credential: None,
+    };
+    let parent_path = destination.parent().unwrap();
+    let parent = File::open(parent_path).unwrap();
+    let reservation = FtpStagingReservation::new(&binding, &parent, leaf).unwrap();
+    let attempt = owner
+        .claim_ftp_attempt_with_staging_reservation(id, None, reservation.encode().unwrap())
+        .unwrap();
+    if held {
+        let staging_path = destination.with_file_name(leaf);
+        let mut staging = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(staging_path)
+            .unwrap();
+        let proof = ftp::checkpoint(
+            FtpCheckpointRequest {
+                binding: attempt.binding(),
+                attempt_generation: attempt.generation(),
+                trusted_bytes: 0,
+                total_bytes: Some(8),
+            },
+            &mut staging,
+            &parent,
+            &FtpTransferControl::default(),
+        )
+        .unwrap();
+        owner.save_ftp_checkpoint(&attempt, &proof).unwrap()
+    } else {
+        attempt
+    }
+}
+
+#[test]
+fn live_staging_reservation_invalidates_http_admission_and_holds_original_identity() {
+    use nexum_core::ftp_resume::FtpStagingView;
+    let (root, _) = Fixture::new();
+    let parent = root.0.join("live");
+    fs::create_dir(&parent).unwrap();
+    let destination = parent.join("target");
+    let attempt = seed_prefix(
+        &root.0.join("live.db"),
+        &destination,
+        "partial",
+        &"live".into(),
+        true,
+    );
+    let Some(FtpStagingView::Held { reservation, .. }) = attempt.staging() else {
+        panic!("missing held locator")
+    };
+    let binding = attempt.binding();
+    let mut namespace = DownloadNamespace::new(Default::default(), Default::default());
+    let stale = HttpNamespaceProbe::probe(
+        std::slice::from_ref(&destination),
+        None,
+        &namespace.protection_snapshot(),
+    )
+    .unwrap();
+    let lease = namespace.reserve_http(&stale).unwrap();
+    assert!(namespace.reserve_staging(binding, reservation).is_err());
+    namespace.release_http(lease);
+    namespace.reserve_staging(binding, reservation).unwrap();
+    assert!(matches!(
+        namespace.reserve_http(&stale),
+        Err(NamespaceConflict::ProtectionChanged)
+    ));
+    namespace.activate_staging(&binding.operation_id).unwrap();
+    namespace.update_staging(&attempt).unwrap();
+    namespace.deactivate_staging(&binding.operation_id);
+    let parked = namespace.protection_snapshot();
+    assert!(matches!(
+        HttpNamespaceProbe::probe(std::slice::from_ref(&destination), None, &parked),
+        Err(NamespaceConflict::ProtectedEntry)
+    ));
+    let peer = HttpNamespaceProbe::probe(&[parent.join("neighbor")], None, &parked).unwrap();
+    let peer = namespace.reserve_http(&peer).unwrap();
+    assert!(matches!(
+        namespace.activate_staging(&binding.operation_id),
+        Err(NamespaceConflict::Busy)
+    ));
+    namespace.release_http(peer);
+    namespace.activate_staging(&binding.operation_id).unwrap();
+    let alias = root.0.join("moved-partial");
+    fs::rename(parent.join("partial"), &alias).unwrap();
+    assert!(matches!(
+        HttpNamespaceProbe::probe(
+            std::slice::from_ref(&alias),
+            None,
+            &namespace.protection_snapshot()
+        ),
+        Err(NamespaceConflict::ProtectedFile)
+    ));
+    namespace.remove_staging_protections(&binding.operation_id);
+    assert!(HttpNamespaceProbe::probe(&[alias], None, &namespace.protection_snapshot()).is_ok());
+}
+
+#[test]
+fn startup_staging_protection_blocks_reserved_and_held_http_targets() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for (leaf, held) in [("reserved.part", false), ("held.part", true)] {
+        let root = Fixture(
+            std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(nexum_core::nexum_storage::origin::random_id().unwrap()),
+        );
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let data = root.0.join("data");
+        fs::create_dir(&data).unwrap();
+        let parent = root.0.join("downloads");
+        fs::create_dir(&parent).unwrap();
+        let id = TaskId::from("prefix");
+        let destination = parent.join("final");
+        let staging = parent.join(leaf);
+        seed_prefix(&data.join(DATABASE_FILE), &destination, leaf, &id, held);
+        let alias = root.0.join("original");
+        if held {
+            fs::hard_link(&staging, &alias).unwrap();
+            fs::remove_file(&staging).unwrap();
+        }
+        fs::write(&staging, b"unowned collision").unwrap();
+        let replacement = root.0.join("replacement");
+        fs::hard_link(&staging, &replacement).unwrap();
+
+        let state = Fixture::open(&data);
+        let snapshot = state.lock_state().namespace.protection_snapshot();
+        assert!(state.lock_state().ftp.observed(&id));
+        assert!(matches!(
+            HttpNamespaceProbe::probe(std::slice::from_ref(&staging), None, &snapshot),
+            Err(NamespaceConflict::ProtectedEntry)
+        ));
+        assert!(matches!(
+            HttpNamespaceProbe::probe(std::slice::from_ref(&replacement), None, &snapshot),
+            Err(NamespaceConflict::ProtectedEntry)
+        ));
+        if held {
+            assert!(matches!(
+                HttpNamespaceProbe::probe(std::slice::from_ref(&alias), None, &snapshot),
+                Err(NamespaceConflict::ProtectedFile)
+            ));
+        }
+        assert!(matches!(
+            HttpNamespaceProbe::probe(std::slice::from_ref(&destination), None, &snapshot),
+            Err(NamespaceConflict::ProtectedEntry)
+        ));
+        let same_parent = || {
+            let snapshot = state.lock_state().namespace.protection_snapshot();
+            let probe = HttpNamespaceProbe::probe(&[parent.join("neighbor")], None, &snapshot)?;
+            state.lock_state().namespace.reserve_http(&probe)
+        };
+        assert!(matches!(same_parent(), Err(NamespaceConflict::Busy)));
+        let disjoint =
+            HttpNamespaceProbe::probe(&[root.0.join("outside")], None, &snapshot).unwrap();
+        let mut locked = state.lock_state();
+        let lease = locked.namespace.reserve_http(&disjoint).unwrap();
+        locked.namespace.release_http(lease);
+        drop(locked);
+
+        // A changed parent invalidates every lookup through the old textual path.
+        let old_parent = root.0.join("moved");
+        fs::rename(&parent, &old_parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert!(matches!(
+            same_parent(),
+            Err(NamespaceConflict::Unavailable(_))
+        ));
+        fs::remove_dir(&parent).unwrap();
+        fs::rename(&old_parent, &parent).unwrap();
+
+        // Refusal to commit typed removal retains every exclusion.
+        let removal = RpcRequest::new(1, "task.remove", Some(json!({"id":id.as_str()})));
+        let db = rusqlite::Connection::open(data.join(DATABASE_FILE)).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON tasks BEGIN SELECT RAISE(ABORT,'refused'); END",
+        )
+        .unwrap();
+        assert!(
+            dispatch_server_request(&state, &removal)
+                .unwrap()
+                .error
+                .is_some()
+        );
+        assert!(matches!(same_parent(), Err(NamespaceConflict::Busy)));
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(
+            dispatch_server_request(&state, &removal)
+                .unwrap()
+                .is_success()
+        );
+        let lease = same_parent().expect("exact typed removal releases its exclusion");
+        state.lock_state().namespace.release_http(lease);
+        assert_eq!(fs::read(staging).unwrap(), b"unowned collision");
+        if held {
+            assert_eq!(fs::metadata(alias).unwrap().len(), 0);
+        }
+        assert!(!destination.exists());
+    }
 }
 
 fn observe_hook(state: &State, point: &'static str) -> Receiver<()> {

@@ -5,7 +5,7 @@ use super::*;
 use download_namespace::FtpParentLease;
 use nexum_core::{
     CoreError,
-    ftp_publication::{ClaimedFtpRecovery, FtpRecoverySnapshot},
+    ftp_publication::{ClaimedFtpRecovery, FtpPrefixRecoveryCandidate, FtpRecoverySnapshot},
     nexum_engine::ftp::FtpTransferControl,
     nexum_storage::origin::OriginRecord,
 };
@@ -24,7 +24,9 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct FtpRecoveryWorkers {
+    pub(super) network: ftp_attempt::Workers,
     pending: HashMap<TaskId, Pending>,
+    prefixes: HashMap<TaskId, FtpPrefixRecoveryCandidate>,
     active: HashMap<TaskId, Registration>,
     removing: HashMap<TaskId, OriginRecord>,
     // Retain an observed incarnation after one rejected claim; it cannot become a legacy download.
@@ -59,6 +61,7 @@ pub(super) struct FtpControlAction {
 pub(super) struct FtpRemovalFence {
     origin: OriginRecord,
     worker: Option<Arc<Worker>>,
+    network: Option<Arc<ftp_attempt::Owner>>,
 }
 
 struct Registration {
@@ -95,8 +98,14 @@ pub(super) enum FtpWorkerOutcome {
 }
 
 impl FtpRecoveryWorkers {
-    pub(super) fn from_candidates(candidates: Vec<FtpRecoveryCandidate>) -> Self {
+    pub(super) fn from_candidates(
+        candidates: Vec<FtpRecoveryCandidate>,
+        prefixes: impl Iterator<Item = FtpPrefixRecoveryCandidate>,
+    ) -> Self {
         Self {
+            prefixes: prefixes
+                .map(|candidate| (candidate.task_id().clone(), candidate))
+                .collect(),
             pending: candidates
                 .into_iter()
                 .map(|candidate| {
@@ -131,8 +140,28 @@ impl FtpRecoveryWorkers {
             }
         });
     }
+    pub(super) fn publication_owned(&self, id: &TaskId) -> bool {
+        self.active.contains_key(id)
+            || self.pending.contains_key(id)
+            || self.rejected.contains_key(id)
+    }
+
+    pub(super) fn removing(&self, id: &TaskId) -> bool {
+        self.removing.contains_key(id)
+    }
+
+    pub(super) fn prefix_attempt(
+        &self,
+        id: &TaskId,
+    ) -> Option<&nexum_core::ftp_resume::FtpResumeAttempt> {
+        self.prefixes
+            .get(id)
+            .map(FtpPrefixRecoveryCandidate::attempt)
+    }
     pub(super) fn observed(&self, id: &TaskId) -> bool {
-        self.pending.contains_key(id)
+        self.network.observed(id)
+            || self.pending.contains_key(id)
+            || self.prefix_attempt(id).is_some()
             || self.active.contains_key(id)
             || self.removing.contains_key(id)
             || self.rejected.contains_key(id)
@@ -146,6 +175,9 @@ impl FtpRecoveryWorkers {
         if let Some(lease) = self.pending.remove(&id).and_then(|p| p.lease) {
             namespace.release_ftp_parent(lease);
         }
+        self.network.removed(origin);
+        self.prefixes.remove(&id);
+        namespace.remove_staging_protections(&origin.operation_id);
         self.rejected.remove(&id);
         self.active.remove(&id);
         self.removing.remove(&id);
@@ -372,6 +404,12 @@ fn settle_join(
                 _ => false,
             };
         if settled && !removing {
+            // Without a prior durable intent the failed operation has no publication to
+            // resume. Its original inode and both named entries remain protected.
+            if !fence.has_publication_intent() {
+                s.namespace
+                    .end_prepared_parent_exclusion(&worker.origin.operation_id);
+            }
             s.ftp.active.remove(&id);
         }
     }

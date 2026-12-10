@@ -784,7 +784,7 @@ mod session_routing {
         state_for(
             fixture,
             OpenedCore {
-                namespace: DownloadNamespace::new(Default::default()),
+                namespace: DownloadNamespace::new(Default::default(), Default::default()),
                 ftp: Default::default(),
                 completed_cleanup: HashSet::new(),
                 core,

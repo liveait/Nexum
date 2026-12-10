@@ -634,6 +634,30 @@ impl<R: TaskRepository> Core<R> {
         &mut self,
         mut has_pending_completion: impl FnMut(&R, &StoredTask) -> Result<bool, CoreError>,
     ) -> Result<usize, CoreError> {
+        self.recover_normalizing(|repository, task| {
+            let pending =
+                task.state == TaskState::Failed && has_pending_completion(repository, task)?;
+            Self::normalize_ordinary_recovery(task, pending);
+            Ok(())
+        })
+    }
+
+    fn normalize_ordinary_recovery(task: &mut StoredTask, pending_completion: bool) {
+        if matches!(
+            task.state,
+            TaskState::Queued | TaskState::Downloading | TaskState::Paused | TaskState::Retrying
+        ) || pending_completion
+        {
+            task.state = TaskState::Queued;
+            task.progress.speed_bytes_per_second = 0;
+            task.progress.eta_seconds = None;
+        }
+    }
+
+    fn recover_normalizing(
+        &mut self,
+        mut normalize: impl FnMut(&R, &mut StoredTask) -> Result<(), CoreError>,
+    ) -> Result<usize, CoreError> {
         let stored_tasks = self.repository.list()?;
         let mut restored = 0;
 
@@ -642,25 +666,13 @@ impl<R: TaskRepository> Core<R> {
                 continue;
             }
 
-            let queued = matches!(
-                stored.state,
-                TaskState::Queued
-                    | TaskState::Downloading
-                    | TaskState::Paused
-                    | TaskState::Retrying
-            ) || (stored.state == TaskState::Failed
-                && has_pending_completion(&self.repository, &stored)?);
-            if queued {
-                let original = stored.clone();
-                stored.state = TaskState::Queued;
-                stored.progress.speed_bytes_per_second = 0;
-                stored.progress.eta_seconds = None;
-                if stored != original {
-                    // Persist the recovered state before exposing it in memory.
-                    self.repository.update(stored.clone())?;
-                }
+            let original = stored.clone();
+            normalize(&self.repository, &mut stored)?;
+            if stored != original {
+                // Persist the recovered state and progress before exposing either in memory.
+                self.repository.update(stored.clone())?;
             }
-
+            let queued = stored.state == TaskState::Queued;
             let task = stored.into_task();
             let id = task.id.clone();
             self.tasks.restore(task)?;

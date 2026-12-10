@@ -11,8 +11,8 @@ use std::thread;
 use nexum_core::{Core, ftp_resume::FtpResumeAttempt};
 use nexum_domain::{Destination, DownloadSource, Progress, TaskId};
 use nexum_engine::ftp::{
-    self, FtpCheckpointRequest, FtpCredentials, FtpPrefixProof, FtpReceiveError, FtpResumeRequest,
-    FtpTransferControl,
+    self, FtpCheckpointRequest, FtpCredentials, FtpPathMode, FtpPrefixProof, FtpReceiveError,
+    FtpResumeBinding, FtpResumeRequest, FtpStagingReservation, FtpTransferControl,
 };
 use nexum_scheduler::SchedulerConfig;
 use nexum_storage::{
@@ -105,6 +105,134 @@ fn proof(
         &FtpTransferControl::default(),
     )
     .unwrap()
+}
+
+#[test]
+fn locator_claim_projects_a_reserved_name_without_claiming_leaf_absence() {
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    create(&mut core);
+    let id = TaskId::from("ftp");
+    let binding = FtpResumeBinding {
+        server_instance_id: core.repository.instance_id().unwrap(),
+        task_id: "ftp".into(),
+        operation_id: core
+            .repository
+            .active_origin(&id)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        source_origin: "ftp://example.com:21".into(),
+        command_path: "pub/a.bin".into(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: "/test/file.bin".into(),
+        credential: None,
+    };
+    let dir = File::open(&fixture.0).unwrap();
+    let reservation = FtpStagingReservation::new(&binding, &dir, "partial").unwrap();
+    let original = reservation.reserved_protection(&binding).unwrap();
+    let attempt = core
+        .claim_ftp_attempt_with_staging_reservation(&id, None, reservation.encode().unwrap())
+        .unwrap();
+    let reserved = attempt.reserved_staging_protection().unwrap();
+    assert_eq!(reserved.parent_identity(), original.parent_identity());
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        reserved.parent_identity(),
+        &ftp::FtpNamespaceIdentity::of_directory(&dir).unwrap()
+    );
+    assert_eq!(reserved.staging_leaf(), "partial");
+    assert!(!fixture.0.join("partial").exists());
+    assert_eq!(
+        attempt.generation(),
+        attempt.staging_owner_generation().unwrap()
+    );
+    assert!(attempt.proof().is_none());
+}
+
+#[test]
+fn locator_claim_rejects_a_reservation_bound_to_another_destination() {
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    create(&mut core);
+    let id = TaskId::from("ftp");
+    let origin = core.repository.active_origin(&id).unwrap().unwrap();
+    let binding = FtpResumeBinding {
+        server_instance_id: core.repository.instance_id().unwrap(),
+        task_id: origin.task_id,
+        operation_id: origin.operation_id,
+        source_origin: origin.origin,
+        command_path: origin.command_path,
+        path_mode: FtpPathMode::LoginRelative,
+        destination: "/other/file.bin".into(),
+        credential: None,
+    };
+    let token = FtpStagingReservation::new(&binding, &File::open(&fixture.0).unwrap(), "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(
+        core.claim_ftp_attempt_with_staging_reservation(&id, None, token)
+            .is_err()
+    );
+    assert!(core.load_ftp_attempt(&id).unwrap().is_none());
+    assert!(core.drain_task_events().is_empty());
+}
+
+#[test]
+fn held_owner_handoff_keeps_the_old_proof_generation_until_checkpoint() {
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    create(&mut core);
+    let id = TaskId::from("ftp");
+    let origin = core.repository.active_origin(&id).unwrap().unwrap();
+    let binding = FtpResumeBinding {
+        server_instance_id: core.repository.instance_id().unwrap(),
+        task_id: origin.task_id.clone(),
+        operation_id: origin.operation_id.clone(),
+        source_origin: origin.origin.clone(),
+        command_path: origin.command_path.clone(),
+        path_mode: FtpPathMode::LoginRelative,
+        destination: origin.destination.clone(),
+        credential: None,
+    };
+    let token = FtpStagingReservation::new(&binding, &File::open(&fixture.0).unwrap(), "partial")
+        .unwrap()
+        .encode()
+        .unwrap();
+    let first = core
+        .claim_ftp_attempt_with_staging_reservation(&id, None, token)
+        .unwrap();
+    let mut file = fixture.file();
+    file.write_all(b"first").unwrap();
+    let other = Fixture::new();
+    let other_parent = File::open(&other.0).unwrap();
+    let mismatched = proof(&mut file, &other_parent, &first, 5);
+    assert!(core.save_ftp_checkpoint(&first, &mismatched).is_err());
+    assert!(
+        core.load_ftp_attempt(&id)
+            .unwrap()
+            .unwrap()
+            .proof()
+            .is_none()
+    );
+    let proof = proof(&mut file, &File::open(&fixture.0).unwrap(), &first, 5);
+    let saved = core.save_ftp_checkpoint(&first, &proof).unwrap();
+    let handed = core.rearm_ftp_attempt(&id, &saved).unwrap();
+    assert!(core.rearm_ftp_attempt(&id, &saved).is_err());
+    assert_ne!(handed.generation(), proof.attempt_generation());
+    assert_eq!(
+        handed.staging_proof_generation(),
+        Some(proof.attempt_generation())
+    );
+    assert_eq!(
+        handed.proof().unwrap().attempt_generation(),
+        proof.attempt_generation()
+    );
+    assert_eq!(
+        handed.held_staging_protection().unwrap().staging_leaf(),
+        "partial"
+    );
 }
 
 #[test]
@@ -1097,4 +1225,572 @@ fn a_rejected_reclaim_retains_the_previous_generation_and_proof() {
         owner.repository.get(&id).unwrap().unwrap().progress,
         Progress::new(5, Some(8))
     );
+}
+
+struct RunningPrefix {
+    fixture: Fixture,
+    owner: Core<SqliteRepository>,
+    attempt: FtpResumeAttempt,
+    file: File,
+    directory: File,
+    id: TaskId,
+}
+
+impl RunningPrefix {
+    fn new() -> Self {
+        Self::with_checkpoint(b"abc", true)
+    }
+
+    fn with_checkpoint(prefix: &[u8], rearm: bool) -> Self {
+        let fixture = Fixture::new();
+        let mut owner = Core::with_repository(
+            SchedulerConfig {
+                max_concurrent_tasks: 1,
+                ..Default::default()
+            },
+            SqliteRepository::open(fixture.db()).unwrap(),
+        )
+        .unwrap();
+        let origin = create(&mut owner);
+        let id = TaskId::from("ftp");
+        owner
+            .queue_task(&id, nexum_scheduler::Priority::NORMAL)
+            .unwrap();
+        assert!(owner.claim_queued(&id).unwrap());
+        let binding = FtpResumeBinding {
+            server_instance_id: owner.repository.instance_id().unwrap(),
+            task_id: origin.task_id,
+            operation_id: origin.operation_id,
+            source_origin: origin.origin,
+            command_path: origin.command_path,
+            path_mode: FtpPathMode::LoginRelative,
+            destination: origin.destination,
+            credential: None,
+        };
+        let directory = File::open(&fixture.0).unwrap();
+        let token = FtpStagingReservation::new(&binding, &directory, "partial")
+            .unwrap()
+            .encode()
+            .unwrap();
+        let reserved = owner
+            .claim_ftp_attempt_with_staging_reservation(&id, None, token)
+            .unwrap();
+        let mut file = fixture.file();
+        file.write_all(prefix).unwrap();
+        let previous = proof(&mut file, &directory, &reserved, prefix.len() as u64);
+        let held = owner.save_ftp_checkpoint(&reserved, &previous).unwrap();
+        let attempt = if rearm {
+            owner.rearm_ftp_attempt(&id, &held).unwrap()
+        } else {
+            held
+        };
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).unwrap();
+        file.write_all(&b"abcde"[prefix.len()..]).unwrap();
+        owner
+            .update_progress(&id, Progress::with_rate(5, Some(8), 3, Some(1)))
+            .unwrap();
+        owner.drain_task_events();
+        owner.drain_scheduler_events();
+        Self {
+            fixture,
+            owner,
+            attempt,
+            file,
+            directory,
+            id,
+        }
+    }
+
+    fn synced(&mut self) -> nexum_core::ftp_resume::FtpPauseCheckpoint {
+        self.attempt
+            .checkpoint_joined_tail(
+                &mut self.file,
+                &self.directory,
+                Progress::new(5, Some(8)),
+                &FtpTransferControl::default(),
+            )
+            .unwrap()
+    }
+
+    fn stored(&self) -> nexum_storage::StoredTask {
+        self.owner.repository.get(&self.id).unwrap().unwrap()
+    }
+
+    fn database(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.fixture.db()).unwrap()
+    }
+}
+
+#[test]
+fn joined_pause_commits_exact_proof_then_resume_checks_capacity_and_fences_owner() {
+    use nexum_core::ftp_resume::FtpPauseCommit;
+    use nexum_task::TaskState;
+    let mut p = RunningPrefix::new();
+    let synced = p.synced();
+    let FtpPauseCommit::Paused(paused) = p.owner.pause_ftp_checkpoint(&synced).unwrap() else {
+        panic!("expected a durable pause")
+    };
+    let task = p.stored();
+    assert_eq!(task.state, TaskState::Paused);
+    assert_eq!(task.progress, Progress::new(5, Some(8)));
+    assert_eq!(p.owner.tasks.get(&p.id).unwrap().clone(), task.into_task());
+    assert_eq!(p.owner.scheduler.active_len(), 0);
+    assert_eq!(
+        paused.staging_proof_generation(),
+        Some(p.attempt.generation())
+    );
+    assert_eq!(
+        paused.proof().unwrap().encode().unwrap(),
+        synced.proof().encode().unwrap()
+    );
+    let other = TaskId::from("other");
+    p.owner
+        .create_task(
+            other.clone(),
+            DownloadSource::new("https://example.test/other"),
+            Destination::new("other"),
+        )
+        .unwrap();
+    p.owner
+        .queue_task(&other, nexum_scheduler::Priority::NORMAL)
+        .unwrap();
+    assert!(p.owner.claim_queued(&other).unwrap());
+    assert!(p.owner.resume_ftp_checkpoint(&paused).unwrap().is_none());
+    assert_eq!(p.stored().state, TaskState::Paused);
+    assert_eq!(
+        p.owner
+            .load_ftp_attempt(&p.id)
+            .unwrap()
+            .unwrap()
+            .generation(),
+        paused.generation()
+    );
+    p.owner.pause_task(&other).unwrap();
+    let trigger = p.database();
+    trigger.execute_batch("CREATE TRIGGER reject_resume BEFORE UPDATE OF state ON tasks WHEN NEW.state='downloading' BEGIN SELECT RAISE(ABORT,'test'); END").unwrap();
+    assert!(p.owner.resume_ftp_checkpoint(&paused).is_err());
+    assert_eq!(p.stored().state, TaskState::Paused);
+    assert_eq!(
+        p.owner
+            .load_ftp_attempt(&p.id)
+            .unwrap()
+            .unwrap()
+            .generation(),
+        paused.generation()
+    );
+    assert_eq!(p.owner.scheduler.active_len(), 0);
+    trigger.execute_batch("DROP TRIGGER reject_resume").unwrap();
+    let active = p.owner.resume_ftp_checkpoint(&paused).unwrap().unwrap();
+    assert_eq!(p.stored().state, TaskState::Downloading);
+    assert_eq!(p.stored().progress, synced.proof().progress());
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+    assert_ne!(active.generation(), paused.generation());
+    assert_eq!(active.staging_owner_generation(), Some(active.generation()));
+    assert_eq!(active.staging_proof_generation(), Some(paused.generation()));
+    assert_eq!(
+        active.proof().unwrap().encode().unwrap(),
+        synced.proof().encode().unwrap()
+    );
+    assert!(p.owner.pause_ftp_checkpoint(&synced).is_err());
+}
+
+#[test]
+fn joined_pause_rolls_back_then_settles_only_after_repair_with_old_generation() {
+    use nexum_core::ftp_resume::FtpPauseCommit;
+    use nexum_task::TaskState;
+    let mut p = RunningPrefix::new();
+    let synced = p.synced();
+    let original = p.stored();
+    let db = p.database();
+    db.execute_batch("CREATE TRIGGER reject_pause BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'reject'); END").unwrap();
+    let FtpPauseCommit::RepairPrevious(receipt) = p.owner.pause_ftp_checkpoint(&synced).unwrap()
+    else {
+        panic!("expected old proof")
+    };
+    assert_eq!(receipt.attempt().generation(), p.attempt.generation());
+    assert_eq!(p.stored(), original);
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+    let stored = p.owner.load_ftp_attempt(&p.id).unwrap().unwrap();
+    assert_eq!(stored.revision(), p.attempt.revision());
+    assert_eq!(
+        stored.proof().unwrap().encode().unwrap(),
+        p.attempt.proof().unwrap().encode().unwrap()
+    );
+    assert!(p.owner.drain_task_events().is_empty());
+    assert!(p.owner.drain_scheduler_events().is_empty());
+    let wrong_parent = Fixture::new();
+    assert!(matches!(
+        receipt.repair_joined_tail(
+            &mut p.file,
+            &File::open(&wrong_parent.0).unwrap(),
+            &FtpTransferControl::default()
+        ),
+        Err(FtpReceiveError::FileIdentityMismatch)
+    ));
+    assert_eq!(fs::read(p.fixture.0.join("partial")).unwrap(), b"abcde");
+    assert_eq!(p.stored(), original);
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+    let receipt = receipt
+        .repair_joined_tail(&mut p.file, &p.directory, &FtpTransferControl::default())
+        .unwrap();
+    assert_eq!(fs::read(p.fixture.0.join("partial")).unwrap(), b"abc");
+    assert!(p.owner.pause_ftp_at_repaired_checkpoint(&receipt).is_err());
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+    assert_eq!(p.stored(), original);
+    db.execute_batch("DROP TRIGGER reject_pause").unwrap();
+    p.owner.pause_ftp_at_repaired_checkpoint(&receipt).unwrap();
+    let task = p.stored();
+    assert_eq!(task.state, TaskState::Paused);
+    assert_eq!(task.progress, Progress::new(3, Some(8)));
+    assert!(task.last_error.as_deref().unwrap().contains("checkpoint"));
+    assert_eq!(p.owner.scheduler.active_len(), 0);
+    let unchanged = p.owner.load_ftp_attempt(&p.id).unwrap().unwrap();
+    assert_eq!(unchanged.revision(), stored.revision());
+    assert_eq!(unchanged.generation(), stored.generation());
+    assert_eq!(
+        unchanged.staging_proof_generation(),
+        stored.staging_proof_generation()
+    );
+    assert_eq!(
+        unchanged.proof().unwrap().encode().unwrap(),
+        stored.proof().unwrap().encode().unwrap()
+    );
+    let resumed = p.owner.resume_ftp_checkpoint(&unchanged).unwrap().unwrap();
+    assert_ne!(resumed.generation(), unchanged.generation());
+    assert_eq!(p.stored().last_error, None);
+}
+
+#[test]
+fn joined_pause_reconciles_exact_durable_result_and_rejects_task_or_attempt_drift() {
+    use nexum_core::ftp_resume::FtpPauseCommit;
+    use nexum_task::TaskState;
+    for drift in ["none", "error", "rate", "owner"] {
+        let mut p = RunningPrefix::new();
+        let synced = p.synced();
+        // Commit through another owner of the same snapshot. The first Core models
+        // a process that lost the commit acknowledgement and still holds the slot.
+        let mut second = core(p.fixture.db());
+        second.tasks = p.owner.tasks.clone();
+        second.scheduler = p.owner.scheduler.clone();
+        let FtpPauseCommit::Paused(paused) = second.pause_ftp_checkpoint(&synced).unwrap() else {
+            panic!("second connection failed to pause")
+        };
+        match drift {
+            "error" => p
+                .database()
+                .execute_batch("UPDATE tasks SET last_error='other owner'")
+                .unwrap(),
+            "rate" => p
+                .database()
+                .execute_batch("UPDATE tasks SET speed_bytes_per_second=9")
+                .unwrap(),
+            "owner" => {
+                second.rearm_ftp_attempt(&p.id, &paused).unwrap();
+            }
+            _ => {}
+        }
+        let reconciled = p.owner.pause_ftp_checkpoint(&synced);
+        if drift == "none" {
+            assert!(matches!(reconciled.unwrap(), FtpPauseCommit::Paused(_)));
+            assert_eq!(p.owner.tasks.get(&p.id).unwrap().state, TaskState::Paused);
+            assert_eq!(p.owner.scheduler.active_len(), 0);
+        } else {
+            assert!(reconciled.is_err());
+            assert_eq!(
+                p.owner.tasks.get(&p.id).unwrap().state,
+                TaskState::Downloading
+            );
+            assert_eq!(p.owner.scheduler.active_len(), 1);
+            assert!(p.owner.drain_task_events().is_empty());
+        }
+    }
+    let mut p = RunningPrefix::new();
+    let synced = p.synced();
+    p.database()
+        .execute_batch("UPDATE tasks SET eta_seconds=777")
+        .unwrap();
+    assert!(p.owner.pause_ftp_checkpoint(&synced).is_err());
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+    assert_eq!(
+        p.owner.load_ftp_attempt(&p.id).unwrap().unwrap().revision(),
+        p.attempt.revision()
+    );
+}
+
+#[test]
+fn joined_pause_rejects_a_proof_from_another_file_before_mutating_state() {
+    let p = RunningPrefix::new();
+    let mut wrong = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(p.fixture.0.join("unrelated"))
+        .unwrap();
+    wrong.write_all(b"abcde").unwrap();
+    assert!(matches!(
+        p.attempt.checkpoint_joined_tail(
+            &mut wrong,
+            &p.directory,
+            Progress::new(5, Some(8)),
+            &FtpTransferControl::default()
+        ),
+        Err(FtpReceiveError::FileIdentityMismatch)
+    ));
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+    let attempt = p.owner.load_ftp_attempt(&p.id).unwrap().unwrap();
+    assert_eq!(attempt.revision(), p.attempt.revision());
+}
+
+#[test]
+fn joined_pause_repair_receipt_rejects_a_task_updated_during_tail_repair() {
+    use nexum_core::ftp_resume::FtpPauseCommit;
+    let mut p = RunningPrefix::new();
+    let synced = p.synced();
+    let db = p.database();
+    db.execute_batch("CREATE TRIGGER reject_pause BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'reject'); END").unwrap();
+    let FtpPauseCommit::RepairPrevious(receipt) = p.owner.pause_ftp_checkpoint(&synced).unwrap()
+    else {
+        panic!("expected old proof")
+    };
+    let receipt = receipt
+        .repair_joined_tail(&mut p.file, &p.directory, &FtpTransferControl::default())
+        .unwrap();
+    db.execute_batch("DROP TRIGGER reject_pause").unwrap();
+    p.owner
+        .update_progress(&p.id, Progress::new(6, Some(8)))
+        .unwrap();
+    let updated = p.stored();
+    assert!(p.owner.pause_ftp_at_repaired_checkpoint(&receipt).is_err());
+    assert_eq!(p.stored(), updated);
+    assert_eq!(p.owner.scheduler.active_len(), 1);
+}
+
+#[test]
+fn queued_locator_claim_and_failed_worker_settlement_commit_only_at_the_current_owner() {
+    use nexum_scheduler::Priority;
+    use nexum_task::TaskState;
+    let fixture = Fixture::new();
+    let mut core = core(fixture.db());
+    let origin = create(&mut core);
+    let id = TaskId::from(origin.task_id.clone());
+    let token = FtpStagingReservation::new(
+        &core.ftp_binding_for_origin(&origin).unwrap(),
+        &File::open(&fixture.0).unwrap(),
+        "partial",
+    )
+    .unwrap();
+    core.queue_task(&id, Priority::NORMAL).unwrap();
+    let db = rusqlite::Connection::open(fixture.db()).unwrap();
+    db.execute_batch("CREATE TRIGGER refuse_start BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'refuse'); END").unwrap();
+    assert!(
+        core.claim_queued_ftp_staging(&origin, None, &token)
+            .is_err()
+    );
+    assert!(core.load_ftp_attempt(&id).unwrap().is_none());
+    assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Queued);
+    assert_eq!(core.scheduler.active_len(), 0);
+    db.execute_batch("DROP TRIGGER refuse_start").unwrap();
+    let claim = core
+        .claim_queued_ftp_staging(&origin, None, &token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(core.tasks.get(&id).unwrap().state, TaskState::Downloading);
+    assert_eq!(core.scheduler.active_len(), 1);
+    let parent = File::open(&fixture.0).unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(fixture.0.join("partial"))
+        .unwrap();
+    let initial = proof(&mut file, &parent, &claim, 0);
+    let claim = core.save_ftp_checkpoint(&claim, &initial).unwrap();
+    core.drain_scheduler_events();
+    assert!(core.retry_ftp_staging(&claim).unwrap());
+    assert!(!core.retry_ftp_staging(&claim).unwrap());
+    assert_eq!(
+        core.drain_scheduler_events(),
+        vec![nexum_scheduler::SchedulerEvent::Retrying {
+            task_id: id.clone(),
+            attempt: 1
+        }]
+    );
+    assert_eq!(core.scheduler.active_len(), 1);
+    // A later durable owner invalidates a pending failure from this worker.
+    core.repository
+        .claim_ftp_attempt_with_locator(
+            &origin,
+            core.repository.ftp_attempt(&origin).unwrap().as_ref(),
+            None,
+        )
+        .unwrap();
+    assert!(core.retry_ftp_staging(&claim).is_err());
+    assert!(core.fail_ftp_staging(&claim, "transfer stopped").is_err());
+    assert!(core.drain_scheduler_events().is_empty());
+    assert_eq!(core.scheduler.active_len(), 1);
+    let current = core.load_ftp_attempt(&id).unwrap().unwrap();
+    core.fail_ftp_staging(&current, "transfer stopped").unwrap();
+    assert_eq!(
+        core.drain_scheduler_events(),
+        vec![nexum_scheduler::SchedulerEvent::Failed {
+            task_id: id.clone()
+        }]
+    );
+    assert_eq!(core.scheduler.active_len(), 0);
+    assert_eq!(
+        core.repository.get(&id).unwrap().unwrap().state,
+        TaskState::Failed
+    );
+}
+
+#[test]
+fn queued_restart_claim_rolls_back_live_progress_to_its_held_proof() {
+    use nexum_scheduler::Priority;
+    let fixture = Fixture::new();
+    let mut writer = core(fixture.db());
+    let origin = create(&mut writer);
+    let id = TaskId::from(origin.task_id.clone());
+    let dir = File::open(&fixture.0).unwrap();
+    let token = FtpStagingReservation::new(
+        &writer.ftp_binding_for_origin(&origin).unwrap(),
+        &dir,
+        "partial",
+    )
+    .unwrap();
+    writer.queue_task(&id, Priority::NORMAL).unwrap();
+    let attempt = writer
+        .claim_queued_ftp_staging(&origin, None, &token)
+        .unwrap()
+        .unwrap();
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(fixture.0.join("partial"))
+        .unwrap();
+    let proof = ftp::checkpoint(
+        FtpCheckpointRequest {
+            binding: attempt.binding(),
+            attempt_generation: attempt.generation(),
+            trusted_bytes: 0,
+            total_bytes: None,
+        },
+        &mut file,
+        &dir,
+        &FtpTransferControl::default(),
+    )
+    .unwrap();
+    writer.save_ftp_checkpoint(&attempt, &proof).unwrap();
+    file.write_all(b"first").unwrap();
+    drop(writer);
+    let db = rusqlite::Connection::open(fixture.db()).unwrap();
+    db.execute(
+        "UPDATE tasks SET downloaded_bytes=5,total_bytes=8 WHERE id='ftp'",
+        [],
+    )
+    .unwrap();
+    let mut restarted = core(fixture.db());
+    let recovered = restarted.recover_server_publications(|_| false).unwrap();
+    let previous = recovered.prefix_candidates.first().unwrap().attempt();
+    let claim = restarted
+        .claim_queued_ftp_staging(&origin, Some(previous), &token)
+        .unwrap()
+        .unwrap();
+    assert_ne!(claim.generation(), previous.generation());
+    assert_eq!(claim.proof().unwrap().progress(), proof.progress());
+    assert_eq!(restarted.tasks.get(&id).unwrap().progress, proof.progress());
+    assert_eq!(
+        restarted.repository.get(&id).unwrap().unwrap().progress,
+        proof.progress()
+    );
+    assert_eq!(file.metadata().unwrap().len(), 5);
+}
+
+#[test]
+fn joined_owner_repairs_its_own_last_durable_checkpoint_after_a_failed_pause() {
+    use nexum_core::ftp_resume::FtpPauseCommit;
+    for prefix in [b"".as_slice(), b"abc"] {
+        let mut p = RunningPrefix::with_checkpoint(prefix, false);
+        let synced = p.synced();
+        p.database().execute_batch("CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF proof ON ftp_attempts BEGIN SELECT RAISE(ABORT,'reject'); END").unwrap();
+        let FtpPauseCommit::RepairPrevious(repair) = p.owner.pause_ftp_checkpoint(&synced).unwrap()
+        else {
+            panic!("expected old proof")
+        };
+        assert_eq!(
+            repair.attempt().generation(),
+            repair.attempt().proof().unwrap().attempt_generation()
+        );
+        let receipt = repair
+            .repair_joined_tail(&mut p.file, &p.directory, &FtpTransferControl::default())
+            .unwrap();
+        p.owner.pause_ftp_at_repaired_checkpoint(&receipt).unwrap();
+        assert_eq!(fs::read(p.fixture.0.join("partial")).unwrap(), prefix);
+        assert_eq!(p.stored().state, nexum_task::TaskState::Paused);
+        assert_eq!(p.stored().progress.downloaded_bytes, prefix.len() as u64);
+        let saved = p.owner.load_ftp_attempt(&p.id).unwrap().unwrap();
+        assert_eq!(
+            saved.proof().unwrap().encode().unwrap(),
+            p.attempt.proof().unwrap().encode().unwrap()
+        );
+        assert_eq!(saved.generation(), p.attempt.generation());
+        assert_eq!(saved.revision(), p.attempt.revision());
+    }
+}
+
+#[test]
+fn joined_pause_never_blesses_changed_committed_bytes_on_the_same_file() {
+    use std::io::{Seek, SeekFrom};
+    for boundary in [3, 5] {
+        let mut p = RunningPrefix::new();
+        p.file.set_len(boundary).unwrap();
+        p.file.seek(SeekFrom::Start(0)).unwrap();
+        p.file.write_all(b"X").unwrap();
+        assert!(matches!(
+            p.attempt.checkpoint_joined_tail(
+                &mut p.file,
+                &p.directory,
+                Progress::new(boundary, Some(8)),
+                &FtpTransferControl::default()
+            ),
+            Err(FtpReceiveError::LocalPrefixMismatch)
+        ));
+        assert_eq!(p.owner.scheduler.active_len(), 1);
+        assert_eq!(p.stored().state, nexum_task::TaskState::Downloading);
+        assert_eq!(
+            p.owner.load_ftp_attempt(&p.id).unwrap().unwrap().revision(),
+            p.attempt.revision()
+        );
+    }
+}
+
+#[test]
+fn ftp_staging_progress_checks_task_owner_and_sqlite_before_replacing_live_progress() {
+    let mut p = RunningPrefix::new();
+    let db = p.database();
+    let repair = p.attempt.proof().unwrap().progress();
+    let before = p.stored();
+    db.execute_batch("CREATE TRIGGER interfere AFTER UPDATE OF downloaded_bytes ON tasks BEGIN UPDATE tasks SET downloaded_bytes=4 WHERE id=NEW.id; END").unwrap();
+    assert!(
+        p.owner
+            .update_ftp_staging_progress(&p.attempt, &repair)
+            .is_err()
+    );
+    assert_eq!(p.stored(), before);
+    assert_eq!(p.owner.tasks.get(&p.id).unwrap().progress, before.progress);
+    assert!(p.owner.drain_task_events().is_empty());
+    db.execute_batch("DROP TRIGGER interfere").unwrap();
+    p.owner
+        .update_ftp_staging_progress(&p.attempt, &repair)
+        .unwrap();
+    assert_eq!(p.stored().progress, repair);
+    assert_eq!(p.owner.tasks.get(&p.id).unwrap().progress, repair);
+
+    p.owner.rearm_ftp_attempt(&p.id, &p.attempt).unwrap();
+    assert!(
+        p.owner
+            .update_ftp_staging_progress(&p.attempt, &before.progress)
+            .is_err()
+    );
+    assert_eq!(p.stored().progress, repair);
 }

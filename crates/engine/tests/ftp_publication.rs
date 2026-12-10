@@ -141,6 +141,30 @@ impl Fixture {
     fn plan(&self) -> FtpPublicationPlan {
         FtpPublicationPlan::prepare(&self.file, &self.parent, "partial", self.request()).unwrap()
     }
+    fn plan_for_equivalent_spellings(&self, source: &str, target: &str) -> FtpPublicationPlan {
+        let request = self.request();
+        let fresh = FtpPublicationPlan::prepare(&self.file, &self.parent, source, self.request());
+        if !self.root.join(target).exists() {
+            return fresh.unwrap();
+        }
+        assert_eq!(
+            fresh.unwrap_err(),
+            FtpPublicationError::Namespace(std::io::ErrorKind::AlreadyExists)
+        );
+        // Earlier v1 writers could record this intent when both names resolved
+        // to one entry. Reopen that wire format with the actual transfer proof.
+        let completion: serde_json::Value =
+            serde_json::from_slice(&self.proof.encode().unwrap()).unwrap();
+        let retained = serde_json::json!({
+            "format": "ftp-publication/v1",
+            "completion": completion,
+            "source_leaf": source,
+            "final_leaf": target,
+            "owner_generation": request.owner_generation,
+            "authorization": request.authorization,
+        });
+        FtpPublicationPlan::decode(&serde_json::to_vec(&retained).unwrap()).unwrap()
+    }
     fn publish(
         &self,
         plan: &FtpPublicationPlan,
@@ -301,7 +325,7 @@ fn recovery_locator_opens_original_final_or_exact_source() {
 
     for (source, target) in [("source", "SOURCE"), ("cafe\u{301}", "caf\u{e9}")] {
         let f = Fixture::with_names(source, target);
-        let plan = FtpPublicationPlan::prepare(&f.file, &f.parent, source, f.request()).unwrap();
+        let plan = f.plan_for_equivalent_spellings(source, target);
         let held = plan.open_recovery_objects(&f.request(), &private).unwrap();
         let control = FtpTransferControl::default();
         let aliased = f.root.join(target).exists();
@@ -719,7 +743,7 @@ fn existing_final_survives_missing_or_conflicting_staging() {
 fn equivalent_leaf_spellings_cannot_adopt_one_entry_as_two() {
     for (source, target) in [("partial", "PARTIAL"), ("cafe\u{301}", "caf\u{e9}")] {
         let f = Fixture::with_names(source, target);
-        let plan = FtpPublicationPlan::prepare(&f.file, &f.parent, source, f.request()).unwrap();
+        let plan = f.plan_for_equivalent_spellings(source, target);
         let control = FtpTransferControl::default();
         if f.root.join(target).exists() {
             // This volume resolves both spellings to the one staged entry.

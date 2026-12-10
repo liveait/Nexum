@@ -1,7 +1,9 @@
 //! Shared ownership of HTTP write targets and the retained FTP evidence.
 use nexum_core::{
-    ftp_publication::FtpProtectionCatalog, nexum_domain::TaskId,
-    nexum_engine::ftp::FtpNamespaceIdentity,
+    ftp_publication::{FtpProtectionCatalog, FtpStagingProtectionCatalog, PublishedFtpCompletion},
+    ftp_resume::FtpResumeAttempt,
+    nexum_domain::TaskId,
+    nexum_engine::ftp::{FtpNamespaceIdentity, FtpResumeBinding, FtpStagingReservation},
 };
 use std::{
     collections::HashMap,
@@ -48,6 +50,7 @@ pub(super) struct FtpProtectionSnapshot {
     releases: u64,
     occupied: Vec<(u64, Arc<[Entry]>)>,
     catalog: Arc<FtpProtectionCatalog>,
+    staging: Arc<FtpStagingProtectionCatalog>,
     version: u64,
 }
 
@@ -72,7 +75,7 @@ impl FtpProtectionSnapshot {
         Ok(())
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.catalog.is_empty()
+        self.catalog.is_empty() && self.staging.is_empty()
     }
 }
 
@@ -238,7 +241,10 @@ impl HttpNamespaceProbe {
         protections: &FtpProtectionSnapshot,
     ) -> Result<Self, NamespaceConflict> {
         let catalog = &protections.catalog;
-        if let Some(error) = catalog.instance_error() {
+        if let Some(error) = catalog
+            .instance_error()
+            .or_else(|| protections.staging.instance_error())
+        {
             return Err(unavailable(error));
         }
         // Reopen each witnessed parent before accepting its current leaf identities.
@@ -258,15 +264,36 @@ impl HttpNamespaceProbe {
                     .map_err(unavailable)?,
             );
         }
+        for record in protections.staging.registered() {
+            let parent = open_parent(record.parent())?;
+            if &FtpNamespaceIdentity::of_directory(&parent).map_err(unavailable)?
+                != record.parent_identity()
+            {
+                return Err(unavailable("recorded FTP staging parent identity changed"));
+            }
+            for leaf in record.leaves() {
+                named.extend(FtpNamespaceIdentity::of_leaf(&parent, leaf).map_err(unavailable)?);
+            }
+        }
         let mut entries = Vec::new();
         for path in download_entries
             .iter()
             .map(PathBuf::as_path)
             .chain(private_receipt)
         {
-            for entry in Entry::observe(path, cfg!(target_os = "macos") || !catalog.is_empty())? {
+            for entry in Entry::observe(path, cfg!(target_os = "macos") || !protections.is_empty())?
+            {
+                if protections.staging.registered().any(|record| {
+                    entry.parent_id() == Some(record.parent_identity())
+                        && record
+                            .leaves()
+                            .iter()
+                            .any(|leaf| equivalent_missing_path(&entry.relative, Path::new(leaf)))
+                }) {
+                    return Err(NamespaceConflict::ProtectedEntry);
+                }
                 for object in entry.physical.iter().chain(entry.parent_id()) {
-                    if catalog.protects_file(object) {
+                    if catalog.protects_file(object) || protections.staging.protects_file(object) {
                         return Err(NamespaceConflict::ProtectedFile);
                     }
                     if named.contains(object) {
@@ -317,6 +344,7 @@ pub(super) struct LegacyHttpMutation {
 pub(super) struct DownloadNamespace {
     releases: u64,
     catalog: Arc<FtpProtectionCatalog>,
+    staging: Arc<FtpStagingProtectionCatalog>,
     version: u64,
     next: u64,
     http: HashMap<u64, Arc<[Entry]>>,
@@ -324,10 +352,11 @@ pub(super) struct DownloadNamespace {
     mutations: HashMap<TaskId, u64>,
 }
 impl DownloadNamespace {
-    pub(super) fn new(catalog: FtpProtectionCatalog) -> Self {
+    pub(super) fn new(catalog: FtpProtectionCatalog, staging: FtpStagingProtectionCatalog) -> Self {
         Self {
             releases: 0,
             catalog: Arc::new(catalog),
+            staging: Arc::new(staging),
             version: 0,
             next: 0,
             http: HashMap::new(),
@@ -353,6 +382,7 @@ impl DownloadNamespace {
                 .map(|(id, entries)| (*id, entries.clone()))
                 .collect(),
             catalog: self.catalog.clone(),
+            staging: self.staging.clone(),
             version: self.version,
         }
     }
@@ -363,6 +393,195 @@ impl DownloadNamespace {
             .checked_add(1)
             .expect("namespace version exhausted");
     }
+    /// Called with an independently bound token before creating or claiming an attempt.
+    pub(super) fn reserve_staging(
+        &mut self,
+        binding: &FtpResumeBinding,
+        token: &FtpStagingReservation,
+    ) -> Result<(), NamespaceConflict> {
+        let protection = token.reserved_protection(binding).map_err(unavailable)?;
+        let parent = protection.parent_identity();
+        if let Some(error) = self
+            .catalog
+            .instance_error()
+            .or_else(|| self.staging.instance_error())
+        {
+            return Err(unavailable(error));
+        }
+        if self.catalog.quarantines_parent(parent) {
+            return Err(NamespaceConflict::QuarantinedParent);
+        }
+        if self.catalog.blocks_prepared_parent(parent) {
+            return Err(NamespaceConflict::PreparedParent);
+        }
+        let destination = Path::new(&binding.destination)
+            .file_name()
+            .ok_or_else(|| unavailable("missing FTP destination leaf"))?;
+        let destination = Path::new(destination);
+        let staging = Path::new(protection.staging_leaf());
+        let reserved_name = |leaf: &str| {
+            equivalent_missing_path(destination, Path::new(leaf))
+                || equivalent_missing_path(staging, Path::new(leaf))
+        };
+        if equivalent_missing_path(destination, staging)
+            || self
+                .staging
+                .registered()
+                .filter(|entry| entry.parent_identity() == parent)
+                .any(|entry| entry.leaves().into_iter().any(reserved_name))
+            || self
+                .catalog
+                .named_entries_in(parent)
+                .flat_map(|entry| entry.protected_leaves())
+                .any(reserved_name)
+        {
+            return Err(NamespaceConflict::ProtectedEntry);
+        }
+        if self.ftp.values().any(|(existing, _, _)| existing == parent)
+            || self
+                .staging
+                .registered()
+                .any(|entry| entry.excludes_parent() && entry.parent_identity() == parent)
+            || self
+                .http
+                .values()
+                .flat_map(|entries| entries.iter())
+                .any(|entry| {
+                    entry.parent_id() == Some(parent) || entry.physical.as_ref() == Some(parent)
+                })
+        {
+            return Err(NamespaceConflict::Busy);
+        }
+        Arc::make_mut(&mut self.staging)
+            .insert_reservation(binding, token)
+            .map_err(|_| unavailable("invalid FTP staging reservation"))?;
+        self.bump_version();
+        Ok(())
+    }
+
+    pub(super) fn activate_staging(&mut self, operation_id: &str) -> Result<(), NamespaceConflict> {
+        let parent = self
+            .staging
+            .parent_for_operation(operation_id)
+            .cloned()
+            .ok_or(NamespaceConflict::Busy)?;
+        if let Some(error) = self
+            .catalog
+            .instance_error()
+            .or_else(|| self.staging.instance_error())
+        {
+            return Err(unavailable(error));
+        }
+        if self.catalog.blocks_prepared_parent(&parent) {
+            return Err(NamespaceConflict::Busy);
+        }
+        let record = self
+            .staging
+            .registered()
+            .find(|entry| entry.operation() == operation_id)
+            .ok_or(NamespaceConflict::Busy)?;
+        let collides = |leaf: &str| {
+            record
+                .leaves()
+                .into_iter()
+                .any(|own| equivalent_missing_path(Path::new(own), Path::new(leaf)))
+        };
+        if self.staging.registered().any(|other| {
+            other.operation() != operation_id
+                && ((other.parent_identity() == &parent
+                    && other.leaves().into_iter().any(collides))
+                    || (record.file_identity().is_some()
+                        && record.file_identity() == other.file_identity()))
+        }) || self
+            .catalog
+            .named_entries_in(&parent)
+            .any(|plan| plan.protected_leaves().any(collides))
+            || record
+                .file_identity()
+                .is_some_and(|file| self.catalog.protects_file(file))
+        {
+            return Err(NamespaceConflict::ProtectedEntry);
+        }
+        if self
+            .ftp
+            .values()
+            .any(|(p, op, active)| p == &parent && op == operation_id && *active)
+        {
+            return Ok(());
+        }
+        let lease = self.reserve_ftp_parent(&parent, operation_id)?;
+        if let Err(error) = self.activate_ftp_parent(&lease) {
+            self.release_ftp_parent(lease);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_staging(
+        &mut self,
+        attempt: &FtpResumeAttempt,
+    ) -> Result<(), NamespaceConflict> {
+        if !self
+            .ftp
+            .values()
+            .any(|(_, op, active)| op == &attempt.binding().operation_id && *active)
+        {
+            return Err(NamespaceConflict::Busy);
+        }
+        Arc::make_mut(&mut self.staging)
+            .update_held(attempt)
+            .map_err(|_| unavailable("FTP staging identity differs from the reservation"))?;
+        self.bump_version();
+        Ok(())
+    }
+
+    pub(super) fn protect_prepared(
+        &mut self,
+        prepared: &nexum_core::ftp_publication::PreparedFtpPublication,
+    ) -> Result<(), NamespaceConflict> {
+        Arc::make_mut(&mut self.catalog)
+            .install_prepared(prepared)
+            .map_err(|_| unavailable("invalid FTP publication protections"))?;
+        self.bump_version();
+        Ok(())
+    }
+
+    pub(super) fn complete_staging(
+        &mut self,
+        published: &PublishedFtpCompletion<'_>,
+    ) -> Result<(), NamespaceConflict> {
+        Arc::make_mut(&mut self.catalog)
+            .install_published(published)
+            .map_err(|_| unavailable("invalid FTP publication protections"))?;
+        self.bump_version();
+        Ok(())
+    }
+
+    fn bump_version(&mut self) {
+        self.version = self
+            .version
+            .checked_add(1)
+            .expect("namespace version exhausted");
+    }
+
+    /// A joined worker may relinquish the mutable parent. Its two names and
+    /// original held inode remain registered until publication or typed removal.
+    pub(super) fn deactivate_staging(&mut self, operation_id: &str) {
+        if self.staging.parent_for_operation(operation_id).is_some() {
+            self.ftp.retain(|_, (_, op, _)| op != operation_id);
+            Arc::make_mut(&mut self.staging).release_parent(operation_id);
+            self.bump_version();
+        }
+    }
+
+    pub(super) fn remove_staging_protections(&mut self, operation_id: &str) {
+        if self.staging.parent_for_operation(operation_id).is_some() {
+            self.ftp.retain(|_, (_, op, _)| op != operation_id);
+            Arc::make_mut(&mut self.staging).remove_operation(operation_id);
+            self.bump_version();
+        }
+    }
+
     pub(super) fn retry_after(
         &self,
         snapshot: &FtpProtectionSnapshot,
@@ -402,6 +621,13 @@ impl DownloadNamespace {
             if let Some(parent) = entry.parent_id() {
                 if self.catalog.quarantines_parent(parent) {
                     return Err(NamespaceConflict::QuarantinedParent);
+                }
+                if self
+                    .staging
+                    .registered()
+                    .any(|record| record.excludes_parent() && record.parent_identity() == parent)
+                {
+                    return Err(NamespaceConflict::Busy);
                 }
                 if self.catalog.blocks_prepared_parent(parent) {
                     return Err(NamespaceConflict::PreparedParent);
@@ -526,13 +752,32 @@ impl DownloadNamespace {
         &mut self,
         lease: &FtpParentLease,
     ) -> Result<(), NamespaceConflict> {
+        let Some((_, operation, _)) = self.ftp.get(&lease.owner) else {
+            return Err(NamespaceConflict::Busy);
+        };
+        if let Some(plan) = self.catalog.prepared_operation(operation)
+            && self.staging.registered().any(|record| {
+                record.file_identity() == Some(plan.file_identity())
+                    || (record.parent_identity() == &lease.parent
+                        && record.leaves().into_iter().any(|leaf| {
+                            plan.protected_leaves().any(|owned| {
+                                equivalent_missing_path(Path::new(owned), Path::new(leaf))
+                            })
+                        }))
+            })
+        {
+            return Err(NamespaceConflict::ProtectedEntry);
+        }
         if self.ftp.iter().any(|(owner, (parent, _, active))| {
             *owner != lease.owner && *active && parent == &lease.parent
         }) || self
             .http
             .values()
             .flat_map(|entries| entries.iter())
-            .any(|entry| entry.parent_id() == Some(&lease.parent))
+            .any(|entry| {
+                entry.parent_id() == Some(&lease.parent)
+                    || entry.physical.as_ref() == Some(&lease.parent)
+            })
         {
             return Err(NamespaceConflict::Busy);
         }
@@ -588,7 +833,7 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let (catalog, operation) =
             fixture::prepare(&root.0.join("state.db"), &parent.join("final"), "Söurce");
-        let mut namespace = DownloadNamespace::new(catalog);
+        let mut namespace = DownloadNamespace::new(catalog, Default::default());
         namespace.end_prepared_parent_exclusion(&operation);
         let snapshot = namespace.protection_snapshot();
         let original = root.0.join("original");
@@ -663,7 +908,7 @@ mod tests {
                 if !equivalent {
                     continue;
                 }
-                let mut namespace = DownloadNamespace::new(Default::default());
+                let mut namespace = DownloadNamespace::new(Default::default(), Default::default());
                 let initial =
                     HttpNamespaceProbe::probe(&[a], None, &namespace.protection_snapshot())
                         .unwrap();
@@ -704,7 +949,7 @@ mod tests {
             fixture::prepare(&root.0.join("state.db"), &parent.join("final"), "source");
         fs::rename(parent.join("source"), parent.join("final")).unwrap();
         let parent_id = FtpNamespaceIdentity::of_directory(&File::open(&parent).unwrap()).unwrap();
-        let mut namespace = DownloadNamespace::new(catalog);
+        let mut namespace = DownloadNamespace::new(catalog, Default::default());
         let snapshot = namespace.protection_snapshot();
         let probe = HttpNamespaceProbe::probe(&[parent.join("other")], None, &snapshot).unwrap();
         let ftp = namespace
