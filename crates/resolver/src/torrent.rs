@@ -2,6 +2,7 @@
 //! isolated in `metadata` and never invoked by the offline inspector.
 
 pub mod metadata;
+pub mod tracker_selection;
 pub mod udp_tracker;
 
 use caseless::Caseless;

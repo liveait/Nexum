@@ -339,8 +339,17 @@ impl JsonRpcClient {
                 return Err("password credentials require verified TLS".into());
             }
         }
-        if method == "torrent.inspect.begin" && !self.credential_allowed {
-            return Err("metainfo requires a loopback server or verified TLS".into());
+        if method == "torrent.inspect.begin" {
+            if params
+                .as_ref()
+                .is_some_and(|value| value.get("tracker_index").is_some())
+                && !matches!(self.stream, ClientTransport::Tls(_))
+            {
+                return Err("UDP tracker inspection requires verified TLS".into());
+            }
+            if !self.credential_allowed {
+                return Err("metainfo requires a loopback server or verified TLS".into());
+            }
         }
         if credential.is_some() && !self.credential_allowed {
             return Err(
@@ -413,6 +422,12 @@ fn usage() {
     eprintln!("  nexum [--server ADDR] torrent inspect-begin FILE");
     eprintln!("  nexum [--server ADDR] torrent inspect-magnet --stdin IP:PORT");
     eprintln!("  nexum [--server ADDR] torrent inspect-magnet-begin --stdin IP:PORT");
+    eprintln!(
+        "  nexum --server tls://ADDR torrent inspect-magnet-tracker --stdin --tracker-index N"
+    );
+    eprintln!(
+        "  nexum --server tls://ADDR torrent inspect-magnet-tracker-begin --stdin --tracker-index N"
+    );
     eprintln!("  nexum [--server ADDR] torrent inspect-status ID");
     eprintln!("  nexum [--server ADDR] torrent inspect-cancel ID");
     eprintln!("  nexum --version");
@@ -554,6 +569,34 @@ fn main() {
             inspection_budget = std::time::Duration::from_secs(62);
             ("torrent.inspect.begin", Some(params))
         }
+        ("torrent", "inspect-magnet-tracker" | "inspect-magnet-tracker-begin")
+            if args.len() == 5 && args[2] == "--stdin" && args[3] == "--tracker-index" =>
+        {
+            if !matches!(
+                parse_transport_address(&address),
+                Ok(TransportAddress::Tls { .. })
+            ) {
+                eprintln!("UDP tracker inspection requires verified TLS");
+                std::process::exit(1);
+            }
+            let params = args[4]
+                .parse::<u64>()
+                .map_err(|_| "invalid tracker index".to_owned())
+                .and_then(|index| {
+                    magnet_stdin(&mut std::io::stdin().lock())
+                        .map(|source| serde_json::json!({"magnet": source, "tracker_index": index}))
+                });
+            let params = match params {
+                Ok(params) => params,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            };
+            wait_inspection = args[1] == "inspect-magnet-tracker";
+            inspection_budget = std::time::Duration::from_secs(62);
+            ("torrent.inspect.begin", Some(params))
+        }
         ("torrent", "inspect-status" | "inspect-cancel") if args.len() == 3 => (
             if args[1] == "inspect-status" {
                 "torrent.inspect.status"
@@ -653,13 +696,10 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-        let source = if params
-            .as_ref()
-            .is_some_and(|params| params.get("magnet").is_some())
-        {
-            "magnet_peer"
-        } else {
-            "metainfo_base64"
+        let source = match params.as_ref() {
+            Some(params) if params.get("tracker_index").is_some() => "magnet_udp_tracker",
+            Some(params) if params.get("magnet").is_some() => "magnet_peer",
+            _ => "metainfo_base64",
         };
         let supported = caps["torrent_inspect"]["version"] == 1
             && (method != "torrent.inspect.begin"
@@ -748,6 +788,11 @@ fn magnet_params(reader: &mut impl Read, peer: &str) -> Result<Value, String> {
                 && !matches!(address.ip().to_canonical(),std::net::IpAddr::V4(ip) if ip.is_broadcast())
         })
         .ok_or("expected one literal metadata peer")?;
+    let source = magnet_stdin(reader)?;
+    Ok(serde_json::json!({"magnet": source,"peer":address.to_string()}))
+}
+
+fn magnet_stdin(reader: &mut impl Read) -> Result<String, String> {
     let mut bytes = Vec::new();
     reader
         .take(8193)
@@ -756,8 +801,7 @@ fn magnet_params(reader: &mut impl Read, peer: &str) -> Result<Value, String> {
     if bytes.len() > 8192 {
         return Err("Magnet input exceeds 8 KiB".into());
     }
-    let source = String::from_utf8(bytes).map_err(|_| "invalid Magnet input")?;
-    Ok(serde_json::json!({"magnet": source,"peer":address.to_string()}))
+    String::from_utf8(bytes).map_err(|_| "invalid Magnet input".to_owned())
 }
 
 fn wait_for_inspection(
@@ -867,6 +911,33 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(&file).unwrap().len(), 512 * 1024 + 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tracker_input_never_reaches_a_plain_loopback_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut client = JsonRpcClient {
+            stream: ClientTransport::Plain(socket),
+            credential_allowed: true,
+        };
+        let error = client
+            .call_with_credential(
+                1,
+                "torrent.inspect.begin",
+                Some(serde_json::json!({"magnet":"sentinel-passkey", "tracker_index":0})),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error, "UDP tracker inspection requires verified TLS");
+        drop(client);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     }
 
     #[test]

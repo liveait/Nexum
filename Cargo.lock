@@ -2401,6 +2401,7 @@ dependencies = [
  "sha1",
  "sha2",
  "unicode-normalization",
+ "url",
 ]
 
 [[package]]

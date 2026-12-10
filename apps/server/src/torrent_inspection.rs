@@ -1,10 +1,14 @@
-//! Owned offline/explicit-peer inspection jobs; no download or network discovery.
+//! Owned offline, explicit-peer and opt-in UDP tracker metadata inspections.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nexum_core::nexum_resolver::torrent::{self, MetainfoError, MetainfoSummary};
 use nexum_core::nexum_resolver::{
     magnet::{self, MagnetInfo},
-    torrent::metadata::{self, MetadataError},
+    torrent::{
+        metadata::{self, MetadataError},
+        tracker_selection::{self, EndpointPolicy, SelectedTracker},
+        udp_tracker,
+    },
 };
 use nexum_protocol::RpcErrorObject;
 use serde_json::{Value, json};
@@ -24,6 +28,8 @@ const MAX_RECORDS: usize = 16;
 const PARSE_BUDGET: Duration = Duration::from_secs(5);
 const RESULT_TTL: Duration = Duration::from_secs(600);
 const REAP_INTERVAL: Duration = Duration::from_millis(10);
+const TRACKER_TIMEOUT: Duration = Duration::from_secs(20);
+const TRACKER_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ENCODED: usize = torrent::MAX_METAINFO_BYTES.div_ceil(3) * 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,11 +44,12 @@ struct Inspected {
 }
 type Parse =
     dyn Fn(&[u8], &AtomicBool, Instant) -> Result<MetainfoSummary, MetainfoError> + Send + Sync;
-type Worker = JoinHandle<Result<Inspected, MetadataError>>;
+type Worker = JoinHandle<Result<Inspected, &'static str>>;
 
 enum Source {
     Metainfo(String),
     Magnet(MagnetInfo, std::net::SocketAddr),
+    Tracker(SelectedTracker, EndpointPolicy),
 }
 
 struct Job {
@@ -71,6 +78,7 @@ pub(super) struct Inspector {
     parse: Arc<Parse>,
     ttl: Duration,
     parse_budget: Duration,
+    tracker_policy: Option<EndpointPolicy>,
 }
 
 pub(super) struct ShutdownGuard(Arc<Inspector>);
@@ -97,11 +105,17 @@ fn exhausted() -> RpcErrorObject {
 
 impl Inspector {
     pub(super) fn new() -> io::Result<Self> {
-        Self::with_parser(
+        Self::with_tracker_policy(None)
+    }
+
+    pub(super) fn with_tracker_policy(policy: Option<EndpointPolicy>) -> io::Result<Self> {
+        let mut inspector = Self::with_parser(
             Arc::new(torrent::inspect_metainfo),
             RESULT_TTL,
             PARSE_BUDGET,
-        )
+        )?;
+        inspector.tracker_policy = policy;
+        Ok(inspector)
     }
 
     fn with_parser(parse: Arc<Parse>, ttl: Duration, parse_budget: Duration) -> io::Result<Self> {
@@ -119,6 +133,7 @@ impl Inspector {
             parse,
             ttl,
             parse_budget,
+            tracker_policy: None,
         })
     }
     pub(super) fn shutdown_guard(self: &Arc<Self>) -> ShutdownGuard {
@@ -148,19 +163,50 @@ impl Inspector {
         }
     }
 
-    pub(super) fn capabilities() -> Value {
-        json!({"version": 1, "sources": ["metainfo_base64", "magnet_peer"], "max_metainfo_bytes": torrent::MAX_METAINFO_BYTES,
+    pub(super) fn capabilities(&self, tls: bool, principal: Principal) -> Value {
+        let mut capabilities = json!({"version": 1, "sources": ["metainfo_base64", "magnet_peer"], "max_metainfo_bytes": torrent::MAX_METAINFO_BYTES,
             "max_files": torrent::MAX_FILES, "max_pieces": torrent::MAX_PIECES,
             "max_bencode_depth": torrent::MAX_DEPTH, "max_bencode_nodes": torrent::MAX_NODES,
             "max_path_depth": torrent::MAX_PATH_DEPTH, "max_component_bytes": torrent::MAX_COMPONENT_BYTES,
             "max_active": MAX_ACTIVE, "max_records": MAX_RECORDS, "parse_timeout_seconds": PARSE_BUDGET.as_secs(), "ttl_seconds": RESULT_TTL.as_secs(),
-            "magnet": {"max_bytes": magnet::MAX_MAGNET_BYTES, "max_peers": 1, "discovery": false, "timeout_seconds": metadata::METADATA_TIMEOUT.as_secs(), "max_frame_bytes": metadata::MAX_FRAME_BYTES, "max_header_bytes": metadata::MAX_HEADER_BYTES, "max_frames": metadata::MAX_FRAMES}})
+            "magnet": {"max_bytes": magnet::MAX_MAGNET_BYTES, "max_peers": 1, "discovery": false, "timeout_seconds": metadata::METADATA_TIMEOUT.as_secs(), "max_frame_bytes": metadata::MAX_FRAME_BYTES, "max_header_bytes": metadata::MAX_HEADER_BYTES, "max_frames": metadata::MAX_FRAMES}});
+        if self.tracker_policy_for(tls, principal).is_some() {
+            capabilities["sources"]
+                .as_array_mut()
+                .expect("inspection sources array")
+                .push(json!("magnet_udp_tracker"));
+            capabilities["magnet_udp_tracker"] = json!({
+                "policy": "endpoint_allowlist_v1", "literal_only": true, "dns": false,
+                "max_trackers": 1, "max_returned_peers": udp_tracker::MAX_PEERS,
+                "max_peers": tracker_selection::MAX_ATTEMPTED_PEERS,
+                "max_request_bytes": udp_tracker::MAX_REQUEST, "max_reply_bytes": udp_tracker::MAX_REPLY,
+                "max_datagrams": udp_tracker::MAX_DATAGRAMS, "timeout_seconds": metadata::METADATA_TIMEOUT.as_secs(),
+                "tracker_timeout_seconds": TRACKER_TIMEOUT.as_secs(), "peer_timeout_seconds": TRACKER_PEER_TIMEOUT.as_secs(),
+            });
+        }
+        capabilities
     }
 
+    fn tracker_policy_for(&self, tls: bool, principal: Principal) -> Option<&EndpointPolicy> {
+        self.tracker_policy
+            .as_ref()
+            .filter(|_| tls && principal == Principal::Authenticated)
+    }
+
+    #[cfg(test)]
     pub(super) fn begin(
         &self,
         principal: Principal,
         params: &Value,
+    ) -> Result<Value, RpcErrorObject> {
+        self.begin_with_transport(principal, params, false)
+    }
+
+    pub(super) fn begin_with_transport(
+        &self,
+        principal: Principal,
+        params: &Value,
+        tls: bool,
     ) -> Result<Value, RpcErrorObject> {
         let object = params.as_object().ok_or_else(|| {
             RpcErrorObject::invalid_params("expected metainfo_base64 or magnet and peer")
@@ -190,6 +236,25 @@ impl Inspector {
                     RpcErrorObject::invalid_params("expected one literal metadata peer")
                 })?;
             Source::Magnet(identity, peer)
+        } else if object.len() == 2
+            && object.contains_key("magnet")
+            && object.contains_key("tracker_index")
+        {
+            let policy = self
+                .tracker_policy_for(tls, principal)
+                .ok_or_else(|| RpcErrorObject::invalid_params("magnet_udp_tracker_unavailable"))?;
+            let index = object["tracker_index"]
+                .as_u64()
+                .ok_or_else(|| RpcErrorObject::invalid_params("invalid_tracker_index"))?;
+            let magnet = object["magnet"]
+                .as_str()
+                .ok_or_else(|| RpcErrorObject::invalid_params("invalid_magnet_input"))?;
+            let tracker = tracker_selection::select(magnet, index)
+                .map_err(|error| RpcErrorObject::invalid_params(error.code()))?;
+            if !policy.allows_tracker(tracker.endpoint()) {
+                return Err(RpcErrorObject::invalid_params("tracker_endpoint_denied"));
+            }
+            Source::Tracker(tracker, policy.clone())
         } else {
             return Err(RpcErrorObject::invalid_params(
                 "expected metainfo_base64 or magnet and peer",
@@ -217,17 +282,16 @@ impl Inspector {
         {
             return Err(exhausted());
         }
-        let (raw, endpoint) = match source {
-            Source::Metainfo(encoded) => {
-                let raw = STANDARD
-                    .decode(encoded)
-                    .map_err(|_| RpcErrorObject::invalid_params("invalid metainfo base64"))?;
-                if raw.len() > torrent::MAX_METAINFO_BYTES {
-                    return Err(RpcErrorObject::invalid_params("metainfo exceeds 512 KiB"));
-                }
-                (raw, None)
+        let raw = if let Source::Metainfo(encoded) = &source {
+            let raw = STANDARD
+                .decode(encoded)
+                .map_err(|_| RpcErrorObject::invalid_params("invalid metainfo base64"))?;
+            if raw.len() > torrent::MAX_METAINFO_BYTES {
+                return Err(RpcErrorObject::invalid_params("metainfo exceeds 512 KiB"));
             }
-            Source::Magnet(identity, peer) => (Vec::new(), Some((identity, peer))),
+            raw
+        } else {
+            Vec::new()
         };
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random)
@@ -242,20 +306,17 @@ impl Inspector {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let parse = Arc::clone(&self.parse);
-        let phase = if endpoint.is_some() {
-            "metadata"
-        } else {
-            "parsing"
-        };
+        let network = !matches!(source, Source::Metainfo(_));
+        let phase = if network { "metadata" } else { "parsing" };
         let deadline = Instant::now()
-            + if endpoint.is_some() {
+            + if network {
                 metadata::METADATA_TIMEOUT
             } else {
                 self.parse_budget
             };
         // Independent entropy: a remote peer must never learn an inspection ID.
         let mut peer_id = [0; 20];
-        if endpoint.is_some() {
+        if network {
             getrandom::fill(&mut peer_id).map_err(|_| {
                 RpcErrorObject::internal_error("could not generate metadata peer ID")
             })?;
@@ -263,18 +324,26 @@ impl Inspector {
         let worker = thread::Builder::new()
             .name("nexum-metainfo".into())
             .spawn(move || {
-                if let Some((identity, peer)) = endpoint {
-                    let (raw, summary) = metadata::fetch_magnet_metadata(
+                let (raw, summary) = match source {
+                    Source::Magnet(identity, peer) => metadata::fetch_magnet_metadata(
                         identity,
                         peer,
                         peer_id,
                         &worker_cancel,
                         deadline,
-                    )?
-                    .into_parts();
-                    return Ok(Inspected { _raw: raw, summary });
-                }
-                let summary = parse(&raw, &worker_cancel, deadline)?;
+                    )
+                    .map_err(MetadataError::code)?
+                    .into_parts(),
+                    Source::Tracker(tracker, policy) => {
+                        inspect_tracker(tracker, &policy, peer_id, &worker_cancel, deadline)?
+                            .into_parts()
+                    }
+                    Source::Metainfo(_) => {
+                        let summary = parse(&raw, &worker_cancel, deadline)
+                            .map_err(|error| MetadataError::from(error).code())?;
+                        (raw, summary)
+                    }
+                };
                 Ok(Inspected { _raw: raw, summary })
             })
             .map_err(|_| RpcErrorObject::internal_error("could not start inspection worker"))?;
@@ -370,6 +439,59 @@ impl Drop for Inspector {
     }
 }
 
+fn inspect_tracker(
+    tracker: SelectedTracker,
+    policy: &EndpointPolicy,
+    peer_id: [u8; 20],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<metadata::FetchedMetadata, &'static str> {
+    let identity = tracker.identity();
+    let candidates = udp_tracker::discover(
+        tracker.endpoint(),
+        identity,
+        peer_id,
+        tracker.url_data(),
+        cancel,
+        deadline.min(Instant::now() + TRACKER_TIMEOUT),
+    );
+    drop(tracker);
+    tracker_budget(cancel, deadline)?;
+    let candidates = candidates.map_err(udp_tracker::Error::code)?;
+    if candidates.is_empty() {
+        return Err("tracker_no_peers");
+    }
+    let peers = policy.authorized_peers(candidates);
+    if peers.is_empty() {
+        return Err("tracker_no_authorized_peers");
+    }
+    for peer in peers {
+        tracker_budget(cancel, deadline)?;
+        let result = metadata::fetch_magnet_metadata(
+            identity,
+            peer,
+            peer_id,
+            cancel,
+            deadline.min(Instant::now() + TRACKER_PEER_TIMEOUT),
+        );
+        tracker_budget(cancel, deadline)?;
+        if let Ok(result) = result {
+            return Ok(result);
+        }
+    }
+    Err("metadata_peers_exhausted")
+}
+
+fn tracker_budget(cancel: &AtomicBool, deadline: Instant) -> Result<(), &'static str> {
+    if cancel.load(Ordering::Acquire) {
+        Err(MetadataError::Cancelled.code())
+    } else if Instant::now() >= deadline {
+        Err(MetadataError::DeadlineExceeded.code())
+    } else {
+        Ok(())
+    }
+}
+
 fn reap(inner: Arc<Inner>) {
     loop {
         let mut registry = inner.registry.lock().expect("inspection registry poisoned");
@@ -413,7 +535,7 @@ fn reap(inner: Arc<Inner>) {
                             }
                             Ok(Err(error)) => {
                                 job.phase = "failed";
-                                job.error = Some(error.code());
+                                job.error = Some(error);
                             }
                             Err(_) => {
                                 job.phase = "failed";
