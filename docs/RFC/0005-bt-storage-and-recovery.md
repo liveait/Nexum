@@ -114,6 +114,21 @@ BEP 9 returns only the original info dictionary. Privately retain metainfo as `d
 3. 固定 SHA 独立审查及受控消费者覆盖成功、失败、取消、退出、资源释放、无任务／文件／发现副作用和诊断脱敏。 / Freeze/review the SHA and independently verify success/failure/cancel/exit/resource release, absence of tasks/files/discovery and redacted diagnostics.
 4. 运行完整 Rust 门槛及最新 base/head CI，合并后验证实际 main push CI；未通过前仅记实现／待验收。 / Run full Rust gates and latest-base/head CI, then verify actual main push CI; retain implemented/pending status until accepted.
 
+<a id="bounded-udp-tracker-transport"></a>
+## 有界 UDP Tracker 传输切片 / Bounded UDP tracker transport slice
+
+实施基线为 `903754c`。先实现 [BEP 15](https://www.bittorrent.org/beps/bep_0015.html) 与 [BEP 41](https://www.bittorrent.org/beps/bep_0041.html) 的单 Tracker 元数据 announce。接收已经过调用方授权的字面量端点、严格 v1 身份和原始 path/query。候选 peer 仅用于后续策略验证；返回数据不授予连接权限。本切片通过独立回环 Tracker 验证协议，Server／CLI 的 Tracker 能力须等待显式来源选择、独立的 Tracker／peer 地址授权和有界 BEP 9 接线验收。
+
+Implementation base is `903754c`. First implement a single-tracker metadata announce using BEP 15 and BEP 41. Accept a caller-authorized literal endpoint, strict v1 identity, and original path/query bytes. Returned peers are candidates for subsequent policy validation, not connection authorization. Verify this protocol against an independent loopback tracker. Server/CLI tracker capability requires explicit source selection, separate tracker/peer authorization and bounded BEP 9 integration acceptance.
+
+使用独占 connected UDP socket，connect 与 announce 分别校验事务及 action，使用独立随机事务 ID 和 announce key。重传沿用请求事务及 15×2^n 秒退避。一次操作使用不超过 60 秒的绝对期限，每次等待至多 100 ms，最多处理 64 个入站数据报。请求最多 1200 字节，回复最多 2048 字节，compact peer 原始条目最多 32 个，以 Tracker 地址族决定步长。错误仅返回静态分类，socket 在函数返回前关闭。
+
+Own one connected UDP socket. Validate each connect and announce action and transaction, using separate random transaction IDs and announce key. Each retransmission reuses its request transaction and follows 15×2^n-second backoff. Use an absolute deadline of at most 60 seconds, waits of at most 100 ms and a 64-datagram receive budget. Limit requests to 1200 bytes and replies to 2048 bytes. Accept at most 32 raw compact peer entries and derive their stride from the tracker address family. Return static error codes and close the socket before returning.
+
+元数据 announce 的下载与上传量为零、剩余量用未知占位 1、event 与入站端口为零。Tracker 会收到 infohash、peer ID、源地址及明文 URLData，可能更新远端记录。当前没有监听器、payload 传输或额外 stopped announce。端口 0 的对外兼容性、名称解析及其他 Tracker 协议仍需独立验证。
+
+The metadata announce uses zero downloaded and uploaded bytes, a remaining-length placeholder of one, and zero event and inbound port. The tracker receives the infohash, peer ID, source address and plaintext URLData, and may update remote state. The operation opens no listener, transfers no payload and sends no additional stopped announce. Port-zero interoperability, name resolution and other tracker protocols retain separate acceptance.
+
 ## 文件树、选择与占用 / File trees, selection and reservations
 
 在创建任何数据文件前验证完整 metainfo 文件映射：拒绝绝对路径、空组件、`.`／`..`、NUL、分隔符混淆、链接／特殊类型、重复、文件与目录前缀冲突，以及目标文件系统的大小写／Unicode 别名冲突。首版文件名采用有效 UTF-8，不能用 lossy 转换把不同名字合并。不可信 torrent 名不直接决定目标目录；用户／安全分配器选择一个尚不存在的新目录。
