@@ -2396,6 +2396,7 @@ name = "nexum-resolver"
 version = "0.1.0"
 dependencies = [
  "caseless",
+ "getrandom 0.3.4",
  "serde",
  "sha1",
  "sha2",
