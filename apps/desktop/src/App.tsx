@@ -3,10 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { downloadDir, join } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
-import { hasHardLineBreak, isHttpSource, isValidFileName, suggestedFileName } from "./downloadDraft";
+import { ftpCreateValidationError, hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, suggestedFileName, type DownloadProtocol, type FtpAuthenticationMode, type FtpPathMode } from "./downloadDraft";
 import { isMessageKey, resolveLocale, translate, TranslationProvider, useTranslation, type LanguagePreference, type Locale, type MessageKey, type Translate } from "./i18n";
 import { isConnectionReady, type ConnectionMode, type ManagedConnectionStatus } from "./connectionState";
-import { addDownload, invokeTaskCommand, type CreatedDownload, type TaskCommand } from "./taskCommands";
+import { addDownload, addFtpDownload, invokeTaskCommand, type CreatedDownload, type TaskCommand } from "./taskCommands";
 import { valueForContext, type ContextValue, type TaskContext } from "./taskContext";
 import { taskDisplayName } from "./taskPresentation";
 import { openProjectLink, readAboutVersion, type AboutVersion, type ProjectLink } from "./aboutContent";
@@ -345,9 +345,15 @@ export default function App() {
   const [showInspector, setShowInspector] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [sourceProtocol, setSourceProtocol] = useState<DownloadProtocol>("http");
   const [newSource, setNewSource] = useState("");
   const [newDirectory, setNewDirectory] = useState("");
   const [newFileName, setNewFileName] = useState("");
+  const [ftpPreviewAvailable, setFtpPreviewAvailable] = useState(false);
+  const [ftpAuthentication, setFtpAuthentication] = useState<FtpAuthenticationMode>("anonymous");
+  const [ftpPathMode, setFtpPathMode] = useState<FtpPathMode>("login_relative");
+  const [ftpUsername, setFtpUsername] = useState("");
+  const [ftpPassword, setFtpPassword] = useState("");
   const [fileNameEdited, setFileNameEdited] = useState(false);
   const [nameProbePending, setNameProbePending] = useState(false);
   const nameProbeVersion = useRef(0);
@@ -667,9 +673,25 @@ export default function App() {
       setAddLoading(false);
       setDestinationPicking(false);
       setNameProbePending(false);
+      setFtpPassword("");
+      setFtpUsername("");
+      setSourceProtocol("http");
       setShowAdd(false);
     }
   }, [renderedContext]);
+
+  useEffect(() => {
+    if (!showAdd || !canConnect) {
+      setFtpPreviewAvailable(false);
+      return undefined;
+    }
+    let active = true;
+    setFtpPreviewAvailable(false);
+    void invoke<boolean>("ftp_transfer_preview_available", {})
+      .then((available) => { if (active) setFtpPreviewAvailable(available === true); })
+      .catch(() => { if (active) setFtpPreviewAvailable(false); });
+    return () => { active = false; };
+  }, [showAdd, canConnect, server, credentialRevision, connectionGeneration]);
 
   useEffect(() => {
     if (settingsReady && canConnect) void refreshTasks();
@@ -679,6 +701,14 @@ export default function App() {
 
   const activeDownload = tasks.some((task) => task.state === "Downloading");
   const pollingSeconds = refreshSeconds > 0 && activeDownload ? 1 : refreshSeconds;
+  const ftpCreateError = sourceProtocol === "ftp" ? ftpCreateValidationError({
+    taskAlreadyCreated: Boolean(createdDownload),
+    previewAvailable: ftpPreviewAvailable,
+    authentication: ftpAuthentication,
+    username: ftpUsername,
+    password: ftpPassword,
+    verifiedTls: mode === "managed" || isTlsServerAddress(externalServer),
+  }) : null;
 
   useEffect(() => {
     if (!settingsReady || !canConnect || eventStreamConnected || pollingSeconds <= 0) return undefined;
@@ -744,7 +774,7 @@ export default function App() {
   }, [localServer, newDirectory, newFileName]);
 
   useEffect(() => {
-    if (!showAdd || fileNameEdited || !isHttpSource(newSource)) return undefined;
+    if (!showAdd || sourceProtocol !== "http" || fileNameEdited || !isHttpSource(newSource)) return undefined;
     const version = nameProbeVersion.current;
     let active = true;
     const timer = window.setTimeout(() => {
@@ -760,15 +790,27 @@ export default function App() {
         });
     }, 350);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [showAdd, newSource, fileNameEdited]);
+  }, [showAdd, sourceProtocol, newSource, fileNameEdited]);
 
   const changeSource = (source: string) => {
     nameProbeVersion.current += 1;
     setNewSource(source);
     if (!fileNameEdited) {
-      setNewFileName(suggestedFileName(source));
-      setNameProbePending(isHttpSource(source));
+      setNewFileName(suggestedFileName(source, sourceProtocol));
+      setNameProbePending(sourceProtocol === "http" && isHttpSource(source));
     }
+  };
+
+  const changeSourceProtocol = (protocol: DownloadProtocol) => {
+    if (protocol === "ftp" && !ftpPreviewAvailable) return;
+    nameProbeVersion.current += 1;
+    setSourceProtocol(protocol);
+    setFtpUsername("");
+    setFtpPassword("");
+    setFtpAuthentication("anonymous");
+    setNameProbePending(false);
+    setAddError("");
+    if (!fileNameEdited) setNewFileName(suggestedFileName(newSource, protocol));
   };
 
   const openAdd = (trigger?: HTMLElement) => {
@@ -780,12 +822,18 @@ export default function App() {
     const active = document.activeElement;
     addReturnFocus.current = trigger ?? (active instanceof HTMLElement && active.tabIndex >= 0 ? active : addButtonRef.current ?? downloadsNavRef.current);
     setAddError("");
+    setSourceProtocol("http");
     setNewSource("");
     setNewDirectory(localServer ? downloadDirectory ?? "" : "");
     setNewFileName("");
     setFileNameEdited(false);
     setNameProbePending(false);
     setFinalPath("");
+    setFtpPreviewAvailable(false);
+    setFtpAuthentication("anonymous");
+    setFtpPathMode("login_relative");
+    setFtpUsername("");
+    setFtpPassword("");
     setShowAdd(true);
   };
 
@@ -793,6 +841,9 @@ export default function App() {
     if (!addAttempt.current?.inFlight && !addLoading && !destinationPicking) {
       addAttempt.current = null;
       setCreatedDownload(null);
+      setFtpPassword("");
+      setFtpUsername("");
+      setSourceProtocol("http");
       nameProbeVersion.current += 1;
       setNameProbePending(false);
       setShowAdd(false);
@@ -1018,12 +1069,13 @@ export default function App() {
     const attempt = addAttempt.current;
     if (!attempt || attempt.inFlight || attempt.context !== snapshotContext.current || nameProbePending || !canConnect) return;
     const isCurrent = () => addAttempt.current === attempt && snapshotContext.current === attempt.context;
+    const ftp = sourceProtocol === "ftp";
     if (hasHardLineBreak(newSource)) {
       setAddError(t("Enter one URL without line breaks."));
       return;
     }
-    if (!isHttpSource(newSource)) {
-      setAddError(t("Enter an HTTP or HTTPS URL."));
+    if (ftp ? !isFtpSource(newSource) : !isHttpSource(newSource)) {
+      setAddError(t(ftp ? "Enter a valid credential-free FTP URL." : "Enter an HTTP or HTTPS URL."));
       return;
     }
     if (!isValidFileName(newFileName)) {
@@ -1038,11 +1090,40 @@ export default function App() {
       setAddError(t("Enter an absolute folder path on the Server host."));
       return;
     }
+    const ftpValidationError = ftp ? ftpCreateValidationError({
+      taskAlreadyCreated: attempt.created !== null,
+      previewAvailable: ftpPreviewAvailable,
+      authentication: ftpAuthentication,
+      username: ftpUsername,
+      password: ftpPassword,
+      verifiedTls: mode === "managed" || isTlsServerAddress(externalServer),
+    }) : null;
+    if (ftpValidationError) {
+      setAddError(t(ftpValidationError));
+      return;
+    }
     attempt.inFlight = true;
     setAddLoading(true);
     setAddError("");
     try {
-      const result = await addDownload(invoke, newSource.trim(), newFileName, newDirectory.trim(), {
+      const result = ftp
+        ? await addFtpDownload(invoke, {
+          sourceUrl: newSource.trim(),
+          filename: newFileName,
+          directory: newDirectory.trim(),
+          pathMode: ftpPathMode,
+          ...(ftpAuthentication === "password" ? { username: ftpUsername, password: ftpPassword } : {}),
+        }, {
+          created: attempt.created,
+          isCurrent,
+          onCreated: (created) => {
+            attempt.created = created;
+            setCreatedDownload(created);
+            setFtpPassword("");
+            setFtpUsername("");
+          },
+        })
+        : await addDownload(invoke, newSource.trim(), newFileName, newDirectory.trim(), {
         created: attempt.created,
         isCurrent,
         onCreated: (created) => { attempt.created = created; setCreatedDownload(created); },
@@ -1061,7 +1142,11 @@ export default function App() {
       pushNotification(localMessage("{name} added and queued", { name: result.destination ? taskDisplayName({ destination: result.destination, source: newSource }) ?? newFileName : newFileName }), "success", result.id);
       await refreshTasks();
     } catch (caught) {
-      if (isCurrent()) setAddError(errorMessage(caught, t));
+      if (isCurrent()) {
+        setAddError(errorMessage(caught, t));
+        setFtpPassword("");
+        setFtpUsername("");
+      }
     } finally {
       attempt.inFlight = false;
       if (addAttempt.current === attempt || addAttempt.current === null) setAddLoading(false);
@@ -1185,9 +1270,34 @@ export default function App() {
             <div className="modal-header"><div><span className="eyebrow">{t("New task")}</span><h2 id="add-download-title">{t("Add Download")}</h2></div><button className="close-button" onClick={closeAdd} disabled={addLoading || destinationPicking} aria-label={t("Close Add Download")}>×</button></div>
             {mode === "managed" && !canConnect && <ManagedServerStatus status={connectionStatus} busy={retryingServer} onRetry={() => void retryManagedServer()} />}
             <form onSubmit={createAndQueue}>
+              <div className="add-protocol-control" role="group" aria-label={t("Source protocol")}>
+                <button type="button" className={sourceProtocol === "http" ? "selected" : ""} aria-pressed={sourceProtocol === "http"} disabled={addLoading || Boolean(createdDownload)} onClick={() => changeSourceProtocol("http")}>{t("HTTP/HTTPS")}</button>
+                <button type="button" className={sourceProtocol === "ftp" ? "selected" : ""} aria-pressed={sourceProtocol === "ftp"} disabled={addLoading || Boolean(createdDownload) || !ftpPreviewAvailable} title={!ftpPreviewAvailable ? t("FTP preview is unavailable on this Server.") : undefined} onClick={() => changeSourceProtocol("ftp")}>{t("FTP")}</button>
+              </div>
+              {sourceProtocol === "ftp" && <p className="add-field-help" role="status">{t("FTP preview")}</p>}
               <label htmlFor="add-source">{t("Source URL")}</label>
-              <textarea id="add-source" ref={addSourceRef} className="source-url-input" value={newSource} onChange={(event) => changeSource(event.target.value)} placeholder="https://example.com/file.zip" rows={3} wrap="soft" aria-describedby="add-source-help" disabled={addLoading || Boolean(createdDownload)} required />
-              <p id="add-source-help" className="add-field-help">{t("Long URLs wrap automatically. Enter one URL per download.")}</p>
+              <textarea id="add-source" ref={addSourceRef} className="source-url-input" value={newSource} onChange={(event) => changeSource(event.target.value)} placeholder={sourceProtocol === "ftp" ? "ftp://example.com/pub/file.zip" : "https://example.com/file.zip"} rows={3} wrap="soft" aria-describedby="add-source-help" disabled={addLoading || Boolean(createdDownload)} required />
+              <p id="add-source-help" className="add-field-help">{t(sourceProtocol === "ftp" ? "Enter one FTP URL without userinfo, query or fragment." : "Long URLs wrap automatically. Enter one URL per download.")}</p>
+              {sourceProtocol === "ftp" && <>
+                <label htmlFor="ftp-path-mode">{t("FTP path mode")}</label>
+                <select id="ftp-path-mode" value={ftpPathMode} onChange={(event) => setFtpPathMode(event.target.value as FtpPathMode)} disabled={addLoading || Boolean(createdDownload)}>
+                  <option value="login_relative">{t("Relative to FTP login directory")}</option>
+                  <option value="absolute">{t("Absolute from FTP server root")}</option>
+                </select>
+                <label htmlFor="ftp-authentication">{t("FTP authentication")}</label>
+                <select id="ftp-authentication" value={ftpAuthentication} onChange={(event) => { setFtpAuthentication(event.target.value as FtpAuthenticationMode); setFtpUsername(""); setFtpPassword(""); }} disabled={addLoading || Boolean(createdDownload)}>
+                  <option value="anonymous">{t("Anonymous")}</option>
+                  <option value="password">{t("Username and password")}</option>
+                </select>
+                {ftpAuthentication === "password" && <>
+                  <label htmlFor="ftp-username">{t("FTP username")}</label>
+                  <input id="ftp-username" value={ftpUsername} onChange={(event) => setFtpUsername(event.target.value)} autoComplete="username" autoCapitalize="off" spellCheck={false} disabled={addLoading || Boolean(createdDownload)} required />
+                  <label htmlFor="ftp-password">{t("FTP password")}</label>
+                  <input id="ftp-password" type="password" value={ftpPassword} onChange={(event) => setFtpPassword(event.target.value)} autoComplete="new-password" autoCapitalize="off" spellCheck={false} disabled={addLoading || Boolean(createdDownload)} required />
+                  <p className="credential-guidance" role="note">{t("When this download runs, Nexum Server sends the username and password to the FTP origin unencrypted.")}</p>
+                  {mode !== "managed" && !isTlsServerAddress(externalServer) && <p className="form-error" role="alert">{t("FTP passwords require a verified TLS Server connection.")}</p>}
+                </>}
+              </>}
               <label htmlFor="add-file-name">{t("File name")}</label>
               <input id="add-file-name" value={newFileName} onChange={(event) => { nameProbeVersion.current += 1; setNewFileName(event.target.value); setFileNameEdited(true); setNameProbePending(false); }} aria-describedby="add-name-help" aria-invalid={newFileName.length > 0 && !isValidFileName(newFileName)} placeholder={t("Enter a file name")} disabled={addLoading || Boolean(createdDownload)} required />
               <p id="add-name-help" className="add-field-help" aria-live="polite">{t(nameProbePending ? "Checking file name from the response… You can edit it now." : "Suggested from the URL or response; you can edit it before adding the download.")}</p>
@@ -1202,7 +1312,7 @@ export default function App() {
               <p id="add-final-path" className="add-final-path">{t("Destination")}: <output>{destinationPreview || t(localServer ? "Choose a folder and file name" : "Enter a Server folder and file name")}</output></p>
               {addError && <p className="form-error" role="alert">{addError}</p>}
               {createdDownload && <p className="add-field-help">{t("This download is already created. Retry queueing, or close this window and queue it from Downloads.")}</p>}
-              <div className="modal-actions"><button type="button" className="button" onClick={closeAdd} disabled={addLoading || destinationPicking}>{t("Cancel")}</button><button type="submit" className="button primary" disabled={!canConnect || addLoading || destinationPicking || nameProbePending || !newSource.trim() || !newDirectory || !newFileName}>{addLoading ? t(createdDownload ? "Queueing…" : "Adding…") : createdDownload ? t("Retry queueing") : nameProbePending ? t("Checking name…") : t("Add and Queue")}</button></div>
+              <div className="modal-actions"><button type="button" className="button" onClick={closeAdd} disabled={addLoading || destinationPicking}>{t("Cancel")}</button><button type="submit" className="button primary" disabled={!canConnect || addLoading || destinationPicking || ftpCreateError !== null || nameProbePending || !newSource.trim() || !newDirectory || !newFileName}>{addLoading ? t(createdDownload ? "Queueing…" : "Adding…") : createdDownload ? t("Retry queueing") : nameProbePending ? t("Checking name…") : t("Add and Queue")}</button></div>
             </form>
           </section>
         </div>

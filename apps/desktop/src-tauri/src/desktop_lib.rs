@@ -12,7 +12,7 @@ pub mod process_launch;
 pub use credential_store::{clear_credential, credential_status, save_credential};
 
 use deadline_socket::DeadlineSocket;
-use nexum_protocol::{Credential, RpcRequest};
+use nexum_protocol::{Credential, RpcRequest, transfer::CreateTransferRequest};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,14 @@ impl RpcRoute {
                     token: token.clone(),
                 }))
             }
+        }
+    }
+
+    pub fn verified_tls(&self) -> bool {
+        match &self.authentication {
+            RouteAuthentication::ManagedTls { .. } => true,
+            RouteAuthentication::External => self.server.starts_with("tls://"),
+            RouteAuthentication::Managed(_) => false,
         }
     }
 
@@ -970,6 +978,68 @@ pub fn task_create(
     call_rpc(server, "task.create", Some(params), timeout_ms).into_result()
 }
 
+pub fn ftp_transfer_preview_available(route: &RpcRoute) -> Result<bool, String> {
+    let capabilities = route.call("server.capabilities", None, 5000)?;
+    Ok(
+        capabilities["ftp"]["transfer_preview"].as_bool() == Some(true)
+            || capabilities["ftp"]["transfer"].as_bool() == Some(true),
+    )
+}
+
+pub fn validate_ftp_authentication(
+    route: &RpcRoute,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), String> {
+    match (username, password) {
+        (None, None) => Ok(()),
+        (Some(_), Some(_)) if route.verified_tls() => Ok(()),
+        (Some(_), Some(_)) => Err("FTP password submission requires verified TLS.".to_owned()),
+        _ => Err("FTP username and password must be supplied together.".to_owned()),
+    }
+}
+
+pub struct FtpCreateInput<'a> {
+    pub id: &'a str,
+    pub destination: &'a str,
+    pub source_url: &'a str,
+    pub path_mode: &'a str,
+    pub username: Option<&'a str>,
+    pub password: Option<&'a str>,
+}
+
+pub fn task_create_ftp(
+    route: &RpcRoute,
+    input: FtpCreateInput<'_>,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    validate_ftp_authentication(route, input.username, input.password)?;
+    let authentication = match (input.username, input.password) {
+        (None, None) => serde_json::json!({"kind":"anonymous"}),
+        (Some(username), Some(password)) => {
+            serde_json::json!({"kind":"password","username":username,"password":password})
+        }
+        _ => unreachable!("FTP authentication was validated before serialization"),
+    };
+    let params = serde_json::json!({
+        "version": 1,
+        "id": input.id,
+        "destination": input.destination,
+        "source": {
+            "kind": "ftp",
+            "source_url": input.source_url,
+            "security": "plain",
+            "path_mode": input.path_mode,
+            "authentication": authentication,
+        }
+    });
+    let params = CreateTransferRequest::normalize_client(&params).map_err(|error| error.message)?;
+    if !ftp_transfer_preview_available(route)? {
+        return Err("FTP transfer preview is not enabled on this Server.".to_owned());
+    }
+    route.call("task.create_transfer", Some(params), timeout_ms)
+}
+
 /// Call task.queue to queue a task.
 pub fn task_queue(server: &str, task_id: &str, timeout_ms: u64) -> Result<bool, String> {
     let params = serde_json::json!({"id": task_id});
@@ -1072,6 +1142,61 @@ mod tests {
         }
     }
 
+    struct TestTlsSequence {
+        address: String,
+        certificate: CertificateDer<'static>,
+        requests: JoinHandle<Vec<Value>>,
+    }
+
+    impl TestTlsSequence {
+        fn start(certificate_name: &str, responses: Vec<Value>) -> Self {
+            let generated = generate_simple_self_signed(vec![certificate_name.to_owned()]).unwrap();
+            let certificate = generated.cert.der().clone();
+            let key =
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+            let config = StdArc::new(
+                ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![certificate.clone()], key)
+                    .unwrap(),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!(
+                "tls://{certificate_name}:{}",
+                listener.local_addr().unwrap().port()
+            );
+            let requests = thread::spawn(move || {
+                let mut requests = Vec::new();
+                for response in responses {
+                    let (socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let connection = ServerConnection::new(StdArc::clone(&config)).unwrap();
+                    let mut reader = BufReader::new(StreamOwned::new(connection, socket));
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    requests.push(serde_json::from_str(&line).unwrap());
+                    writeln!(reader.get_mut(), "{response}").unwrap();
+                    reader.get_mut().flush().unwrap();
+                }
+                requests
+            });
+            Self {
+                address,
+                certificate,
+                requests,
+            }
+        }
+
+        fn finish(self) -> Vec<Value> {
+            self.requests.join().unwrap()
+        }
+    }
+
     fn client_config_with_root(
         certificate: Option<CertificateDer<'static>>,
     ) -> StdArc<ClientConfig> {
@@ -1120,6 +1245,116 @@ mod tests {
         // We can't actually test with a real server without one running,
         // but this test verifies the function signature is correct.
         let _ = call_rpc("127.0.0.1:1", "server.version", None, 1000);
+    }
+
+    #[test]
+    fn ftp_preview_capability_requires_an_explicit_server_boolean() {
+        let preview = TestTlsServer::start(
+            "127.0.0.1",
+            Some(serde_json::json!({
+                "jsonrpc":"2.0", "id":1,
+                "result":{"ftp":{"transfer":false,"transfer_preview":true}}
+            })),
+        );
+        let route = RpcRoute::managed_tls(
+            preview.address.replace("tls://localhost:", "127.0.0.1:"),
+            "a".repeat(64),
+            preview.certificate.as_ref().to_vec(),
+        )
+        .unwrap();
+        assert!(ftp_transfer_preview_available(&route).unwrap());
+        assert_eq!(preview.finish().unwrap()["method"], "server.capabilities");
+
+        let unavailable = TestTlsServer::start(
+            "127.0.0.1",
+            Some(serde_json::json!({
+                "jsonrpc":"2.0", "id":1,
+                "result":{"ftp":{"transfer":false}}
+            })),
+        );
+        let route = RpcRoute::managed_tls(
+            unavailable
+                .address
+                .replace("tls://localhost:", "127.0.0.1:"),
+            "b".repeat(64),
+            unavailable.certificate.as_ref().to_vec(),
+        )
+        .unwrap();
+        assert!(!ftp_transfer_preview_available(&route).unwrap());
+        unavailable.finish().unwrap();
+    }
+
+    #[test]
+    fn ftp_password_preflight_rejects_plaintext_before_any_rpc() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let route = RpcRoute::external(listener.local_addr().unwrap().to_string());
+        let result = validate_ftp_authentication(&route, Some("user"), Some("password"));
+        assert!(result.unwrap_err().contains("verified TLS"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(validate_ftp_authentication(&route, None, None).is_ok());
+        assert!(validate_ftp_authentication(&route, Some("user"), None).is_err());
+    }
+
+    #[test]
+    fn password_ftp_uses_verified_tls_and_a_separate_versioned_authentication_object() {
+        let fixture = TestTlsSequence::start(
+            "127.0.0.1",
+            vec![
+                serde_json::json!({
+                    "jsonrpc":"2.0", "id":1,
+                    "result":{"ftp":{"transfer":false,"transfer_preview":true}}
+                }),
+                serde_json::json!({
+                    "jsonrpc":"2.0", "id":2,
+                    "result":{"state":"Created","id":"task-1"}
+                }),
+            ],
+        );
+        let route = RpcRoute::managed_tls(
+            fixture.address.strip_prefix("tls://").unwrap().to_owned(),
+            "c".repeat(64),
+            fixture.certificate.as_ref().to_vec(),
+        )
+        .unwrap();
+        let task = task_create_ftp(
+            &route,
+            FtpCreateInput {
+                id: "task-1",
+                destination: "/downloads/file.zip",
+                source_url: "ftp://example.com/pub/file.zip",
+                path_mode: "login_relative",
+                username: Some("user"),
+                password: Some("password"),
+            },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(task["id"], "task-1");
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "server.capabilities");
+        assert_eq!(requests[1]["method"], "task.create_transfer");
+        assert_eq!(requests[1]["params"]["version"], 1);
+        assert_eq!(requests[1]["params"]["destination"], "/downloads/file.zip");
+        assert_eq!(requests[1]["params"]["source"]["kind"], "ftp");
+        assert_eq!(
+            requests[1]["params"]["source"]["path_mode"],
+            "login_relative"
+        );
+        assert_eq!(
+            requests[1]["params"]["source"]["source_url"],
+            "ftp://example.com/pub/file.zip"
+        );
+        assert_eq!(
+            requests[1]["params"]["source"]["authentication"],
+            serde_json::json!({
+                "kind":"password", "username":"user", "password":"password"
+            })
+        );
     }
 
     #[test]

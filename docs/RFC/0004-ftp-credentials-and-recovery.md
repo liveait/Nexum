@@ -1,5 +1,4 @@
 # RFC 0004：FTP 凭据、传输与恢复 / FTP credentials, transfer and recovery
-
 - 状态：提案；固定依赖与协议实现仍须分别验证。日期：2026-11-07；基线：`503a3e79d89b8937b1373fc668209ec9fca43bef`（PR #84）。
   Status: proposed; pinned dependencies and protocol implementation require separate verification. Date: 2026-11-07; baseline: `503a3e79d89b8937b1373fc668209ec9fca43bef` (PR #84).
 
@@ -487,3 +486,17 @@ Direct tests cover locator version/size limits, proof/locator mismatch, restart 
 对于已写入完成凭证、尚未写入首份发布意图的任务，Server 在 Ready 前仅通过有界元数据核对完成凭证、旧前缀、staging locator 与当前来源。它在 Ready 后使用持有的父目录和原 staging 文件，在源站离线时完成校验与发布。首份意图保存前确认目标名空闲；原文件或定位证据缺失时保留文件并显示诊断。旧版本仅有凭证且没有 locator 的任务保留文件身份保护。每个新领取的网络 owner 最多消耗一次额外连接；普通失败会结束本次尝试。
 
 When a completion proof survives a crash before the first publication intent, Server compares the bounded completion, prefix, staging locator and current origin before Ready. After Ready it opens the original staging object under the held parent and verifies and publishes it offline. Check that the destination name is free before saving the first intent. Missing evidence or a missing original object retains the files and produces a task diagnostic. Legacy proof-only records retain physical-file protection. Each newly claimed network owner has one additional connection attempt at most. Ordinary failure ends that attempt.
+
+## Desktop FTP preview / Desktop FTP 预览
+
+Desktop Add Sheet 允许选择 HTTP/HTTPS 或 FTP。FTP 仅在 `server.capabilities.ftp.transfer_preview` 或经完整验收的 `ftp.transfer` 明确为 true 时提交类型化 v1 `task.create_transfer`。macOS Desktop 启动的托管 Server 默认启用 FTP preview capability；外部 Server 必须自行显式开启 preview，或报告正式 transfer capability。`ftp.transfer` 在本预览切片仍为 false。能力缺失、查询失败或旧 Server 均按 FTP 不可用处理，不回退到 `task.create`。
+
+The Desktop Add Sheet offers HTTP/HTTPS or FTP. Submit typed `task.create_transfer` v1 only when `server.capabilities.ftp.transfer_preview` or fully accepted `ftp.transfer` is explicitly true. The macOS Desktop-managed Server enables the preview capability by default. External Servers must explicitly enable preview or advertise the accepted transfer capability. `ftp.transfer` remains false in this preview slice. Missing capability, query failure, or an older Server disables FTP and never falls back to `task.create`.
+
+FTP username and password use separate form fields and the versioned authentication object; never embed userinfo in the source URL. Anonymous mode sends no credentials. Require the Desktop-owned pinned TLS route for managed Server and a verified `tls://` route for an external Server before sending password fields. Display the plaintext FTP-origin warning before submission. Keep credentials only in component memory through the request and clear them on success, failure, closing the sheet or switching connection context. Never store them in settings, task state, errors, logs or notifications.
+
+FTP username/password are separate form fields and use the versioned authentication object; never embed userinfo in the source URL. Anonymous mode sends no credentials. Require the Desktop-managed pinned TLS route or a verified external `tls://` route before sending passwords. Show the plaintext FTP-origin warning before submission. Keep credentials only in component memory through the request, and clear them on success, failure, sheet close or connection-context change. Never store them in settings, task state, errors, logs or notifications.
+
+Reuse the existing local folder picker, external Server absolute-path field, filename allocation and created-ID queue-retry behavior. Persist the returned task ID before queueing so a failed queue retries only `task.queue`. Changing protocol or closing the sheet invalidates pending form state. FTP filename suggestions come from the typed URL path only and are never fetched from the unauthenticated/plain FTP origin before a task exists. HTTP/HTTPS creation and queue retry remain unchanged.
+
+Reuse the local folder picker, external Server absolute-path field, filename allocation and created-ID queue retry. Save the returned task ID before queueing so a failed queue retries only `task.queue`. Protocol changes and sheet closure invalidate pending form state. Suggest FTP filenames from the typed URL path without contacting the unauthenticated/plain FTP origin before task creation. Preserve existing HTTP/HTTPS behavior.
