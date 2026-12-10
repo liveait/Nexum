@@ -10,9 +10,9 @@
 
 ## 当前状态 / Current Status
 
-首发范围于 2026-11-06 按维护者要求更新，正式 macOS 候选必须同时通过 HTTP(S)、FTP、BT 种子和 Magnet 的真实 CLI／原生 Desktop 下载、控制、完整性及重启恢复验收，并完成 M0／M1／M3 的原生与分发门槛。FTP／BT 尚未实现，当前正式下载继续关闭。FTPS 模式、BT 版本与做种等变体须在协议 RFC 中明确范围。下文带日期和源码身份的 HTTP 证据保留其原验收范围。当前依赖顺序见[开发计划](DEVELOPMENT_PLAN.md#2-delivery-milestones)。
+首发范围于 2026-11-06 按维护者要求更新，正式 macOS 候选必须同时通过 HTTP(S)、FTP、BT 种子和 Magnet 的真实 CLI／原生 Desktop 下载、控制、完整性及重启恢复验收，并完成 M0／M1／M3 的原生与分发门槛。macOS FTP 预览已接通 Server／CLI 与 Desktop，BT 仍处于元数据检查阶段。当前正式下载继续关闭。FTPS 模式、BT 版本与做种等变体须在协议 RFC 中明确范围。下文带日期和源码身份的 HTTP 证据保留其原验收范围。当前依赖顺序见[开发计划](DEVELOPMENT_PLAN.md#2-delivery-milestones)。
 
-The maintainer's first-release scope was updated on 2026-11-06. The official macOS candidate must pass real CLI/native Desktop download, control, integrity and restart-recovery acceptance for HTTP(S), FTP, torrent files and Magnet, together with the native and distribution gates in M0/M1/M3. FTP/BT remain unimplemented and official downloads remain closed. Protocol RFCs must define FTPS modes, BT versions and seeding variants. Dated source-bound HTTP evidence below retains its original scope. See the [Development Plan](DEVELOPMENT_PLAN.md#2-delivery-milestones) for the dependency order.
+The maintainer's first-release scope was updated on 2026-11-06. The official macOS candidate must pass real CLI/native Desktop download, control, integrity and restart-recovery acceptance for HTTP(S), FTP, torrent files and Magnet, together with the native and distribution gates in M0/M1/M3. The macOS FTP preview is wired through Server/CLI and Desktop, while BT currently supports metadata inspection. Official downloads remain closed. Protocol RFCs must define FTPS modes, BT versions and seeding variants. Dated source-bound HTTP evidence below retains its original scope. See the [Development Plan](DEVELOPMENT_PLAN.md#2-delivery-milestones) for the dependency order.
 
 仓库目前没有自动发布工作流，当前检出也没有版本标签。`.github/workflows/ci.yml` 在推送和 Pull Request 上执行 Rust 格式、检查、测试和 Clippy。新增的 macOS job 安装 pnpm 11.25.0 和 Node.js 22，使用冻结锁文件安装 Desktop 依赖，构建前端及 macOS `.app`，并检查语言声明、包内 Server 的哈希／版本／架构及嵌套签名，以及本机临时签名的 App 签名。CI 仍不构建 Browser 扩展，不进行分发签名或公证，也不会发布 GitHub Release。各包与应用清单目前声明 `0.1.0`，而变更日志仍将该版本标为 TBD。
 
@@ -25,6 +25,16 @@ There is no automated release workflow or version tag in this checkout. `.github
 验收基线说明（2026-10-14）：`3768c3a` 的 CI 实际排除了 Server unit/persistence，之后的流程文档提交未修复这些代码。下文有明确日期／产物身份的测试和原生记录是历史证据；范围验证、文件保护、最终进度和完成恢复当前需用修复后的最终 SHA 复验，并检查实际合并提交的 `main` push CI，才可发布。
 
 Acceptance baseline (2026-10-14): CI at `3768c3a` excluded Server unit/persistence tests, and the subsequent workflow-documentation commit did not fix that code. Dated test/native records below identify historical artifacts. Revalidate range checks, file protection, final progress, and completion recovery at the final fixed SHA, then check main push CI on the actual merged commit before publishing.
+
+### FTP 预览真实 Keychain 后端验收 / FTP preview with real Keychain in backend acceptance
+
+macOS arm64 在源码 `903754c004cb65ebf679f68160a749e22d3ffc70` 上使用 `cargo build --locked --release -p nexum-server -p nexum-cli` 构建测试产物。在私有目录中，独立 Server 使用验证证书链的 TLS，托管 v2 使用就绪帧中的证书并核对精确 DER。每种模式通过 8 项：拒绝不受信证书、真实 Keychain 认证及暂停后强退重启恢复、匿名下载、源站拒绝密码、Keychain 项缺失、下载期间取消、原目标文件保护以及 SQLite／Server 日志／CLI 输出凭据哨兵检查。完成文件的 SHA-256、整文件进度和 SQLite 状态一致，任务移除后检查对应 Keychain 项已删除。
+
+On macOS arm64, build the binaries from `903754c004cb65ebf679f68160a749e22d3ffc70` with `cargo build --locked --release -p nexum-server -p nexum-cli`. In private directories, verify the standalone TLS certificate chain and check the managed v2 connection against the exact DER from Ready. Eight scenarios passed per mode: untrusted certificate refusal, real Keychain authentication and restart after killing a paused transfer, anonymous transfer, origin password rejection, missing Keychain item, active cancellation, existing destination preservation, and credential sentinel checks across SQLite, Server logs and CLI output. Check completed-file SHA-256, whole-file progress and SQLite completion, then confirm removal of the exact Keychain item.
+
+本次后端证据仍需补原生 Desktop 密码流程、预检期间暂停、离线完成及事件流脱敏的同候选结果。正式能力 `ftp.transfer` 保持 false。
+
+Native Desktop password entry, preflight pause, offline completion and event-stream redaction still require evidence on the same candidate. The production `ftp.transfer` capability remains false.
 
 <a id="manual-release-checklist"></a>
 <a id="手动发布检查表"></a>
