@@ -36,9 +36,13 @@ On macOS arm64, build the binaries from `903754c004cb65ebf679f68160a749e22d3ffc7
 
 Supplemental checks used the same release binaries, verified by SHA-256. The standalone TLS and managed TLS v2 subscribers scanned 19 and 18 notifications, respectively. Both observed completion of an authenticated download and failure after an incorrect password. No notification contained the synthetic username, correct password, incorrect password or Bearer token. In each mode, a real authenticated download produced a prepared publication. Private SQLite triggers held terminal writes while the Server was killed. The FTP origin was shut down and the triggers dropped before restart. The CLI and SQLite then confirmed Completed and whole-file progress, the publication record reached completed, and the destination kept its file identity and SHA-256. The origin received one RETR in total, and task removal deleted the exact Keychain item.
 
-原生 Desktop 密码流程、预检期间暂停及其余故障路径仍待验收。正式能力 `ftp.transfer` 保持 `false`。
+同一候选的两种模式均在源站发送初始 `120` 且保留最终 `220` 问候期间完成暂停。CLI 与 SQLite 均确认 `Paused` 和 0 字节，源站观察到预检连接关闭且目标文件尚未发布。恢复后两种模式均经一次 `RETR` 发布 8 MiB，CLI 与 SQLite 的完成进度和文件 SHA-256 匹配，移除任务后精确 Keychain 项已删除。
 
-Native Desktop password entry, preflight pause and remaining failure paths still require acceptance. The production `ftp.transfer` capability remains `false`.
+Both modes of the same candidate paused after the origin sent its initial `120` reply and withheld the final `220` greeting. The CLI and SQLite confirmed `Paused` and zero bytes, the origin observed the preflight connection close, and no destination file was published. After resume, each mode published 8 MiB in one `RETR`. The final CLI and SQLite progress and file SHA-256 matched, and removing the task deleted the exact Keychain item.
+
+原生 Desktop 密码流程和控制仍待验收。正式能力 `ftp.transfer` 保持 `false`。
+
+Native Desktop password entry and controls still require acceptance. The production `ftp.transfer` capability remains `false`.
 
 <a id="manual-release-checklist"></a>
 <a id="手动发布检查表"></a>
