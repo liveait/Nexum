@@ -32,9 +32,13 @@ macOS arm64 在源码 `903754c004cb65ebf679f68160a749e22d3ffc70` 上使用 `carg
 
 On macOS arm64, build the binaries from `903754c004cb65ebf679f68160a749e22d3ffc70` with `cargo build --locked --release -p nexum-server -p nexum-cli`. In private directories, verify the standalone TLS certificate chain and check the managed v2 connection against the exact DER from Ready. Eight scenarios passed per mode: untrusted certificate refusal, real Keychain authentication and restart after killing a paused transfer, anonymous transfer, origin password rejection, missing Keychain item, active cancellation, existing destination preservation, and credential sentinel checks across SQLite, Server logs and CLI output. Check completed-file SHA-256, whole-file progress and SQLite completion, then confirm removal of the exact Keychain item.
 
-本次后端证据仍需补原生 Desktop 密码流程、预检期间暂停、离线完成及事件流脱敏的同候选结果。正式能力 `ftp.transfer` 保持 false。
+补测使用 SHA-256 一致的同一批 release 二进制。独立 TLS 和托管 TLS v2 分别扫描了 19 和 18 条事件通知，均观察到认证下载完成和错误密码导致的失败；通知中未出现合成用户名、正确密码、错误密码或 Bearer token。两种模式均通过真实认证下载生成待完成的发布记录，用私有 SQLite 触发器暂阻终态写入，再强制终止 Server、关闭 FTP 源站并移除触发器。重启后 CLI 与 SQLite 均确认 Completed 和整文件进度，发布记录转为 completed，目标文件身份与 SHA-256 一致；源站总计一次 RETR，移除任务后确认精确 Keychain 项已删除。
 
-Native Desktop password entry, preflight pause, offline completion and event-stream redaction still require evidence on the same candidate. The production `ftp.transfer` capability remains false.
+Supplemental checks used the same release binaries, verified by SHA-256. The standalone TLS and managed TLS v2 subscribers scanned 19 and 18 notifications, respectively. Both observed completion of an authenticated download and failure after an incorrect password. No notification contained the synthetic username, correct password, incorrect password or Bearer token. In each mode, a real authenticated download produced a prepared publication. Private SQLite triggers held terminal writes while the Server was killed. The FTP origin was shut down and the triggers dropped before restart. The CLI and SQLite then confirmed Completed and whole-file progress, the publication record reached completed, and the destination kept its file identity and SHA-256. The origin received one RETR in total, and task removal deleted the exact Keychain item.
+
+原生 Desktop 密码流程、预检期间暂停及其余故障路径仍待验收。正式能力 `ftp.transfer` 保持 `false`。
+
+Native Desktop password entry, preflight pause and remaining failure paths still require acceptance. The production `ftp.transfer` capability remains `false`.
 
 <a id="manual-release-checklist"></a>
 <a id="手动发布检查表"></a>
