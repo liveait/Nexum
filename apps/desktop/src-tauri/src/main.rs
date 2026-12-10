@@ -441,6 +441,101 @@ fn task_create(
     route.call("task.create", Some(json!({"id":download_target::random_task_id()?,"source":source,"destination":destination})), 30000)
 }
 
+#[tauri::command]
+fn ftp_transfer_preview_available(
+    state: tauri::State<'_, Arc<DesktopRuntime>>,
+) -> Result<bool, String> {
+    desktop_lib::ftp_transfer_preview_available(&state.route()?)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the existing flat Tauri command payload.
+fn task_create_ftp(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<DesktopRuntime>>,
+    source_url: String,
+    filename: String,
+    directory: String,
+    path_mode: String,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<Value, String> {
+    download_target::validate_filename(&filename)?;
+    let _creation = state
+        .creation
+        .lock()
+        .expect("download creation mutex poisoned");
+    let settings = state.settings();
+    let route = state.route()?;
+    desktop_lib::validate_ftp_authentication(&route, username.as_deref(), password.as_deref())?;
+    let local = settings.mode == ServerMode::Managed || is_local_server(&settings.server);
+    let directory = if directory.trim().is_empty() && local {
+        settings
+            .download_directory
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(|| {
+                app.path().download_dir().map_err(|error| {
+                    format!("could not resolve Downloads; choose a folder: {error}")
+                })
+            })?
+    } else {
+        PathBuf::from(directory)
+    };
+    let directory = if local {
+        download_target::local_directory(&directory)?
+    } else {
+        directory
+    };
+    if settings.mode == ServerMode::Managed {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?
+            .join("server");
+        if data_dir
+            .canonicalize()
+            .is_ok_and(|data_dir| directory.starts_with(data_dir))
+        {
+            return Err(
+                "choose a download folder outside the local service data directory".to_owned(),
+            );
+        }
+    }
+    let tasks = route.call("task.list", None, 5000)?;
+    let tasks = tasks
+        .as_array()
+        .ok_or_else(|| "server returned an invalid task list".to_owned())?;
+    let destination = if local {
+        download_target::allocate(&directory, &filename, tasks, true)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "download destination must be valid UTF-8".to_owned())?
+    } else {
+        download_target::allocate_remote(
+            directory
+                .to_str()
+                .ok_or_else(|| "download destination must be valid UTF-8".to_owned())?,
+            &filename,
+            tasks,
+        )?
+    };
+    let id = download_target::random_task_id()?;
+    desktop_lib::task_create_ftp(
+        &route,
+        desktop_lib::FtpCreateInput {
+            id: &id,
+            destination: &destination,
+            source_url: &source_url,
+            path_mode: &path_mode,
+            username: username.as_deref(),
+            password: password.as_deref(),
+        },
+        30000,
+    )?;
+    Ok(json!({"id":id,"destination":destination}))
+}
+
 fn task_action(state: &DesktopRuntime, method: &str, task_id: String) -> Result<bool, String> {
     state
         .route()?
@@ -594,6 +689,8 @@ fn main() {
             task_list,
             task_get,
             task_create,
+            ftp_transfer_preview_available,
+            task_create_ftp,
             task_queue,
             task_start,
             task_pause,

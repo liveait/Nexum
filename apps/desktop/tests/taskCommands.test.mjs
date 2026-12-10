@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addDownload, invokeTaskCommand } from "../src/taskCommands.ts";
+import { addDownload, addFtpDownload, invokeTaskCommand } from "../src/taskCommands.ts";
 import { taskDisplayName } from "../src/taskPresentation.ts";
 
 test("adding a download lets the backend choose its ID and destination before queueing", async () => {
@@ -64,6 +64,35 @@ test("queue refusal remains retryable instead of reporting a queued download", a
     "https://example.com/a.zip", "a.zip", "/tmp");
   assert.equal(result.queued, false);
   assert.equal(result.id, "created-id");
+});
+
+test("FTP create sends typed auth once and retries only queue with the created ID", async () => {
+  const calls = [];
+  let created = null;
+  let queueAttempts = 0;
+  const invoke = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "task_create_ftp") return { id: "ftp-created", destination: "/downloads/file.zip" };
+    return ++queueAttempts === 2;
+  };
+  const request = {
+    sourceUrl: "ftp://mirror.example.org/pub/file.zip",
+    filename: "file.zip",
+    directory: "/downloads",
+    pathMode: "login_relative",
+    username: "mirror-user",
+    password: "mirror-pass",
+  };
+  const first = await addFtpDownload(invoke, request, { onCreated: (value) => { created = value; } });
+  assert.equal(first.queued, false);
+  const second = await addFtpDownload(invoke, request, { created });
+  assert.equal(second.queued, true);
+  assert.equal(calls[0].command, "task_create_ftp");
+  assert.deepEqual(calls[0].args, request);
+  assert.deepEqual(calls.slice(1).map(({ command, args }) => ({ command, args })), [
+    { command: "task_queue", args: { taskId: "ftp-created" } },
+    { command: "task_queue", args: { taskId: "ftp-created" } },
+  ]);
 });
 
 test("creation is retained before the first queue attempt and survives repeated queue failures", async () => {

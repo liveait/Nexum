@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hasHardLineBreak, isHttpSource, isValidFileName, suggestedFileName } from "../src/downloadDraft.ts";
+import { hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, suggestedFileName } from "../src/downloadDraft.ts";
+
+test("FTP source is strict, credential-free, and suggests a decoded path filename", () => {
+  assert.equal(isFtpSource("ftp://mirror.example.org/pub/%E6%8A%A5%E5%91%8A.zip"), true);
+  assert.equal(isFtpSource("ftp://mirror.example.org/"), false);
+  assert.equal(isFtpSource("ftp://user:secret@mirror.example.org/pub/file.zip"), false);
+  assert.equal(isFtpSource("ftp://@mirror.example.org/pub/file.zip"), false);
+  assert.equal(isFtpSource("ftp://mirror.example.org/pub/file.zip?token=secret"), false);
+  assert.equal(isFtpSource("ftps://mirror.example.org/pub/file.zip"), false);
+  assert.equal(isFtpSource("ftp://mirror.example.org/pub/file.zip\n"), false);
+  assert.equal(suggestedFileName("ftp://mirror.example.org/pub/%E6%8A%A5%E5%91%8A.zip", "ftp"), "报告.zip");
+  assert.equal(suggestedFileName("ftp://mirror.example.org/pub/file.zip?token=x", "ftp"), "");
+});
 
 test("suggests a decoded URL path basename without treating a query as a filename", () => {
   assert.equal(suggestedFileName("https://example.com/files/%E6%8A%A5%E5%91%8A%20v2.zip?token=abc"), "报告 v2.zip");

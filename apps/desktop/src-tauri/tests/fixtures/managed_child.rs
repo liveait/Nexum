@@ -13,8 +13,12 @@ fn frame(input: &mut impl Read) -> Option<String> {
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert_eq!(&args[1], "--managed");
-    assert_eq!(&args[2], "--data-dir");
-    let dir = std::path::PathBuf::from(&args[3]);
+    assert_eq!(
+        args.iter().any(|arg| arg == "--ftp-transfer-preview"),
+        cfg!(target_os = "macos")
+    );
+    let data_dir_index = args.iter().position(|arg| arg == "--data-dir").unwrap();
+    let dir = std::path::PathBuf::from(&args[data_dir_index + 1]);
     let mode = std::fs::read_to_string(dir.join("mode")).unwrap();
     std::fs::write(dir.join("pid"), std::process::id().to_string()).unwrap();
     let mut input = io::stdin();

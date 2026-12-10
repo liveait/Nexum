@@ -1263,6 +1263,32 @@ input::placeholder {
 .about-brand img { flex: none; object-fit: contain; }
 .about-links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
 
+.add-protocol-control {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(9, 12, 20, 0.45);
+}
+
+.add-protocol-control button {
+  min-height: 34px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-soft);
+  background: transparent;
+  font-size: 12px;
+}
+
+.add-protocol-control button.selected {
+  color: var(--text);
+  background: var(--panel-hover);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
 .settings-card label,
 .modal label {
   display: grid;
@@ -1302,6 +1328,7 @@ input::placeholder {
 .settings-card input,
 .settings-card select,
 .modal input,
+.modal select,
 .modal textarea {
   width: 100%;
   min-height: 38px;
@@ -1316,6 +1343,7 @@ input::placeholder {
 .settings-card input:focus,
 .settings-card select:focus,
 .modal input:focus,
+.modal select:focus,
 .modal textarea:focus {
   border-color: rgba(155, 124, 255, 0.62);
   box-shadow: 0 0 0 3px rgba(155, 124, 255, 0.12);
@@ -1859,6 +1887,7 @@ input::placeholder {
   .settings-card input,
   .settings-card select,
   .modal input,
+  .modal select,
   .modal textarea {
     color: var(--text);
     background: #fff;
@@ -1867,6 +1896,7 @@ input::placeholder {
   .settings-card input:focus,
   .settings-card select:focus,
   .modal input:focus,
+  .modal select:focus,
   .modal textarea:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);

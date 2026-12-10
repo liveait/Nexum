@@ -9,6 +9,7 @@ use nexum_protocol::managed::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
@@ -187,6 +188,16 @@ fn update_state(
     state.status.state = name.to_owned();
     state.status.error = error;
     state.route = route;
+}
+
+fn managed_server_args(data_dir: &Path, ftp_transfer_preview: bool) -> Vec<OsString> {
+    let mut args = vec![OsString::from("--managed")];
+    if ftp_transfer_preview {
+        args.push(OsString::from("--ftp-transfer-preview"));
+    }
+    args.push(OsString::from("--data-dir"));
+    args.push(data_dir.as_os_str().to_owned());
+    args
 }
 
 fn supervise(
@@ -432,9 +443,10 @@ fn spawn_owned(
     let generation = random_token()?;
     let child = process_launch::spawn_managed(
         Command::new(&config.binary)
-            .arg("--managed")
-            .arg("--data-dir")
-            .arg(&config.data_dir)
+            .args(managed_server_args(
+                &config.data_dir,
+                cfg!(target_os = "macos"),
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
@@ -587,6 +599,22 @@ mod tests {
             );
             std::thread::sleep(POLL_INTERVAL);
         }
+    }
+
+    #[test]
+    fn managed_server_preview_argument_is_opt_in_for_platform_launches() {
+        let data_dir = PathBuf::from("/tmp/nexum-data");
+        let disabled = managed_server_args(&data_dir, false);
+        assert_eq!(disabled[0], "--managed");
+        assert!(!disabled.iter().any(|arg| arg == "--ftp-transfer-preview"));
+        assert_eq!(disabled[1], "--data-dir");
+        assert_eq!(disabled[2], data_dir.as_os_str());
+
+        let enabled = managed_server_args(&data_dir, true);
+        assert_eq!(enabled[0], "--managed");
+        assert_eq!(enabled[1], "--ftp-transfer-preview");
+        assert_eq!(enabled[2], "--data-dir");
+        assert_eq!(enabled[3], data_dir.as_os_str());
     }
 
     /// Tests compile a standalone child, with no shell or fixture dependencies.
