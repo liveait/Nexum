@@ -1,6 +1,32 @@
-/** Suggest a filename from the URL path. Response headers may name it differently. */
 export type DownloadProtocol = "http" | "ftp";
+export type FtpAuthenticationMode = "anonymous" | "password";
+export type FtpPathMode = "login_relative" | "absolute";
 
+export type FtpCreateValidationError =
+  | "FTP preview is unavailable on this Server."
+  | "Enter an FTP username."
+  | "Enter an FTP password."
+  | "FTP passwords require a verified TLS Server connection.";
+
+interface FtpCreateValidationInput {
+  taskAlreadyCreated: boolean;
+  previewAvailable: boolean;
+  authentication: FtpAuthenticationMode;
+  username: string;
+  password: string;
+  verifiedTls: boolean;
+}
+
+export function ftpCreateValidationError(input: FtpCreateValidationInput): FtpCreateValidationError | null {
+  if (input.taskAlreadyCreated) return null;
+  if (!input.previewAvailable) return "FTP preview is unavailable on this Server.";
+  if (input.authentication === "password" && !input.username.trim()) return "Enter an FTP username.";
+  if (input.authentication === "password" && !input.password) return "Enter an FTP password.";
+  if (input.authentication === "password" && !input.verifiedTls) return "FTP passwords require a verified TLS Server connection.";
+  return null;
+}
+
+/** Suggest a filename from the URL path. Response headers may name it differently. */
 export function suggestedFileName(source: string, protocol: DownloadProtocol = "http"): string {
   if (protocol === "ftp" ? !isFtpSource(source) : !isHttpSource(source)) return "";
   try {

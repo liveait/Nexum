@@ -1,6 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, suggestedFileName } from "../src/downloadDraft.ts";
+import * as draft from "../src/downloadDraft.ts";
+
+test("FTP queue retries bypass create-only capability and credential checks", () => {
+  assert.equal(typeof draft.ftpCreateValidationError, "function");
+  if (typeof draft.ftpCreateValidationError !== "function") return;
+  assert.equal(draft.ftpCreateValidationError({
+    taskAlreadyCreated: true,
+    previewAvailable: false,
+    authentication: "password",
+    username: "",
+    password: "",
+    verifiedTls: false,
+  }), null);
+});
+
+test("new FTP creates require preview and valid password transport", () => {
+  assert.equal(typeof draft.ftpCreateValidationError, "function");
+  if (typeof draft.ftpCreateValidationError !== "function") return;
+  const input = {
+    taskAlreadyCreated: false,
+    previewAvailable: false,
+    authentication: "password",
+    username: "mirror-user",
+    password: "mirror-pass",
+    verifiedTls: false,
+  };
+  assert.equal(draft.ftpCreateValidationError(input), "FTP preview is unavailable on this Server.");
+  assert.equal(draft.ftpCreateValidationError({ ...input, previewAvailable: true }), "FTP passwords require a verified TLS Server connection.");
+  assert.equal(draft.ftpCreateValidationError({ ...input, previewAvailable: true, verifiedTls: true }), null);
+});
 
 test("FTP source is strict, credential-free, and suggests a decoded path filename", () => {
   assert.equal(isFtpSource("ftp://mirror.example.org/pub/%E6%8A%A5%E5%91%8A.zip"), true);

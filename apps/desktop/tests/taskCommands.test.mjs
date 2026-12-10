@@ -85,7 +85,10 @@ test("FTP create sends typed auth once and retries only queue with the created I
   };
   const first = await addFtpDownload(invoke, request, { onCreated: (value) => { created = value; } });
   assert.equal(first.queued, false);
-  const second = await addFtpDownload(invoke, request, { created });
+  const retryRequest = { ...request };
+  delete retryRequest.username;
+  delete retryRequest.password;
+  const second = await addFtpDownload(invoke, retryRequest, { created });
   assert.equal(second.queued, true);
   assert.equal(calls[0].command, "task_create_ftp");
   assert.deepEqual(calls[0].args, request);
