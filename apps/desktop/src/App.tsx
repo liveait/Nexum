@@ -37,7 +37,7 @@ interface TaskItem {
 }
 
 const EMPTY_TASKS: TaskItem[] = [];
-const EMPTY_TASK_ACTIONS: Record<string, TaskCommand | "start"> = {};
+const EMPTY_TASK_ACTIONS: Record<string, TaskCommand> = {};
 
 interface DesktopSettings {
   mode: ConnectionMode;
@@ -89,7 +89,6 @@ function localMessage(key: MessageKey, values?: Record<string, string | number>)
 function taskActionMessage(key: MessageKey, name: string | null): LocalizedMessage {
   if (!name) return localMessage(key);
   const namedKeys: Partial<Record<MessageKey, MessageKey>> = {
-    "Download started": "{name} started",
     "Download paused": "{name} paused",
     "Download resumed": "{name} resumed",
     "Task removed": "{name} removed",
@@ -336,7 +335,7 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionState>("disconnected");
   const [eventStreamConnected, setEventStreamConnected] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [taskActions, setTaskActions] = useState<ContextValue<Record<string, TaskCommand | "start">> | null>(null);
+  const [taskActions, setTaskActions] = useState<ContextValue<Record<string, TaskCommand>> | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [error, setError] = useState<string | LocalizedMessage>("");
   const [notifications, setNotifications] = useState<Notice[]>([]);
@@ -1004,31 +1003,6 @@ export default function App() {
     }
   };
 
-  const startNextTask = async (taskId?: string): Promise<void> => {
-    const context = renderedContext;
-    if (snapshotContext.current !== context || !canConnect) return;
-    if (taskId && !tasksRef.current.some((task) => task.id === taskId)) return;
-    const actionKey = taskId ?? selectedId ?? "__next__";
-    setTaskActions((current) => ({ context, value: { ...(valueForContext(current, context) ?? EMPTY_TASK_ACTIONS), [actionKey]: "start" } }));
-    try {
-      const startedId = await invoke<string>("task_start", {});
-      if (snapshotContext.current !== context) return;
-      const startedTask = tasksRef.current.find((task) => task.id === startedId);
-      const name = startedTask ? taskDisplayName(startedTask) : null;
-      pushNotification(taskActionMessage("Download started", name), "success", startedId);
-      await refreshTasks();
-    } catch (caught) {
-      if (snapshotContext.current !== context) return;
-      pushNotification({ raw: errorMessage(caught, t) }, "error");
-    } finally {
-      setTaskActions((current) => {
-        if (current?.context !== context) return current;
-        const next = { ...current.value }; delete next[actionKey];
-        return { context, value: next };
-      });
-    }
-  };
-
   const chooseDestination = async (): Promise<void> => {
     if (!localServer) return;
     const attempt = addAttempt.current;
@@ -1251,7 +1225,6 @@ export default function App() {
             onResume={(id) => void runTaskCommand(id, "task_resume", "Download resumed")}
             onRemove={(id) => void runTaskCommand(id, "task_remove", "Task removed")}
             onQueue={(id) => void runTaskCommand(id, "task_queue", "Task queued")}
-            onStart={(id) => void startNextTask(id)}
           />
         )}
         {section === "dashboard" && <DashboardView tasks={tasks} connection={connection} mode={mode} onDownloads={() => selectSection("downloads")} />}
@@ -1334,14 +1307,14 @@ function ManagedServerStatus({ status, busy, onRetry }: { status: ManagedConnect
 
 function DownloadsView({
   tasks, visibleTasks, counts, filter, selectedTask, actionByTask, connection, eventStreamConnected, canConnect, firstRunWelcome, server, loading, error, notice, lastUpdatedAt, showInspector, searchOpen, searchQuery,
-  addButtonRef, searchInputRef, searchToggleRef, onFilterChange, onSelect, onSearchOpen, onSearchQuery, onToggleInspector, onRefresh, onDismissNotice, onDismissError, onAdd, onPause, onResume, onRemove, onQueue, onStart,
+  addButtonRef, searchInputRef, searchToggleRef, onFilterChange, onSelect, onSearchOpen, onSearchQuery, onToggleInspector, onRefresh, onDismissNotice, onDismissError, onAdd, onPause, onResume, onRemove, onQueue,
 }: {
   tasks: TaskItem[];
   visibleTasks: TaskItem[];
   counts: Record<TaskFilter, number>;
   filter: TaskFilter;
   selectedTask: TaskItem | null;
-  actionByTask: Record<string, TaskCommand | "start">;
+  actionByTask: Record<string, TaskCommand>;
   connection: ConnectionState;
   eventStreamConnected: boolean;
   canConnect: boolean;
@@ -1370,7 +1343,6 @@ function DownloadsView({
   onResume: (id: string) => void;
   onRemove: (id: string) => void;
   onQueue: (id: string) => void;
-  onStart: (id: string) => void;
 }) {
   const t = useTranslation();
   const title = DOWNLOAD_FILTERS.find((item) => item.id === filter)?.label ?? "All Downloads";
@@ -1390,7 +1362,7 @@ function DownloadsView({
             <section className="task-list" aria-label={t("Downloads")}>
               {visibleTasks.map((task) => (
                 <Fragment key={task.id}>
-                  <TaskRow task={task} disabled={!canConnect} selected={selectedTask?.id === task.id} action={actionByTask[task.id]} onSelect={() => onSelect(task.id)} onPause={() => onPause(task.id)} onResume={() => onResume(task.id)} onRemove={() => onRemove(task.id)} onQueue={() => onQueue(task.id)} onStart={() => onStart(task.id)} />
+                  <TaskRow task={task} disabled={!canConnect} selected={selectedTask?.id === task.id} action={actionByTask[task.id]} onSelect={() => onSelect(task.id)} onPause={() => onPause(task.id)} onResume={() => onResume(task.id)} onRemove={() => onRemove(task.id)} onQueue={() => onQueue(task.id)} />
                   {showInspector && selectedTask?.id === task.id && <TaskInspector task={task} server={server} className="narrow-inspector" />}
                 </Fragment>
               ))}
@@ -1405,7 +1377,7 @@ function DownloadsView({
   );
 }
 
-function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume, onRemove, onQueue, onStart }: { task: TaskItem; selected: boolean; disabled: boolean; action?: TaskCommand | "start"; onSelect: () => void; onPause: () => void; onResume: () => void; onRemove: () => void; onQueue: () => void; onStart: () => void }) {
+function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume, onRemove, onQueue }: { task: TaskItem; selected: boolean; disabled: boolean; action?: TaskCommand; onSelect: () => void; onPause: () => void; onResume: () => void; onRemove: () => void; onQueue: () => void; }) {
   const t = useTranslation();
   const progress = taskProgress(task);
   const name = taskDisplayName(task) ?? t("Download");
@@ -1431,7 +1403,7 @@ function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume
     </button>
     <div className="task-row-footer">
       <div className="task-row-meta"><span>{formatBytes(task.downloaded_bytes)} / {formatBytesMaybe(task.total_bytes, t)}{detail ? ` · ${detail}` : ""}</span><span className="task-destination" title={task.destination}>{task.destination}</span></div>
-      <div className="task-row-actions">{task.state === "Downloading" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onPause} aria-label={t("Pause {name}", { name })}>{action === "task_pause" ? t("Pausing…") : t("Pause")}</button>}{task.state === "Paused" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onResume} aria-label={t("Resume {name}", { name })}>{action === "task_resume" ? t("Resuming…") : t("Resume")}</button>}{task.state === "Queued" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onStart} aria-label={t("Start next queued task")}>{action === "start" ? t("Starting…") : t("Start")}</button>}{task.state === "Created" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onQueue} aria-label={t("Queue {name}", { name })}>{action === "task_queue" ? t("Queueing…") : t("Queue")}</button>}<button className="row-action danger-text" disabled={disabled || Boolean(action)} onClick={onRemove} aria-label={t("Remove {name}", { name })}>{action === "task_remove" ? t("Removing…") : t("Remove")}</button></div>
+      <div className="task-row-actions">{task.state === "Downloading" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onPause} aria-label={t("Pause {name}", { name })}>{action === "task_pause" ? t("Pausing…") : t("Pause")}</button>}{task.state === "Paused" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onResume} aria-label={t("Resume {name}", { name })}>{action === "task_resume" ? t("Resuming…") : t("Resume")}</button>}{task.state === "Created" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onQueue} aria-label={t("Queue {name}", { name })}>{action === "task_queue" ? t("Queueing…") : t("Queue")}</button>}<button className="row-action danger-text" disabled={disabled || Boolean(action)} onClick={onRemove} aria-label={t("Remove {name}", { name })}>{action === "task_remove" ? t("Removing…") : t("Remove")}</button></div>
     </div>
     {task.error && <span className="task-error">{task.error}</span>}
   </article>;
