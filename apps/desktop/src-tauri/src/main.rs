@@ -573,16 +573,6 @@ fn task_remove(
     task_action(&state, "task.remove", task_id)
 }
 #[tauri::command]
-fn task_start(state: tauri::State<'_, Arc<DesktopRuntime>>) -> Result<String, String> {
-    state
-        .route()?
-        .call("task.start", None, 5000)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "server returned an invalid task ID".to_owned())
-}
-
-#[tauri::command]
 fn start_event_stream(
     app: AppHandle,
     events: tauri::State<'_, desktop_lib::EventSubscriptionManager>,
@@ -692,7 +682,6 @@ fn main() {
             ftp_transfer_preview_available,
             task_create_ftp,
             task_queue,
-            task_start,
             task_pause,
             task_resume,
             task_remove,
