@@ -71,6 +71,13 @@ pub(crate) fn checked_source(source: &str) -> Result<&str, MagnetError> {
 /// The original input is bounded before outer trimming. Decode parameter keys
 /// and values once after splitting delimiters; a plus remains a literal plus.
 pub fn parse_magnet(source: &str) -> Result<MagnetInfo, MagnetError> {
+    parse_parameters(source, |_, _| {})
+}
+
+pub(crate) fn parse_parameters(
+    source: &str,
+    mut parameter_visitor: impl FnMut(&str, String),
+) -> Result<MagnetInfo, MagnetError> {
     let source = checked_source(source)?;
     let (scheme, rest) = source.split_once(':').ok_or(MagnetError::InvalidUri)?;
     if !scheme.eq_ignore_ascii_case("magnet") {
@@ -102,6 +109,7 @@ pub fn parse_magnet(source: &str) -> Result<MagnetInfo, MagnetError> {
             return Err(MagnetError::UnsupportedIndexedTopic);
         }
         if key != "xt" {
+            parameter_visitor(&key, value);
             continue;
         }
         let (urn, topic) = value.split_once(':').ok_or(MagnetError::InvalidInfoHash)?;

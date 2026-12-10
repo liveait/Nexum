@@ -14,10 +14,10 @@ const CONNECT: u32 = 0;
 const ANNOUNCE: u32 = 1;
 const TRACKER_ERROR: u32 = 3;
 const URL_DATA: u8 = 2;
-const MAX_REQUEST: usize = 1200;
-const MAX_REPLY: usize = 2048;
-const MAX_DATAGRAMS: usize = 64;
-const MAX_PEERS: usize = 32;
+pub const MAX_REQUEST: usize = 1200;
+pub const MAX_REPLY: usize = 2048;
+pub const MAX_DATAGRAMS: usize = 64;
+pub const MAX_PEERS: usize = 32;
 const CONTROL_WINDOW: Duration = Duration::from_millis(100);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 const INITIAL_RETRY: Duration = Duration::from_secs(15);
@@ -108,6 +108,14 @@ pub fn discover(
     compact_peers(response.get(20..).ok_or(Error::InvalidReply)?, ipv4)
 }
 
+const ANNOUNCE_HEADER: usize = 98;
+const URL_DATA_CHUNK: usize = 255;
+
+pub(super) fn fits_announce(url_data_len: usize) -> bool {
+    url_data_len <= MAX_REQUEST - ANNOUNCE_HEADER
+        && ANNOUNCE_HEADER + url_data_len + 2 * url_data_len.div_ceil(URL_DATA_CHUNK) <= MAX_REQUEST
+}
+
 fn announce_request(
     identity: MagnetInfo,
     peer_id: [u8; 20],
@@ -115,13 +123,10 @@ fn announce_request(
     key: [u8; 4],
     url_data: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    const HEADER: usize = 98;
-    if url_data.len() > MAX_REQUEST - HEADER
-        || HEADER + url_data.len() + 2 * url_data.len().div_ceil(255) > MAX_REQUEST
-    {
+    if !fits_announce(url_data.len()) {
         return Err(Error::RequestLimit);
     }
-    let mut packet = vec![0; HEADER];
+    let mut packet = vec![0; ANNOUNCE_HEADER];
     packet[8..12].copy_from_slice(&ANNOUNCE.to_be_bytes());
     packet[12..16].copy_from_slice(&transaction);
     packet[16..36].copy_from_slice(identity.info_hash());
@@ -129,7 +134,7 @@ fn announce_request(
     packet[64..72].copy_from_slice(&1_u64.to_be_bytes()); // Nonzero placeholder until metadata arrives.
     packet[88..92].copy_from_slice(&key);
     packet[92..96].copy_from_slice(&(MAX_PEERS as u32).to_be_bytes());
-    for chunk in url_data.chunks(255) {
+    for chunk in url_data.chunks(URL_DATA_CHUNK) {
         packet.extend_from_slice(&[URL_DATA, chunk.len() as u8]);
         packet.extend_from_slice(chunk);
     }

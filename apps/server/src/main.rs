@@ -483,6 +483,7 @@ impl ProgressReporter {
 
 /// Server configuration loaded from a simple config file or defaults.
 pub struct ServerConfig {
+    tracker_policy: Option<nexum_core::nexum_resolver::torrent::tracker_selection::EndpointPolicy>,
     pub ftp_transfer_preview: bool,
     pub port: u16,
     pub max_connections: usize,
@@ -501,6 +502,7 @@ impl std::fmt::Debug for ServerConfig {
         formatter
             .debug_struct("ServerConfig")
             .field("ftp_transfer_preview", &self.ftp_transfer_preview)
+            .field("magnet_udp_tracker_preview", &self.tracker_policy.is_some())
             .field("port", &self.port)
             .field("max_connections", &self.max_connections)
             .field("data_dir", &self.data_dir)
@@ -521,6 +523,7 @@ impl std::fmt::Debug for ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            tracker_policy: None,
             ftp_transfer_preview: false,
             port: 39100,
             max_connections: 100,
@@ -588,6 +591,12 @@ fn parse_bandwidth_policy(value: &str) -> Result<BandwidthPolicyKind, String> {
     }
 }
 
+const TRACKER_SETTINGS: [&str; 3] = [
+    "magnet_udp_tracker_preview",
+    "magnet_udp_tracker_endpoints",
+    "magnet_udp_tracker_peer_endpoints",
+];
+
 impl ServerConfig {
     /// Parse a simple key=value config file, falling back to defaults for missing fields.
     pub fn from_file(path: &str) -> Result<Self, String> {
@@ -603,6 +612,7 @@ impl ServerConfig {
         let mut rate_limit_burst = None;
         let mut bandwidth_policy = None;
         let mut ftp_transfer_preview = false;
+        let mut tracker_settings = [None; 3];
         let mut tls_cert_path = None;
         let mut tls_key_path = None;
         for line in content.lines() {
@@ -611,6 +621,15 @@ impl ServerConfig {
                 continue;
             }
             if let Some((key, value)) = line.split_once('=') {
+                if let Some(index) = TRACKER_SETTINGS.iter().position(|name| *name == key.trim()) {
+                    if tracker_settings[index].replace(value.trim()).is_some() {
+                        return Err(format!("duplicate {}", TRACKER_SETTINGS[index]));
+                    }
+                    continue;
+                }
+                if key.trim().starts_with("magnet_udp_tracker_") {
+                    return Err("unknown magnet_udp_tracker setting".to_owned());
+                }
                 match key.trim() {
                     "port" => {
                         if let Ok(p) = value.trim().parse::<u16>() {
@@ -656,11 +675,37 @@ impl ServerConfig {
                     }
                     _ => {}
                 }
+            } else if line.starts_with("magnet_udp_tracker_") {
+                return Err("malformed magnet_udp_tracker setting".to_owned());
             } else if line.starts_with("rate_limit_") {
                 return Err(format!("invalid rate limit config line: {line}"));
             }
         }
+        let tracker_policy = match tracker_settings {
+            [None | Some("false"), None, None] => None,
+            [Some("true"), Some(trackers), Some(peers)] => {
+                use nexum_core::nexum_resolver::torrent::tracker_selection::{
+                    EndpointPolicy, PolicyError,
+                };
+                Some(
+                    EndpointPolicy::parse(trackers, peers).map_err(|error| match error {
+                        PolicyError::TrackerEndpoints => "invalid magnet_udp_tracker_endpoints",
+                        PolicyError::PeerEndpoints => "invalid magnet_udp_tracker_peer_endpoints",
+                    })?,
+                )
+            }
+            [Some("true"), _, _] => {
+                return Err("magnet_udp_tracker_preview requires both endpoint lists".to_owned());
+            }
+            [None | Some("false"), _, _] => {
+                return Err(
+                    "tracker endpoint lists require magnet_udp_tracker_preview=true".to_owned(),
+                );
+            }
+            _ => return Err("magnet_udp_tracker_preview must be true or false".to_owned()),
+        };
         Ok(Self {
+            tracker_policy,
             ftp_transfer_preview,
             port: port.unwrap_or(Self::default().port),
             max_connections: max_connections.unwrap_or(Self::default().max_connections),
@@ -2202,10 +2247,16 @@ fn dispatch_inspection_request(
     let result = match request.method.as_str() {
         "server.capabilities" => {
             let mut capabilities = origin_credentials::capabilities(tls, ftp_preview_registered);
-            capabilities["torrent_inspect"] = torrent_inspection::Inspector::capabilities();
+            capabilities["torrent_inspect"] = inspections.capabilities(tls, principal);
             Ok(capabilities)
         }
-        "torrent.inspect.begin" => inspections.begin(principal, params),
+        "torrent.inspect.begin" => {
+            // Tracker work requires a response ID for later status and cancellation.
+            if params.get("tracker_index").is_some() {
+                request.id.as_ref()?;
+            }
+            inspections.begin_with_transport(principal, params, tls)
+        }
         "torrent.inspect.status" | "torrent.inspect.cancel" => {
             let id = params
                 .as_object()
@@ -2871,6 +2922,7 @@ fn parse_cli_args(args: &[String]) -> Result<(ServerConfig, PathBuf, bool, bool)
     if !config_path.is_empty() {
         let file_config = ServerConfig::from_file(config_path.to_str().unwrap_or(""))?;
         config.ftp_transfer_preview |= file_config.ftp_transfer_preview;
+        config.tracker_policy = file_config.tracker_policy;
         if !has_cli_port {
             config.port = file_config.port;
         }
@@ -3227,10 +3279,18 @@ fn run_standalone_with_origins(
     let authentication = AuthenticationConfig::from_server_config(&config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let tls_server = load_tls_server_config(&config)?;
+    if config.tracker_policy.is_some() && (!authentication.required || tls_server.is_none()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "magnet_udp_tracker_preview requires Server authentication and TLS",
+        ));
+    }
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
     let opened = configured_core(&config)?;
-    let inspections = Arc::new(torrent_inspection::Inspector::new()?);
+    let inspections = Arc::new(torrent_inspection::Inspector::with_tracker_policy(
+        config.tracker_policy.clone(),
+    )?);
     let _inspection_shutdown = inspections.shutdown_guard();
     let origins = origins(&opened.core.repository)?;
     let state = Arc::new(Mutex::new(ServerState {
