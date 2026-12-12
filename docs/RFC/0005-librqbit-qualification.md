@@ -61,12 +61,13 @@ cargo metadata --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml --locked --f
 `cargo-about 0.9.3` 使用离线 registry 源为解析消费者生成 HTML 第三方许可证报告，包含 306 个 crate 和 100 个完整许可证文本条目；无依赖 crate 留下未解析许可证。生成文件 `/tmp/nexum-rqbit-notices.html` 为 506,205 字节，SHA-256 `0991f0c9840a37fc168b8506e4531bcfc08e56f261721d3b54b2aa7a696fc7dd`。审阅了报告中 CDLA-Permissive-2.0、MPL-2.0 与 Unicode-3.0 文本及对应 crate 归属。cargo-about 只对临时消费者根包警告缺少 license 字段。22 个无独立文件的依赖 crate 由 cargo-about 按 Cargo metadata 的 SPDX 表达式及可用本地/通用文本解析；最终分发仍需以产品目标平台和实际最终锁文件重生成报告，并由维护者确认缺文件 crate 的适用文本与 NOTICE 义务。`about.toml` 中的临时 accepted 列表和生成命令如下。
 
 ```bash
-cargo install cargo-about --locked --features cli --root /tmp/nexum-cargo-about
+cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/nexum-cargo-about
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
 # Expand about.toml's accepted list to the values shown below before generation.
+about_template=$(find /Users/archlich/.cargo/registry/src -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
 /tmp/nexum-cargo-about/bin/cargo-about generate \
-  /Users/archlich/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cargo-about-0.9.3/resources/default.hbs \
+  "$about_template" \
   --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml \
   --config /tmp/nexum-rqbit-qual-cli/about.toml --locked --offline \
   --output-file /tmp/nexum-rqbit-notices.html
@@ -94,12 +95,13 @@ cargo metadata --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml --locked --f
 `cargo-about 0.9.3` generated an offline HTML third-party license report from the resolved consumer and unpacked registry sources. It contains 306 crates and 100 full license-text entries, with no dependency crate left without a resolved license. The generated `/tmp/nexum-rqbit-notices.html` is 506,205 bytes with SHA-256 `0991f0c9840a37fc168b8506e4531bcfc08e56f261721d3b54b2aa7a696fc7dd`. I inspected the CDLA-Permissive-2.0, MPL-2.0 and Unicode-3.0 texts and their associated crates. cargo-about warned only that the temporary consumer root package had no license field. The 22 crates without a separate file were resolved using Cargo SPDX metadata and available local/generic text by cargo-about. Before distribution, regenerate the report for product target platforms and the final integration lockfile, then have the maintainer confirm applicable texts and NOTICE obligations for crates without bundled files. The report command and temporary accepted-license configuration are shown below.
 
 ```bash
-cargo install cargo-about --locked --features cli --root /tmp/nexum-cargo-about
+cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/nexum-cargo-about
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
 # Expand about.toml's accepted list to the values shown below before generation.
+about_template=$(find /Users/archlich/.cargo/registry/src -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
 /tmp/nexum-cargo-about/bin/cargo-about generate \
-  /Users/archlich/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cargo-about-0.9.3/resources/default.hbs \
+  "$about_template" \
   --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml \
   --config /tmp/nexum-rqbit-qual-cli/about.toml --locked --offline \
   --output-file /tmp/nexum-rqbit-notices.html
