@@ -65,7 +65,8 @@ cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/ne
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
 # Expand about.toml's accepted list to the values shown below before generation.
-about_template=$(find /Users/archlich/.cargo/registry/src -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
+cargo_home=${CARGO_HOME:-/Users/archlich/.cargo}
+about_template=$(find "$cargo_home/registry/src" -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
 /tmp/nexum-cargo-about/bin/cargo-about generate \
   "$about_template" \
   --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml \
@@ -99,7 +100,8 @@ cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/ne
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
 # Expand about.toml's accepted list to the values shown below before generation.
-about_template=$(find /Users/archlich/.cargo/registry/src -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
+cargo_home=${CARGO_HOME:-/Users/archlich/.cargo}
+about_template=$(find "$cargo_home/registry/src" -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
 /tmp/nexum-cargo-about/bin/cargo-about generate \
   "$about_template" \
   --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml \
