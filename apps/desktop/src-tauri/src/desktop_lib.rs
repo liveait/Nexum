@@ -1265,6 +1265,24 @@ mod tests {
         assert!(ftp_transfer_preview_available(&route).unwrap());
         assert_eq!(preview.finish().unwrap()["method"], "server.capabilities");
 
+        let accepted_transfer = TestTlsServer::start(
+            "127.0.0.1",
+            Some(serde_json::json!({
+                "jsonrpc":"2.0", "id":1,
+                "result":{"ftp":{"transfer":true,"transfer_preview":false}}
+            })),
+        );
+        let route = RpcRoute::managed_tls(
+            accepted_transfer
+                .address
+                .replace("tls://localhost:", "127.0.0.1:"),
+            "d".repeat(64),
+            accepted_transfer.certificate.as_ref().to_vec(),
+        )
+        .unwrap();
+        assert!(ftp_transfer_preview_available(&route).unwrap());
+        accepted_transfer.finish().unwrap();
+
         let unavailable = TestTlsServer::start(
             "127.0.0.1",
             Some(serde_json::json!({

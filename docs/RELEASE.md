@@ -40,9 +40,13 @@ Supplemental checks used the same release binaries, verified by SHA-256. The sta
 
 Both modes of the same candidate paused after the origin sent its initial `120` reply and withheld the final `220` greeting. The CLI and SQLite confirmed `Paused` and zero bytes, the origin observed the preflight connection close, and no destination file was published. After resume, each mode published 8 MiB in one `RETR`. The final CLI and SQLite progress and file SHA-256 matched, and removing the task deleted the exact Keychain item.
 
-原生 Desktop 密码流程和控制仍待验收。正式能力 `ftp.transfer` 保持 `false`。
+2026-12-12 在 macOS arm64 上用源码 `532a662e7bf46d589233b05e7a614d1008a24e4b` 构建隔离的原生 preview QA App，并连接托管 v2 pinned-TLS Server 和本机 8 MiB FTP 源站。使用真实 macOS Keychain 凭据完成认证下载、暂停／恢复及下载中强退重开；两次完成文件 SHA-256 均为 `7d212b9c884f5c77896de960ae17cc341cda43b14d6a971f34ca29ebd4badf7f`，SQLite 为完整进度和 `Completed`。错误密码显示 `FTP Login rejected (530)` 且未发布文件；活跃任务取消后未留下目标文件；同名目标分配为 `native-authenticated (1).bin`，原文件 SHA-256 保持不变。暂停时 SQLite 进度与 `.part` 长度一致。该次重启源站不支持 FTP `REST`，恢复按 RFC 的 `verify_prefix_same_retr` 从零读取并校验持久前缀，最后完成原任务。正确密码和用户名 sentinel 未出现在应用文件或 macOS 统一日志中。
 
-Native Desktop password entry and controls still require acceptance. The production `ftp.transfer` capability remains `false`.
+On 2026-12-12, build an isolated native preview QA app on macOS arm64 from `532a662e7bf46d589233b05e7a614d1008a24e4b`, connected to a managed v2 pinned-TLS Server and a local 8 MiB FTP origin. With real macOS Keychain credentials, complete an authenticated transfer, pause/resume, and force-quit/reopen during transfer. Both completed files have SHA-256 `7d212b9c884f5c77896de960ae17cc341cda43b14d6a971f34ca29ebd4badf7f`, and SQLite records full progress and `Completed`. A wrong password shows `FTP Login rejected (530)` without publishing a file; active cancellation leaves no destination; the colliding name is allocated as `native-authenticated (1).bin` while the original SHA-256 stays unchanged. At pause, SQLite progress matches the `.part` length. The restart fixture does not support FTP `REST`, so recovery follows RFC `verify_prefix_same_retr`, rereads from zero and verifies the persisted prefix before completing the same task. The correct-password and username sentinels were absent from app files and macOS unified logs.
+
+此原生包是受控 preview QA 构建，不是最终发布候选；本轮没有原生验收 Desktop 外部 Server 的 verified-TLS 路径。当前正式 capability 变更使 macOS Server 仅在 FTP dispatcher 实际注册时报告 `ftp.transfer=true`；其他平台保持 `false`。最终首发仍需同一候选完成 HTTP(S)、FTP、BT／Magnet 和 M0／M1／M3 的全部验收。
+
+This was a controlled preview QA build, not the final release candidate; the external-Server verified-TLS Desktop route was not natively tested in this run. The production capability change reports `ftp.transfer=true` only when the macOS FTP dispatcher is actually registered; other platforms remain `false`. First release still requires one candidate to pass the full HTTP(S), FTP, BT/Magnet and M0/M1/M3 acceptance.
 
 <a id="manual-release-checklist"></a>
 <a id="手动发布检查表"></a>
