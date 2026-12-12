@@ -484,6 +484,7 @@ impl ProgressReporter {
 /// Server configuration loaded from a simple config file or defaults.
 pub struct ServerConfig {
     tracker_policy: Option<nexum_core::nexum_resolver::torrent::tracker_selection::EndpointPolicy>,
+    /// Legacy managed-Desktop flag; macOS registers accepted FTP support by default.
     pub ftp_transfer_preview: bool,
     pub port: u16,
     pub max_connections: usize,
@@ -2224,7 +2225,7 @@ fn dispatch_inspection_request(
 ) -> Option<RpcResponse> {
     // Only verified authentication configuration determines scope. Optional,
     // unverified credential fields never grant a separate principal.
-    let (inspections, principal, ftp_preview_registered) = {
+    let (inspections, principal, ftp_dispatcher_registered) = {
         let locked = state.lock_state();
         if let Err(error) = locked.authentication.authorize(request) {
             return reply_error(request, error);
@@ -2246,7 +2247,7 @@ fn dispatch_inspection_request(
     let params = request.params.as_ref().unwrap_or(&serde_json::Value::Null);
     let result = match request.method.as_str() {
         "server.capabilities" => {
-            let mut capabilities = origin_credentials::capabilities(tls, ftp_preview_registered);
+            let mut capabilities = origin_credentials::capabilities(tls, ftp_dispatcher_registered);
             capabilities["torrent_inspect"] = inspections.capabilities(tls, principal);
             Ok(capabilities)
         }
@@ -2977,7 +2978,7 @@ fn print_usage() {
     eprintln!(
         "  --bandwidth P       Download bandwidth: `unlimited`, `fixed <bytes/sec>`, or `shared <total bytes/sec>` (default: unlimited)"
     );
-    eprintln!("  --ftp-transfer-preview  Allow typed FTP transfers on macOS");
+    eprintln!("  --ftp-transfer-preview  Legacy managed-Desktop compatibility flag");
     eprintln!("  --tls-cert-path PATH PEM server certificate (enables TLS with key)");
     eprintln!("  --tls-key-path PATH PEM server private key (enables TLS with certificate)");
     eprintln!("  --version           Show server and protocol version");
@@ -3037,13 +3038,13 @@ fn is_http_source(source: &str) -> bool {
 
 fn configured_core(config: &ServerConfig) -> io::Result<OpenedCore> {
     let mut opened = open_core(&config.data_dir, config.bandwidth_policy)?;
-    if config.ftp_transfer_preview {
-        if !cfg!(target_os = "macos") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "FTP transfer preview requires macOS",
-            ));
-        }
+    if config.ftp_transfer_preview && !cfg!(target_os = "macos") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "FTP transfer preview requires macOS",
+        ));
+    }
+    if cfg!(target_os = "macos") {
         opened.core.engines.register(Box::new(ftp_attempt::Adapter));
     }
     Ok(opened)
@@ -3623,6 +3624,35 @@ mod tests {
         assert!(config.auth_scheme.is_none());
         assert!(config.auth_token.is_none());
         assert!(config.rate_limit.is_none());
+    }
+
+    #[test]
+    fn default_server_registers_ftp_dispatcher_only_on_macos() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "nexum-server-ftp-capability-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = ServerConfig {
+            data_dir: data_dir.clone(),
+            ..ServerConfig::default()
+        };
+        let opened = configured_core(&config).unwrap();
+        let dispatcher_registered = opened
+            .core
+            .engines
+            .ftp_session_factory_for_protocol("ftp")
+            .is_ok();
+        let capabilities = origin_credentials::capabilities(true, dispatcher_registered);
+
+        assert_eq!(dispatcher_registered, cfg!(target_os = "macos"));
+        assert_eq!(capabilities["ftp"]["transfer"], cfg!(target_os = "macos"));
+        drop(opened);
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]

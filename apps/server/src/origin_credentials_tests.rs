@@ -2,11 +2,14 @@ use super::*;
 use nexum_core::nexum_storage::TaskRepository;
 
 #[test]
-fn ftp_preview_capability_is_separate_platform_gated_and_does_not_enable_transfer() {
+fn ftp_transfer_capability_tracks_registered_dispatcher_on_macos() {
     for tls in [false, true] {
         for dispatcher_registered in [false, true] {
             let capabilities = capabilities(tls, dispatcher_registered);
-            assert_eq!(capabilities["ftp"]["transfer"], false);
+            assert_eq!(
+                capabilities["ftp"]["transfer"],
+                cfg!(target_os = "macos") && dispatcher_registered
+            );
             assert_eq!(
                 capabilities["ftp"]["transfer_preview"],
                 cfg!(target_os = "macos") && dispatcher_registered

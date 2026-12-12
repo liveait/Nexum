@@ -92,3 +92,13 @@ Branch: `codex/ftp-first-release`
 
 - 密码策略已在 CLI 交付。PR #104 的审查 head 为 `936d189`，合并提交 `9441af60fc2c81822ab45770eb44eb531e026b30` 的 main push CI（48265183661）通过 Rust、Desktop macOS。 / PR #104 delivered the CLI disclosure. Rust and Desktop macOS passed for the actual main merge.
 - Task 5 实现中。启动及文件保护提交 `2d6ec1c`，join 后暂停修复 `fb4242c`，领取时按可信前缀恢复进度 `b237bb6`。固定 SHA 审查要求覆盖早期暂停校验、两次重启后的目标冲突、发布意图保存后的运行时保护，以及重试后终态保存。 / Task 5 is in progress. Fixed-SHA reviews cover early pause, conflicts across two restarts, live protection of durable intents and terminal progress after retry.
+
+### Task 6 capability continuation (2026-12-12)
+
+- Base: `9c59165c923e9b195809bfb715852299d7a01713`; worktree: `/Users/archlich/.codex/worktrees/nexum-ftp-macos-capability/Nexum`; branch: `codex/nexum-ftp-macos-capability`.
+- Existing acceptance evidence at `903754c004cb65ebf679f68160a749e22d3ffc70`: eight actual Keychain scenarios each in standalone and managed modes, plus TLS event redaction, offline publication recovery and preflight pause/resume. Current native QA build at `532a662e7bf46d589233b05e7a614d1008a24e4b` additionally passed managed pinned-TLS password authentication, pause/resume, force-quit recovery, wrong-password failure, cancellation and collision allocation with matching SHA-256/SQLite completion.
+- Native Desktop external verified-TLS mode remains untested. The final combined release candidate still requires same-SHA HTTP(S), FTP, BT/Magnet and release-gate acceptance.
+- RED: capability helper failed because `transfer` was hard-coded false; default macOS Server failed because no FTP factory was registered. GREEN: both focused Server unit tests pass after gating the capability on actual dispatcher registration and registering the adapter by default on macOS.
+- Final gates passed on this branch: `cargo fmt --all -- --check`, `cargo check --locked --workspace --all-targets`, `cargo test --locked --workspace`, and `cargo clippy --locked --workspace --all-targets -- -D warnings`. Server unit (100), managed (18) and serial persistence (98) also passed.
+- At `c3bab0b`, release Server/CLI hashes `d8d29656b77a6d170dd1dad415383145240a434958c040e30bb4df58ffbfc4a8` and `1029c2376f9704e9a749e61def1de0ade9179d584d3f768e451bdce33c269b11` passed 16 real-Keychain standalone/managed cases, four TLS-event/offline-publication checks, and two preflight pause/resume checks. Backup: `/Users/archlich/Documents/Nexum-backups/ftp-capability-20261212-c3bab0b`.
+- External Desktop verified-TLS route remains a native acceptance gap; overall first-release candidate acceptance is still open.

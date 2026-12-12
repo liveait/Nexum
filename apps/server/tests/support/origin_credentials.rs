@@ -23,17 +23,19 @@ fn typed_anonymous_create_retry_restart_and_remove_use_real_ingress() {
     );
     let caps = server.call("server.capabilities", None);
     assert_eq!(caps["create_transfer"]["versions"], json!([1]));
-    assert_eq!(caps["ftp"]["transfer"], false);
+    assert_eq!(caps["ftp"]["transfer"], cfg!(target_os = "macos"));
     server.stop();
     let mut server = ServerProcess::start(dir.path());
     assert_eq!(server.call("task.get", Some(json!({"id":"ftp"}))), created);
     assert_eq!(server.call("task.list", None), json!([created]));
-    assert!(
-        server.request("task.queue", Some(json!({"id":"ftp"})))["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("FTP transfer unavailable")
-    );
+    if !cfg!(target_os = "macos") {
+        assert!(
+            server.request("task.queue", Some(json!({"id":"ftp"})))["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("FTP transfer unavailable")
+        );
+    }
     assert_eq!(server.task_state("ftp"), "Created");
     let receipt = completion_receipt_path(&CompletionContext::new("ftp", dir.path()));
     fs::create_dir_all(receipt.parent().unwrap()).unwrap();
