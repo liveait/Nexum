@@ -1,4 +1,4 @@
-//! Opt-in registration for the typed FTP session path. Synchronous task.start stays HTTP-only.
+//! macOS registers the typed FTP session path by default. Synchronous task.start stays HTTP-only.
 use super::*;
 use nexum_core::nexum_engine::{EngineAdapter, EngineCapabilities, EngineTask};
 
