@@ -48,6 +48,10 @@ On 2026-12-12, build an isolated native preview QA app on macOS arm64 from `532a
 
 This was a controlled preview QA build, not the final release candidate; the external-Server verified-TLS Desktop route was not natively tested in this run. The production capability change reports `ftp.transfer=true` only when the macOS FTP dispatcher is actually registered; other platforms remain `false`. First release still requires one candidate to pass the full HTTP(S), FTP, BT/Magnet and M0/M1/M3 acceptance.
 
+在代码提交 `c3bab0b` 上重新构建 Server／CLI release 产物，并核对 SHA-256：`nexum-server` 为 `d8d29656b77a6d170dd1dad415383145240a434958c040e30bb4df58ffbfc4a8`，`nexum-cli` 为 `1029c2376f9704e9a749e61def1de0ade9179d584d3f768e451bdce33c269b11`。新的 macOS `server.capabilities` 真实消费者矩阵通过 16 项，standalone TLS 和 managed pinned TLS 各 8 项；覆盖不受信 TLS、Keychain 认证、匿名、错误／缺失凭据、暂停后进程重启、取消、目标冲突保护、SHA-256、SQLite 终态和秘密哨兵。补测另通过 4 项事件／离线发布检查，分别扫描 18 条 TLS 事件，强退后源站离线恢复已准备的发布且无额外 RETR；两种模式在源站最终 `220` 问候期间暂停／恢复也通过。完整结果与 harness 副本保存在本机验收备份中。
+
+On code commit `c3bab0b`, rebuild the Server/CLI release artifacts and verify SHA-256: `nexum-server` is `d8d29656b77a6d170dd1dad415383145240a434958c040e30bb4df58ffbfc4a8`, and `nexum-cli` is `1029c2376f9704e9a749e61def1de0ade9179d584d3f768e451bdce33c269b11`. The updated macOS `server.capabilities` real-consumer matrix passed 16 cases: eight each for standalone TLS and managed pinned TLS. Coverage includes untrusted TLS, Keychain authentication, anonymous transfer, wrong/missing credentials, pause and process restart, cancellation, destination conflict protection, SHA-256, SQLite terminal state and secret sentinels. Four additional event/offline-publication checks passed, scanning 18 TLS events per mode and recovering a prepared publication after forced restart with the origin offline and no extra RETR. Preflight pause/resume during the origin's withheld final `220` greeting passed in both modes. Full results and harness copies are retained in the local acceptance backup.
+
 <a id="manual-release-checklist"></a>
 <a id="手动发布检查表"></a>
 
