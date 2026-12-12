@@ -43,9 +43,71 @@ Rust `1.85.0` 已安装，但最低版本检查失败。分别对上游 workspac
 
 Rust `1.85.0` is installed, but the minimum-version check failed. Running `cargo +1.85.0 check --locked` against both the upstream workspace lockfile and the consumer's newly generated lockfile caused Cargo to reject dependencies requiring Rust `1.86` through `1.95`, including `atoi 3.1.1`, `darling 0.24.1`, `leaky-bucket 1.1.4`, `parking_lot 0.13.0`, `serde_with 3.25.0` and `uuid 1.29.3`. The candidate's current locked dependency combinations therefore do not establish compatibility with the documented 1.85 minimum. An MSRV-compatible dependency lock and another check are required.
 
-临时锁文件 SHA-256 为 `791e5db3017417a767b061c6cf9547f97dda260ab74ee9b9f1116fd1ae2c130d`。`cargo metadata --locked` 检查到 350 个 registry package metadata 条目（含平台条件候选），315 个不同 crate/version 节点；350 个均声明 SPDX 许可证表达式，没有缺失表达式。解析树中包含 Unicode-3.0、MPL-2.0、CDLA-Permissive-2.0，以及 `r-efi` 的可选 LGPL-2.1-or-later 表达式。对 Cargo registry 解包目录的只读文件名检查发现 328/350 包含 `LICENSE*`、`COPYING*` 或 `NOTICE*` 文件，22 个没有这些文件；候选 `librqbit` crate 解包目录没有独立许可证文件，但固定上游仓库根目录包含 Apache-2.0 `LICENSE`。该检查没有逐份审阅或合成第三方 notices，notice 验收仍未完成。集成前须依据最终锁文件生成并审阅 notices，尤其确认可选多许可证表达式的实际使用范围及缺文件包所需文本。
+临时锁文件 SHA-256 为 `791e5db3017417a767b061c6cf9547f97dda260ab74ee9b9f1116fd1ae2c130d`。`cargo metadata --locked` 检查到 350 个 registry package metadata 条目（含平台条件候选），315 个不同 crate/version 节点；350 个均声明 SPDX 许可证表达式，没有缺失表达式。解析树中包含 Unicode-3.0、MPL-2.0、CDLA-Permissive-2.0，以及 `r-efi` 的可选 LGPL-2.1-or-later 表达式。以下可复现的只读文件名审计发现 328/350 包含 `LICENSE*`、`COPYING*` 或 `NOTICE*` 文件。22 个无匹配文件的 crate 是：`assert_cfg 0.1.0`、`gloo-timers 0.4.1`、`governor 0.10.4`、`jni 0.22.4`、`jni-macros 0.22.4`、`jni-sys-macros 0.4.1`、`librqbit 9.1.0`、`librqbit-bencode 9.1.0`、`librqbit-buffers 9.1.0`、`librqbit-clone-to-owned 9.1.0`、`librqbit-core 9.1.0`、`librqbit-dht 9.1.0`、`librqbit-lsd 9.1.0`、`librqbit-peer-protocol 9.1.0`、`librqbit-sha1-wrapper 9.1.0`、`librqbit-tracker-comms 9.1.0`、`librqbit-upnp 9.1.0`、`r-efi 5.3.0`、`r-efi 7.2.0`、`rustls-platform-verifier-android 0.2.0`、`winapi-i686-pc-windows-gnu 0.4.0`、`winapi-x86_64-pc-windows-gnu 0.4.0`。固定上游仓库根目录包含 Apache-2.0 `LICENSE`，但 registry 解包的 librqbit crate 没有独立许可证文件。
 
-The temporary lockfile SHA-256 is `791e5db3017417a767b061c6cf9547f97dda260ab74ee9b9f1116fd1ae2c130d`. `cargo metadata --locked` found 350 registry package metadata entries, including target-specific candidates, and 315 distinct crate/version nodes. All 350 declare SPDX license expressions, with none missing. The resolved graph includes Unicode-3.0, MPL-2.0, CDLA-Permissive-2.0 and an optional LGPL-2.1-or-later expression on `r-efi`. A read-only filename check of unpacked Cargo registry sources found `LICENSE*`, `COPYING*` or `NOTICE*` files in 328/350 packages; 22 had none. The unpacked `librqbit` crate had no separate license file, while the pinned upstream repository root contains its Apache-2.0 `LICENSE`. This check did not review individual texts or assemble third-party notices, so notice acceptance remains open. Before integration, generate and review notices for the final lockfile, including actual use of optional multi-license expressions and required text for packages without files.
+```bash
+cargo metadata --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml --locked --format-version 1 \
+  | jq -r '.packages[] | select(.source != null) | [.name,.version,.manifest_path] | @tsv' \
+  | while IFS="$(printf '\t')" read -r package_name package_version manifest_path; do
+      package_dir=${manifest_path%/*}
+      if ! find "$package_dir" -maxdepth 1 -type f \
+        \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) \
+        -print -quit | rg -q .; then
+        printf '%s\t%s\n' "$package_name" "$package_version"
+      fi
+    done
+```
+
+`cargo-about 0.9.3` 使用离线 registry 源为解析消费者生成 HTML 第三方许可证报告，包含 306 个 crate 和 100 个完整许可证文本条目；无依赖 crate 留下未解析许可证。生成文件 `/tmp/nexum-rqbit-notices.html` 为 506,205 字节，SHA-256 `0991f0c9840a37fc168b8506e4531bcfc08e56f261721d3b54b2aa7a696fc7dd`。审阅了报告中 CDLA-Permissive-2.0、MPL-2.0 与 Unicode-3.0 文本及对应 crate 归属。cargo-about 只对临时消费者根包警告缺少 license 字段。22 个无独立文件的依赖 crate 由 cargo-about 按 Cargo metadata 的 SPDX 表达式及可用本地/通用文本解析；最终分发仍需以产品目标平台和实际最终锁文件重生成报告，并由维护者确认缺文件 crate 的适用文本与 NOTICE 义务。`about.toml` 中的临时 accepted 列表和生成命令如下。
+
+```bash
+cargo install cargo-about --locked --features cli --root /tmp/nexum-cargo-about
+cd /tmp/nexum-rqbit-qual-cli
+/tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
+# Expand about.toml's accepted list to the values shown below before generation.
+/tmp/nexum-cargo-about/bin/cargo-about generate \
+  /Users/archlich/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cargo-about-0.9.3/resources/default.hbs \
+  --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml \
+  --config /tmp/nexum-rqbit-qual-cli/about.toml --locked --offline \
+  --output-file /tmp/nexum-rqbit-notices.html
+```
+
+```toml
+accepted = ["0BSD", "Apache-2.0", "BSL-1.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "LGPL-2.1-or-later", "MIT", "MIT-0", "MPL-2.0", "Unicode-3.0", "Unlicense", "Zlib"]
+```
+
+The temporary lockfile SHA-256 is `791e5db3017417a767b061c6cf9547f97dda260ab74ee9b9f1116fd1ae2c130d`. `cargo metadata --locked` found 350 registry package metadata entries, including target-specific candidates, and 315 distinct crate/version nodes. All 350 declare SPDX license expressions, with none missing. The resolved graph includes Unicode-3.0, MPL-2.0, CDLA-Permissive-2.0 and an optional LGPL-2.1-or-later expression on `r-efi`. The reproducible read-only filename audit below found `LICENSE*`, `COPYING*` or `NOTICE*` files in 328/350 packages. The 22 packages without a matching file were `assert_cfg 0.1.0`, `gloo-timers 0.4.1`, `governor 0.10.4`, `jni 0.22.4`, `jni-macros 0.22.4`, `jni-sys-macros 0.4.1`, `librqbit 9.1.0`, `librqbit-bencode 9.1.0`, `librqbit-buffers 9.1.0`, `librqbit-clone-to-owned 9.1.0`, `librqbit-core 9.1.0`, `librqbit-dht 9.1.0`, `librqbit-lsd 9.1.0`, `librqbit-peer-protocol 9.1.0`, `librqbit-sha1-wrapper 9.1.0`, `librqbit-tracker-comms 9.1.0`, `librqbit-upnp 9.1.0`, `r-efi 5.3.0`, `r-efi 7.2.0`, `rustls-platform-verifier-android 0.2.0`, `winapi-i686-pc-windows-gnu 0.4.0` and `winapi-x86_64-pc-windows-gnu 0.4.0`. The pinned upstream repository root contains the Apache-2.0 `LICENSE`, though the unpacked registry crate does not contain a separate license file.
+
+```bash
+cargo metadata --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml --locked --format-version 1 \
+  | jq -r '.packages[] | select(.source != null) | [.name,.version,.manifest_path] | @tsv' \
+  | while IFS="$(printf '\t')" read -r package_name package_version manifest_path; do
+      package_dir=${manifest_path%/*}
+      if ! find "$package_dir" -maxdepth 1 -type f \
+        \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) \
+        -print -quit | rg -q .; then
+        printf '%s\t%s\n' "$package_name" "$package_version"
+      fi
+    done
+```
+
+`cargo-about 0.9.3` generated an offline HTML third-party license report from the resolved consumer and unpacked registry sources. It contains 306 crates and 100 full license-text entries, with no dependency crate left without a resolved license. The generated `/tmp/nexum-rqbit-notices.html` is 506,205 bytes with SHA-256 `0991f0c9840a37fc168b8506e4531bcfc08e56f261721d3b54b2aa7a696fc7dd`. I inspected the CDLA-Permissive-2.0, MPL-2.0 and Unicode-3.0 texts and their associated crates. cargo-about warned only that the temporary consumer root package had no license field. The 22 crates without a separate file were resolved using Cargo SPDX metadata and available local/generic text by cargo-about. Before distribution, regenerate the report for product target platforms and the final integration lockfile, then have the maintainer confirm applicable texts and NOTICE obligations for crates without bundled files. The report command and temporary accepted-license configuration are shown below.
+
+```bash
+cargo install cargo-about --locked --features cli --root /tmp/nexum-cargo-about
+cd /tmp/nexum-rqbit-qual-cli
+/tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
+# Expand about.toml's accepted list to the values shown below before generation.
+/tmp/nexum-cargo-about/bin/cargo-about generate \
+  /Users/archlich/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cargo-about-0.9.3/resources/default.hbs \
+  --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml \
+  --config /tmp/nexum-rqbit-qual-cli/about.toml --locked --offline \
+  --output-file /tmp/nexum-rqbit-notices.html
+```
+
+```toml
+accepted = ["0BSD", "Apache-2.0", "BSL-1.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "LGPL-2.1-or-later", "MIT", "MIT-0", "MPL-2.0", "Unicode-3.0", "Unlicense", "Zlib"]
+```
 
 二进制估算使用两个独立最小 Tokio CLI：基线入口启动当前 Tokio runtime；候选入口执行 `Session::new(std::env::temp_dir()).await`，随后 `session.stop().await`。两项目均以 `tokio = { version = "1", features = ["rt-multi-thread", "macros"] }` 构建，候选额外声明固定 `librqbit` 依赖及特性。均以同一主机默认 release profile 编译，未另加 strip、LTO 或 Nexum 功能。创建两个项目后执行 `cargo add` 与 `cargo build --release --locked`，再以 `stat -f '%N %z bytes' <baseline-binary> <candidate-binary>` 测量。得到基线 705,792 字节、候选 13,603,568 字节，差值 12,897,776 字节，约 12.30 MiB（12.90 MB 十进制）。这只是该最小链接 CLI 的估算，不是 Nexum 实际 bundle 增量；不含产品 feature 汇合、符号剥离、签名或安装包测量。
 
@@ -83,4 +145,4 @@ The baseline entry point is `#[tokio::main] async fn main() { let _runtime = tok
 
 结论：可将该 SHA 保留为有条件的 B1 依赖候选，stable macOS arm64 编译和体积估算通过；当前 Rust 1.85 依赖组合检查失败，许可证声明齐全但正式 notices 仍待集成锁文件确认。拒绝直接进入 B2。只有当自有 wrapper 对 piece 错误实施不可绕过的 fatal/error-propagation 屏障，并拥有可证明的 worker quiescence／join 屏障后，才重新资格审查 B2。若 wrapper 无法在固定 API 上做到这两点，再评估上游补丁／维护 fork 或替代库。此结论不完成 B1、B2 或 M6。
 
-Decision: retain this SHA as a conditional B1 dependency candidate because the stable macOS arm64 compile and size estimate passed. The current Rust 1.85 dependency combination failed, and declared license metadata is complete while formal notices remain to be confirmed against an integration lockfile. Reject direct B2 entry. Requalify for B2 only after a Nexum-owned wrapper provides a non-bypassable fatal/error-propagation barrier for piece errors and a provable worker-quiescence/join barrier. If the wrapper cannot establish both over the pinned API, evaluate an upstream patch/maintained fork or an alternative library. This does not complete B1, B2 or M6.
+Decision: retain this SHA as a conditional B1 dependency candidate because the stable macOS arm64 compile, temporary offline third-party license report and size estimate passed. The current Rust 1.85 dependency combination failed; product-target and final-lockfile notice review remains. Reject direct B2 entry. Requalify for B2 only after a Nexum-owned wrapper provides a non-bypassable fatal/error-propagation barrier for piece errors and a provable worker-quiescence/join barrier. If the wrapper cannot establish both over the pinned API, evaluate an upstream patch/maintained fork or an alternative library. This does not complete B1, B2 or M6.

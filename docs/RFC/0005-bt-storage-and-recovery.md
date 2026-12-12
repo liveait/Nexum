@@ -257,9 +257,9 @@ The isolated dependency compile passes on 2026-11-07; RFC 0004 records environme
 | B3 恢复与安全发布 / Recovery and safe publication | SIGKILL 后逐片重验、损坏片重取、预分配进度、Ready／RPC、目录冲突、SQLite 拒写、离线 manifest 恢复和取消／发布竞态。 / Crash rehash, corrupt-piece fetching, preallocation progress, readiness/RPC, reservations, database failure, offline manifests and cancel/publication races. |
 | B4 原生全链路 / Native end to end | 同一候选 `.torrent`／真实 Magnet metadata／文件选择、两种 Server 模式和切换隔离、控制、上传统计、重开、选中文件哈希与目录内容。 / One candidate validates imports, actual Magnet metadata, selection, both Server modes/switching, controls, upload stats, relaunch and output hashes/tree. |
 
-固定依赖资格检查记录了 `librqbit 9.1.0` 的解析特性、MSRV、许可证 metadata、macOS arm64 编译、最小 CLI 体积估算和源码阻断。当前拒绝直接进入 B2，直到 Nexum wrapper 证明 piece 错误传播与 worker quiescence 屏障；B1／M6 不因此关闭。[资格检查记录](0005-librqbit-qualification.md)
+固定依赖资格检查记录了 `librqbit 9.1.0` 的解析特性、MSRV、许可证 metadata／离线报告、macOS arm64 编译、最小 CLI 体积估算和源码阻断。Rust 1.85 组合验证及最终产品锁文件／目标平台 notices 仍有缺口。当前拒绝直接进入 B2，直到 Nexum wrapper 证明 piece 错误传播与 worker quiescence 屏障；B1／M6 不因此关闭。[资格检查记录](0005-librqbit-qualification.md)
 
-The pinned dependency qualification records resolved `librqbit 9.1.0` features, MSRV, license metadata, macOS arm64 compile, minimal CLI size estimate and source blockers. Direct B2 entry is currently rejected until a Nexum wrapper proves piece-error propagation and worker-quiescence barriers. B1/M6 remain open. [Qualification record](0005-librqbit-qualification.md)
+The pinned dependency qualification records resolved `librqbit 9.1.0` features, MSRV, license metadata/offline report, macOS arm64 compile, minimal CLI size estimate and source blockers. Rust 1.85 compatibility and final product lockfile/target-platform notice review remain open. Direct B2 entry is rejected until a Nexum wrapper proves piece-error propagation and worker-quiescence barriers. B1/M6 remain open. [Qualification record](0005-librqbit-qualification.md)
 
 fixture 使用自生成固定字节、受控 seeder／HTTP／UDP Tracker；Magnet 必须从 peer 获取 BEP 9 元数据，不能偷渡本地已知 metainfo。覆盖恶意路径、同内容不同身份、元数据超大／卡住、私有种子网络策略、空文件、padding 及未选数据不发布。Rust 实现运行完整 fmt／workspace all-targets check／workspace test／Clippy，含 Server unit／managed／persistence；固定 SHA 独立审查、最新 base/head 与实际合并 main CI，Desktop 另做前端及原生验收。
 
