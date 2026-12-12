@@ -264,3 +264,22 @@ fn compact_peers(bytes: &[u8], ipv4: bool) -> Result<Vec<SocketAddr>, Error> {
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announce_serializes_supplied_key_and_peer_limit() {
+        let identity = crate::magnet::parse_magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap();
+        let key = [0x12, 0x34, 0x56, 0x78];
+        let packet = announce_request(identity, [0; 20], [0; 4], key, b"").unwrap();
+
+        assert_eq!(&packet[88..92], &key);
+        assert_eq!(&packet[92..96], &(MAX_PEERS as u32).to_be_bytes());
+        assert_eq!(MAX_PEERS, 32);
+    }
+}
