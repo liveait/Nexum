@@ -318,6 +318,37 @@ fn start_peer(
     (address.to_string(), connected, closed, worker)
 }
 
+fn start_stalled_handshake_peer(
+    info_hash: String,
+    peer_id: Receiver<Vec<u8>>,
+) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (handshake_received_tx, handshake_received) = mpsc::channel();
+    let (closed_tx, closed) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let mut handshake = [0; 68];
+        peer.read_exact(&mut handshake).unwrap();
+        assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
+        assert_eq!(hex(&handshake[28..48]), info_hash);
+        assert_eq!(
+            handshake[48..68],
+            peer_id.recv_timeout(Duration::from_secs(3)).unwrap()
+        );
+        handshake_received_tx.send(()).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            peer.read(&mut byte).unwrap(),
+            0,
+            "cancel must close a peer blocked before its handshake reply"
+        );
+        closed_tx.send(()).unwrap();
+    });
+    (address.to_string(), handshake_received, closed, worker)
+}
+
 fn read_peer_frame(peer: &mut TcpStream) -> Vec<u8> {
     let mut length = [0; 4];
     peer.read_exact(&mut length).unwrap();
@@ -379,6 +410,11 @@ fn tracker_fixture(
         assert_eq!(u64::from_be_bytes(request[64..72].try_into().unwrap()), 1);
         assert_eq!(u64::from_be_bytes(request[72..80].try_into().unwrap()), 0);
         assert_eq!(u32::from_be_bytes(request[80..84].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_be_bytes(request[92..96].try_into().unwrap()),
+            32,
+            "announce requests at most 32 raw peers"
+        );
         assert_eq!(u16::from_be_bytes(request[96..98].try_into().unwrap()), 0);
         assert_eq!(request[98], 2, "BEP 41 URLData extension type");
         assert_eq!(request[99] as usize, expected_url_data.len());
@@ -680,7 +716,7 @@ fn standalone_cli_rejects_tracker_returned_peer_without_separate_peer_authorizat
 }
 
 #[test]
-fn standalone_cli_cancels_while_peer_handshake_is_stalled_and_redacts_input() {
+fn standalone_cli_cancels_during_metadata_reception_and_redacts_input() {
     let dir = TestDir::new();
     let (info_hash, raw_info) = identity();
     let (peer_id_tx, peer_id_rx) = mpsc::channel();
@@ -761,6 +797,189 @@ fn standalone_cli_cancels_while_peer_handshake_is_stalled_and_redacts_input() {
     assert_no_inspection_persistence(
         &dir,
         &["cancel-sentinel", TOKEN, &tracker_address, &peer_address],
+    );
+}
+
+#[test]
+fn standalone_cli_cancels_before_peer_handshake_reply_and_reuses_capacity_after_join() {
+    let dir = TestDir::new();
+    let (info_hash, _) = identity();
+    let (first_peer_id_tx, first_peer_id_rx) = mpsc::channel();
+    let (peer_address, handshake_received, peer_closed, peer_worker) =
+        start_stalled_handshake_peer(info_hash.clone(), first_peer_id_rx);
+    let (first_tracker, first_announced, first_tracker_worker) = tracker_fixture(
+        info_hash.clone(),
+        b"/announce?token=handshake-wait-sentinel".to_vec(),
+        Some(peer_address.clone()),
+        first_peer_id_tx,
+    );
+    let second = waiting_tracker_fixture();
+    let third = waiting_tracker_fixture();
+    let tracker_endpoints = [&first_tracker, &second.0, &third.0]
+        .into_iter()
+        .map(|address| format!("127.0.0.1:{}", address.rsplit_once(':').unwrap().1))
+        .collect::<Vec<_>>();
+    dir.configure_server(&tracker_endpoints, std::slice::from_ref(&peer_address));
+    let mut server = StandaloneServer::start(&dir);
+    let cli = cli_binary();
+    let begin_args = [
+        "torrent",
+        "inspect-magnet-tracker-begin",
+        "--stdin",
+        "--tracker-index",
+        "0",
+    ];
+    let first_output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &begin_args,
+        Some(&magnet(
+            &[format!(
+                "udp://{first_tracker}/announce?token=handshake-wait-sentinel"
+            )],
+            &info_hash,
+        )),
+        true,
+    );
+    assert!(
+        first_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first_output.stderr)
+    );
+    first_announced
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap();
+    handshake_received
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap();
+    let first_id = serde_json::from_slice::<Value>(&first_output.stdout).unwrap()["inspection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let second_output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &begin_args,
+        Some(&magnet(
+            &[format!("udp://{}/announce?token=second", second.0)],
+            &info_hash,
+        )),
+        true,
+    );
+    assert!(
+        second_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second_output.stderr)
+    );
+    second.1.recv_timeout(Duration::from_secs(3)).unwrap();
+    let second_id =
+        serde_json::from_slice::<Value>(&second_output.stdout).unwrap()["inspection_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let third_blocked = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &begin_args,
+        Some(&magnet(
+            &[format!("udp://{}/announce?token=third-blocked", third.0)],
+            &info_hash,
+        )),
+        true,
+    );
+    assert!(!third_blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&third_blocked.stderr)
+            .contains("inspection resource limit reached")
+    );
+    assert!(third.1.recv_timeout(Duration::from_millis(100)).is_err());
+
+    let cancel = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &["torrent", "inspect-cancel", &first_id],
+        None,
+        true,
+    );
+    assert!(
+        cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    peer_closed.recv_timeout(Duration::from_secs(3)).unwrap();
+    peer_worker.join().unwrap();
+
+    let third_output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &begin_args,
+        Some(&magnet(
+            &[format!("udp://{}/announce?token=third", third.0)],
+            &info_hash,
+        )),
+        true,
+    );
+    assert!(
+        third_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&third_output.stderr)
+    );
+    third.1.recv_timeout(Duration::from_secs(3)).unwrap();
+    let third_id = serde_json::from_slice::<Value>(&third_output.stdout).unwrap()["inspection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for id in [&second_id, &third_id] {
+        let output = run_cli(
+            &cli,
+            &dir,
+            &server,
+            &["torrent", "inspect-cancel", id],
+            None,
+            true,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    second.2.send(()).unwrap();
+    third.2.send(()).unwrap();
+    first_tracker_worker.join().unwrap();
+    second.3.join().unwrap();
+    third.3.join().unwrap();
+
+    for output in [
+        &first_output,
+        &second_output,
+        &third_blocked,
+        &cancel,
+        &third_output,
+    ] {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("handshake-wait-sentinel"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("handshake-wait-sentinel"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
+    }
+    assert!(!server.stderr().contains("handshake-wait-sentinel"));
+    assert!(!server.stderr().contains(&peer_address));
+    server.stop();
+    assert_no_inspection_persistence(
+        &dir,
+        &[
+            "handshake-wait-sentinel",
+            "third-blocked",
+            TOKEN,
+            &peer_address,
+        ],
     );
 }
 
