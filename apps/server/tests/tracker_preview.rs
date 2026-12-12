@@ -275,7 +275,7 @@ fn magnet(trackers: &[String], hash: &str) -> String {
 fn start_peer(
     info_hash: String,
     raw_info: Vec<u8>,
-    peer_id: Receiver<Vec<u8>>,
+    peer_id: Option<Receiver<Vec<u8>>>,
     stalled: bool,
 ) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
     start_peer_with_attempt_observer(info_hash, raw_info, peer_id, stalled, None)
@@ -284,7 +284,7 @@ fn start_peer(
 fn start_peer_with_attempt_observer(
     info_hash: String,
     raw_info: Vec<u8>,
-    peer_id: Receiver<Vec<u8>>,
+    peer_id: Option<Receiver<Vec<u8>>>,
     stalled: bool,
     attempt_observer: Option<(usize, mpsc::Sender<PeerEvent>)>,
 ) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
@@ -305,10 +305,12 @@ fn start_peer_with_attempt_observer(
         peer.read_exact(&mut handshake).unwrap();
         assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
         assert_eq!(hex(&handshake[28..48]), info_hash);
-        assert_eq!(
-            handshake[48..68],
-            peer_id.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap()
-        );
+        if let Some(peer_id) = peer_id {
+            assert_eq!(
+                handshake[48..68],
+                peer_id.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap()
+            );
+        }
         peer.write_all(&handshake).unwrap();
 
         assert_eq!(
@@ -645,7 +647,7 @@ fn standalone_cli_selects_tracker_and_verifies_actual_bep9_metadata() {
     let (info_hash, raw_info) = identity();
     let (peer_id_tx, peer_id_rx) = mpsc::channel();
     let (peer_address, peer_connected, peer_closed, peer_worker) =
-        start_peer(info_hash.clone(), raw_info.clone(), peer_id_rx, false);
+        start_peer(info_hash.clone(), raw_info.clone(), Some(peer_id_rx), false);
     let url_data = format!("/announce?token={PASSKEY}").into_bytes();
     let unselected_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     unselected_socket.set_nonblocking(true).unwrap();
@@ -727,6 +729,77 @@ fn standalone_cli_selects_tracker_and_verifies_actual_bep9_metadata() {
 }
 
 #[test]
+fn standalone_cli_explicit_peer_ignores_allowlisted_tracker_in_magnet() {
+    let dir = TestDir::new();
+    let (info_hash, raw_info) = identity();
+    let (peer_address, peer_connected, peer_closed, peer_worker) =
+        start_peer(info_hash.clone(), raw_info, None, false);
+    let tracker_trap = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tracker_trap.set_nonblocking(true).unwrap();
+    let tracker_address = tracker_trap.local_addr().unwrap().to_string();
+    let tracker_uri = format!("udp://{tracker_address}/announce?token={PASSKEY}");
+    dir.configure_server(
+        std::slice::from_ref(&tracker_address),
+        std::slice::from_ref(&peer_address),
+    );
+    let mut server = StandaloneServer::start(&dir);
+    let cli = cli_binary();
+    let source = magnet(std::slice::from_ref(&tracker_uri), &info_hash);
+    let output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &["torrent", "inspect-magnet", "--stdin", &peer_address],
+        Some(&source),
+        true,
+    );
+    assert!(
+        output.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    peer_connected.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_closed.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_worker.join().unwrap();
+    assert!(matches!(
+        tracker_trap.recv_from(&mut [0; 1400]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["info_hash"], info_hash);
+    assert_eq!(result["total_bytes"], 3);
+    assert_eq!(result["files"][0]["path"], json!(["a.txt"]));
+    for value in [
+        PASSKEY,
+        TOKEN,
+        tracker_address.as_str(),
+        peer_address.as_str(),
+    ] {
+        for output in [&output.stdout, &output.stderr] {
+            assert!(
+                !String::from_utf8_lossy(output).contains(value),
+                "CLI output leaked {value}"
+            );
+        }
+    }
+    server.stop();
+    let server_stderr = server.stderr();
+    for value in [
+        PASSKEY,
+        TOKEN,
+        tracker_address.as_str(),
+        peer_address.as_str(),
+    ] {
+        assert!(
+            !server_stderr.contains(value),
+            "Server stderr leaked {value}"
+        );
+    }
+    assert_no_inspection_persistence(&dir, &[PASSKEY, TOKEN, &tracker_address, &peer_address]);
+}
+
+#[test]
 fn standalone_cli_rejects_announce_with_invalid_compact_ipv4_stride() {
     assert_standalone_tracker_announce_error(vec![0x7f], "invalid_tracker_reply");
 }
@@ -756,7 +829,7 @@ fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
         start_peer_with_attempt_observer(
             info_hash.clone(),
             wrong_info,
-            wrong_peer_id_rx,
+            Some(wrong_peer_id_rx),
             false,
             Some((1, events_tx.clone())),
         );
@@ -769,7 +842,7 @@ fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
         start_peer_with_attempt_observer(
             info_hash.clone(),
             raw_info,
-            valid_peer_id_rx,
+            Some(valid_peer_id_rx),
             false,
             Some((4, events_tx.clone())),
         );
@@ -1045,7 +1118,7 @@ fn standalone_cli_cancels_during_metadata_reception_and_redacts_input() {
     let (info_hash, raw_info) = identity();
     let (peer_id_tx, peer_id_rx) = mpsc::channel();
     let (peer_address, peer_connected, peer_closed, peer_worker) =
-        start_peer(info_hash.clone(), raw_info, peer_id_rx, true);
+        start_peer(info_hash.clone(), raw_info, Some(peer_id_rx), true);
     let (tracker_address, announced, tracker_worker) = tracker_fixture(
         info_hash.clone(),
         b"/announce?token=cancel-sentinel".to_vec(),
