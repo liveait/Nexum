@@ -19,6 +19,12 @@ const FIXTURE_PEER_WAIT: Duration = Duration::from_secs(20);
 const FIXTURE_RELEASE_WAIT: Duration = Duration::from_secs(25);
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, PartialEq, Eq)]
+enum PeerEvent {
+    Accepted(usize),
+    Closed(usize),
+}
+
 struct TestDir {
     root: PathBuf,
     data: PathBuf,
@@ -280,7 +286,7 @@ fn start_peer_with_attempt_observer(
     raw_info: Vec<u8>,
     peer_id: Receiver<Vec<u8>>,
     stalled: bool,
-    attempt_observer: Option<mpsc::Sender<()>>,
+    attempt_observer: Option<(usize, mpsc::Sender<PeerEvent>)>,
 ) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(false).unwrap();
@@ -289,8 +295,8 @@ fn start_peer_with_attempt_observer(
     let (closed_tx, closed) = mpsc::channel();
     let worker = thread::spawn(move || {
         let (mut peer, _) = listener.accept().unwrap();
-        if let Some(attempt_observer) = attempt_observer {
-            attempt_observer.send(()).unwrap();
+        if let Some((index, observer)) = &attempt_observer {
+            observer.send(PeerEvent::Accepted(*index)).unwrap();
         }
         peer.set_read_timeout(Some(FIXTURE_PEER_WAIT)).unwrap();
         peer.set_write_timeout(Some(Duration::from_secs(3)))
@@ -332,6 +338,9 @@ fn start_peer_with_attempt_observer(
             0,
             "inspector must close peer socket"
         );
+        if let Some((index, observer)) = &attempt_observer {
+            observer.send(PeerEvent::Closed(*index)).unwrap();
+        }
         closed_tx.send(()).unwrap();
     });
     (address.to_string(), connected, closed, worker)
@@ -370,21 +379,29 @@ fn start_stalled_handshake_peer(
 
 fn start_quick_failure_peer(
     info_hash: String,
-    attempt_observer: mpsc::Sender<()>,
+    index: usize,
+    attempt_observer: mpsc::Sender<PeerEvent>,
 ) -> (String, Receiver<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (attempted_tx, attempted) = mpsc::channel();
     let worker = thread::spawn(move || {
         let (mut peer, _) = listener.accept().unwrap();
-        attempt_observer.send(()).unwrap();
+        attempt_observer.send(PeerEvent::Accepted(index)).unwrap();
         peer.set_read_timeout(Some(FIXTURE_PEER_WAIT)).unwrap();
         let mut handshake = [0; 68];
         peer.read_exact(&mut handshake).unwrap();
         assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
         assert_eq!(hex(&handshake[28..48]), info_hash);
         attempted_tx.send(()).unwrap();
-        // Closing before replying makes the caller exercise quick peer fallback.
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            peer.read(&mut byte).unwrap(),
+            0,
+            "inspector must close the failed peer socket"
+        );
+        attempt_observer.send(PeerEvent::Closed(index)).unwrap();
     });
     (address.to_string(), attempted, worker)
 }
@@ -633,7 +650,7 @@ fn standalone_cli_selects_tracker_and_verifies_actual_bep9_metadata() {
 fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
     let dir = TestDir::new();
     let (info_hash, raw_info) = identity();
-    let (attempt_tx, attempt_rx) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
     let mut wrong_info = raw_info.clone();
     let name_offset = wrong_info
         .windows(b"a.txt".len())
@@ -648,12 +665,12 @@ fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
             wrong_info,
             wrong_peer_id_rx,
             false,
-            Some(attempt_tx.clone()),
+            Some((1, events_tx.clone())),
         );
     let (second_peer, second_attempted, second_peer_worker) =
-        start_quick_failure_peer(info_hash.clone(), attempt_tx.clone());
+        start_quick_failure_peer(info_hash.clone(), 2, events_tx.clone());
     let (third_peer, third_attempted, third_peer_worker) =
-        start_quick_failure_peer(info_hash.clone(), attempt_tx.clone());
+        start_quick_failure_peer(info_hash.clone(), 3, events_tx.clone());
     let (valid_peer_id_tx, valid_peer_id_rx) = mpsc::channel();
     let (fourth_peer, fourth_peer_connected, fourth_peer_closed, fourth_peer_worker) =
         start_peer_with_attempt_observer(
@@ -661,8 +678,9 @@ fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
             raw_info,
             valid_peer_id_rx,
             false,
-            Some(attempt_tx.clone()),
+            Some((4, events_tx.clone())),
         );
+    drop(events_tx);
     let fifth_trap = TcpListener::bind("127.0.0.1:0").unwrap();
     fifth_trap.set_nonblocking(true).unwrap();
     let fifth_peer = fifth_trap.local_addr().unwrap().to_string();
@@ -736,7 +754,27 @@ fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
     second_peer_worker.join().unwrap();
     third_peer_worker.join().unwrap();
     fourth_peer_worker.join().unwrap();
-    assert_eq!(attempt_rx.try_iter().count(), 4);
+    let events = events_rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        vec![
+            PeerEvent::Accepted(1),
+            PeerEvent::Closed(1),
+            PeerEvent::Accepted(2),
+            PeerEvent::Closed(2),
+            PeerEvent::Accepted(3),
+            PeerEvent::Closed(3),
+            PeerEvent::Accepted(4),
+            PeerEvent::Closed(4),
+        ],
+        "Tracker peers must be attempted and closed sequentially, with at most four attempts"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, PeerEvent::Accepted(5) | PeerEvent::Closed(5))),
+        "the fifth peer must not receive an event"
+    );
 
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["info_hash"], info_hash);
