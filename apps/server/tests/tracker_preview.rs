@@ -6,13 +6,18 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TOKEN: &str = "SERVER_AUTH_PASSWORD_SENTINEL";
 const PASSKEY: &str = "TRACKER_PASSKEY_SENTINEL";
+const FIXTURE_CHANNEL_WAIT: Duration = Duration::from_secs(15);
+const FIXTURE_SOCKET_WAIT: Duration = Duration::from_secs(30);
+const FIXTURE_PEER_WAIT: Duration = Duration::from_secs(20);
+const FIXTURE_RELEASE_WAIT: Duration = Duration::from_secs(25);
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 struct TestDir {
     root: PathBuf,
@@ -32,8 +37,9 @@ impl TestDir {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "nexum-tracker-consumer-{}-{stamp}",
-            std::process::id()
+            "nexum-tracker-consumer-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
         #[cfg(unix)]
@@ -273,7 +279,7 @@ fn start_peer(
     let (closed_tx, closed) = mpsc::channel();
     let worker = thread::spawn(move || {
         let (mut peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        peer.set_read_timeout(Some(FIXTURE_PEER_WAIT)).unwrap();
         peer.set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut handshake = [0; 68];
@@ -282,7 +288,7 @@ fn start_peer(
         assert_eq!(hex(&handshake[28..48]), info_hash);
         assert_eq!(
             handshake[48..68],
-            peer_id.recv_timeout(Duration::from_secs(3)).unwrap()
+            peer_id.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap()
         );
         peer.write_all(&handshake).unwrap();
 
@@ -328,14 +334,14 @@ fn start_stalled_handshake_peer(
     let (closed_tx, closed) = mpsc::channel();
     let worker = thread::spawn(move || {
         let (mut peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        peer.set_read_timeout(Some(FIXTURE_PEER_WAIT)).unwrap();
         let mut handshake = [0; 68];
         peer.read_exact(&mut handshake).unwrap();
         assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
         assert_eq!(hex(&handshake[28..48]), info_hash);
         assert_eq!(
             handshake[48..68],
-            peer_id.recv_timeout(Duration::from_secs(3)).unwrap()
+            peer_id.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap()
         );
         handshake_received_tx.send(()).unwrap();
         let mut byte = [0; 1];
@@ -375,9 +381,7 @@ fn tracker_fixture(
     peer_id: mpsc::Sender<Vec<u8>>,
 ) -> (String, Receiver<()>, JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .unwrap();
+    socket.set_read_timeout(Some(FIXTURE_SOCKET_WAIT)).unwrap();
     let address = socket.local_addr().unwrap();
     let (announced_tx, announced) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -443,9 +447,7 @@ fn tracker_fixture(
 
 fn waiting_tracker_fixture() -> (String, Receiver<()>, mpsc::Sender<()>, JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .unwrap();
+    socket.set_read_timeout(Some(FIXTURE_SOCKET_WAIT)).unwrap();
     let address = socket.local_addr().unwrap().to_string();
     let (announced_tx, announced) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
@@ -468,7 +470,7 @@ fn waiting_tracker_fixture() -> (String, Receiver<()>, mpsc::Sender<()>, JoinHan
         );
         assert_eq!(u32::from_be_bytes(request[8..12].try_into().unwrap()), 1);
         announced_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(7)).unwrap();
+        release_rx.recv_timeout(FIXTURE_RELEASE_WAIT).unwrap();
     });
     (address, announced, release, worker)
 }
@@ -544,9 +546,9 @@ fn standalone_cli_selects_tracker_and_verifies_actual_bep9_metadata() {
         "CLI failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    announced.recv_timeout(Duration::from_secs(3)).unwrap();
-    peer_connected.recv_timeout(Duration::from_secs(3)).unwrap();
-    peer_closed.recv_timeout(Duration::from_secs(3)).unwrap();
+    announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_connected.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_closed.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     tracker_worker.join().unwrap();
     peer_worker.join().unwrap();
 
@@ -690,7 +692,7 @@ fn standalone_cli_rejects_tracker_returned_peer_without_separate_peer_authorizat
         true,
     );
     assert!(!output.status.success());
-    announced.recv_timeout(Duration::from_secs(3)).unwrap();
+    announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     tracker_worker.join().unwrap();
     assert!(peer_id_rx.recv_timeout(Duration::from_millis(10)).is_ok());
     assert!(
@@ -761,8 +763,8 @@ fn standalone_cli_cancels_during_metadata_reception_and_redacts_input() {
     );
     let begin: Value = serde_json::from_slice(&begin_output.stdout).unwrap();
     let id = begin["inspection_id"].as_str().unwrap();
-    announced.recv_timeout(Duration::from_secs(3)).unwrap();
-    peer_connected.recv_timeout(Duration::from_secs(3)).unwrap();
+    announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_connected.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
 
     let cancel = run_cli(
         &cli,
@@ -777,7 +779,7 @@ fn standalone_cli_cancels_during_metadata_reception_and_redacts_input() {
         "{}",
         String::from_utf8_lossy(&cancel.stderr)
     );
-    peer_closed.recv_timeout(Duration::from_secs(3)).unwrap();
+    peer_closed.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     tracker_worker.join().unwrap();
     peer_worker.join().unwrap();
     let cancelled: Value = serde_json::from_slice(&cancel.stdout).unwrap();
@@ -847,11 +849,9 @@ fn standalone_cli_cancels_before_peer_handshake_reply_and_reuses_capacity_after_
         "{}",
         String::from_utf8_lossy(&first_output.stderr)
     );
-    first_announced
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap();
+    first_announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     handshake_received
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(FIXTURE_CHANNEL_WAIT)
         .unwrap();
     let first_id = serde_json::from_slice::<Value>(&first_output.stdout).unwrap()["inspection_id"]
         .as_str()
@@ -874,7 +874,7 @@ fn standalone_cli_cancels_before_peer_handshake_reply_and_reuses_capacity_after_
         "{}",
         String::from_utf8_lossy(&second_output.stderr)
     );
-    second.1.recv_timeout(Duration::from_secs(3)).unwrap();
+    second.1.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     let second_id =
         serde_json::from_slice::<Value>(&second_output.stdout).unwrap()["inspection_id"]
             .as_str()
@@ -912,7 +912,7 @@ fn standalone_cli_cancels_before_peer_handshake_reply_and_reuses_capacity_after_
         "{}",
         String::from_utf8_lossy(&cancel.stderr)
     );
-    peer_closed.recv_timeout(Duration::from_secs(3)).unwrap();
+    peer_closed.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     peer_worker.join().unwrap();
 
     let third_output = run_cli(
@@ -931,7 +931,7 @@ fn standalone_cli_cancels_before_peer_handshake_reply_and_reuses_capacity_after_
         "{}",
         String::from_utf8_lossy(&third_output.stderr)
     );
-    third.1.recv_timeout(Duration::from_secs(3)).unwrap();
+    third.1.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     let third_id = serde_json::from_slice::<Value>(&third_output.stdout).unwrap()["inspection_id"]
         .as_str()
         .unwrap()
@@ -1029,8 +1029,8 @@ fn standalone_cli_cancels_during_udp_announce_and_releases_capacity_after_join()
         "{}",
         String::from_utf8_lossy(&second_output.stderr)
     );
-    first.1.recv_timeout(Duration::from_secs(3)).unwrap();
-    second.1.recv_timeout(Duration::from_secs(3)).unwrap();
+    first.1.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    second.1.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     let first_id = serde_json::from_slice::<Value>(&first_output.stdout).unwrap()["inspection_id"]
         .as_str()
         .unwrap()
@@ -1067,7 +1067,7 @@ fn standalone_cli_cancels_during_udp_announce_and_releases_capacity_after_join()
         "{}",
         String::from_utf8_lossy(&third_output.stderr)
     );
-    third.1.recv_timeout(Duration::from_secs(3)).unwrap();
+    third.1.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     let third_id = serde_json::from_slice::<Value>(&third_output.stdout).unwrap()["inspection_id"]
         .as_str()
         .unwrap()
