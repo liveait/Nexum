@@ -459,6 +459,10 @@ Motrix features such as automatic Tracker lists, UPnP/NAT-PMP, upload limits, la
 
 **B1 offline-import slice (base `aaa6c7a6`).** Implement bounded strict v1 metainfo checking, temporary asynchronous inspection, cancel/expiry/shutdown joins and real Server RPC/CLI content upload. It returns infohash/files/padding without tracker/peer traffic or download tasks. Magnet metadata, librqbit, BT transfers and selected-file task creation remain later work; B1/M6 stay open. Retain FTP credentials/redaction, pause-progress P2 and platform-publication gates. The implementation PR binds fixed-SHA review, direct/real-consumer tests, full checks and CI before/after merge.
 
+**B1 固定依赖资格检查（基线 `1a7f76c7`）**。固定 `librqbit 9.1.0`／上游 SHA `4309d38769ef93f6ee4f01a1ab147009a197fa8f`，stable macOS arm64 隔离检查通过；Rust 1.85 解析依赖检查失败，metadata 许可证表达式完整，正式 notices 待最终集成锁文件生成审阅。最小 CLI 增量估算约 12.90 MB，不代表 Nexum bundle delta。确认 piece-completion 存储错误被吞及 `Session::stop` 仅固定等待一秒、未 join worker；拒绝直接进入 B2，需先验证 Nexum wrapper 的错误传播和 quiescence 屏障。此文档包不改产品依赖、不关闭 B1／B2／M6。[资格检查记录](RFC/0005-librqbit-qualification.md)
+
+**B1 pinned dependency qualification (base `1a7f76c7`).** Pin `librqbit 9.1.0`/upstream SHA `4309d38769ef93f6ee4f01a1ab147009a197fa8f`. The isolated stable macOS arm64 check passed; the Rust 1.85 resolved-dependency check failed. SPDX license expressions are present, while formal notices still need generation/review from the final integration lockfile. The minimal CLI delta estimates about 12.90 MB and is not a Nexum bundle delta. Confirmed swallowed piece-completion storage errors and `Session::stop`'s fixed one-second wait without worker joins. Reject direct B2 entry until a Nexum wrapper verifies error propagation and quiescence barriers. This documentation package changes no product dependency and closes none of B1/B2/M6. [Qualification record](RFC/0005-librqbit-qualification.md)
+
 该只读切片接受 Unicode 折叠表版本预检 P2，具体字符对及原因见 RFC 0005；B2 接线前必须同步表或验证目标文件系统拒绝，不把导入结果当作安全写入证明。
 
 The read-only slice accepts the Unicode-table precheck P2 documented in RFC 0005. Synchronize tables or verify target-filesystem rejection before B2 wiring; imported metadata is not safe-write proof.
