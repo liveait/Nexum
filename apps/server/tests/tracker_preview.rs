@@ -19,6 +19,12 @@ const FIXTURE_PEER_WAIT: Duration = Duration::from_secs(20);
 const FIXTURE_RELEASE_WAIT: Duration = Duration::from_secs(25);
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, PartialEq, Eq)]
+enum PeerEvent {
+    Accepted(usize),
+    Closed(usize),
+}
+
 struct TestDir {
     root: PathBuf,
     data: PathBuf,
@@ -272,6 +278,16 @@ fn start_peer(
     peer_id: Receiver<Vec<u8>>,
     stalled: bool,
 ) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
+    start_peer_with_attempt_observer(info_hash, raw_info, peer_id, stalled, None)
+}
+
+fn start_peer_with_attempt_observer(
+    info_hash: String,
+    raw_info: Vec<u8>,
+    peer_id: Receiver<Vec<u8>>,
+    stalled: bool,
+    attempt_observer: Option<(usize, mpsc::Sender<PeerEvent>)>,
+) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(false).unwrap();
     let address = listener.local_addr().unwrap();
@@ -279,6 +295,9 @@ fn start_peer(
     let (closed_tx, closed) = mpsc::channel();
     let worker = thread::spawn(move || {
         let (mut peer, _) = listener.accept().unwrap();
+        if let Some((index, observer)) = &attempt_observer {
+            observer.send(PeerEvent::Accepted(*index)).unwrap();
+        }
         peer.set_read_timeout(Some(FIXTURE_PEER_WAIT)).unwrap();
         peer.set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -319,6 +338,9 @@ fn start_peer(
             0,
             "inspector must close peer socket"
         );
+        if let Some((index, observer)) = &attempt_observer {
+            observer.send(PeerEvent::Closed(*index)).unwrap();
+        }
         closed_tx.send(()).unwrap();
     });
     (address.to_string(), connected, closed, worker)
@@ -355,6 +377,35 @@ fn start_stalled_handshake_peer(
     (address.to_string(), handshake_received, closed, worker)
 }
 
+fn start_quick_failure_peer(
+    info_hash: String,
+    index: usize,
+    attempt_observer: mpsc::Sender<PeerEvent>,
+) -> (String, Receiver<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (attempted_tx, attempted) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        attempt_observer.send(PeerEvent::Accepted(index)).unwrap();
+        peer.set_read_timeout(Some(FIXTURE_PEER_WAIT)).unwrap();
+        let mut handshake = [0; 68];
+        peer.read_exact(&mut handshake).unwrap();
+        assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
+        assert_eq!(hex(&handshake[28..48]), info_hash);
+        attempted_tx.send(()).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            peer.read(&mut byte).unwrap(),
+            0,
+            "inspector must close the failed peer socket"
+        );
+        attempt_observer.send(PeerEvent::Closed(index)).unwrap();
+    });
+    (address.to_string(), attempted, worker)
+}
+
 fn read_peer_frame(peer: &mut TcpStream) -> Vec<u8> {
     let mut length = [0; 4];
     peer.read_exact(&mut length).unwrap();
@@ -378,6 +429,20 @@ fn tracker_fixture(
     expected_hash: String,
     expected_url_data: Vec<u8>,
     peer: Option<String>,
+    peer_id: mpsc::Sender<Vec<u8>>,
+) -> (String, Receiver<()>, JoinHandle<()>) {
+    tracker_fixture_with_peers(
+        expected_hash,
+        expected_url_data,
+        peer.into_iter().collect(),
+        peer_id,
+    )
+}
+
+fn tracker_fixture_with_peers(
+    expected_hash: String,
+    expected_url_data: Vec<u8>,
+    peers: Vec<String>,
     peer_id: mpsc::Sender<Vec<u8>>,
 ) -> (String, Receiver<()>, JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -432,7 +497,7 @@ fn tracker_fixture(
         response.extend_from_slice(&1800u32.to_be_bytes());
         response.extend_from_slice(&0u32.to_be_bytes());
         response.extend_from_slice(&0u32.to_be_bytes());
-        if let Some(peer) = peer {
+        for peer in peers {
             let endpoint = peer.parse::<std::net::SocketAddr>().unwrap();
             let std::net::SocketAddr::V4(endpoint) = endpoint else {
                 panic!("fixture expects IPv4 peer");
@@ -579,6 +644,170 @@ fn standalone_cli_selects_tracker_and_verifies_actual_bep9_metadata() {
     server.stop();
     assert_no_inspection_persistence(&dir, &[PASSKEY, TOKEN, &selected, &peer_address]);
     assert!(!server.stderr().contains(PASSKEY));
+}
+
+#[test]
+fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
+    let dir = TestDir::new();
+    let (info_hash, raw_info) = identity();
+    let (events_tx, events_rx) = mpsc::channel();
+    let mut wrong_info = raw_info.clone();
+    let name_offset = wrong_info
+        .windows(b"a.txt".len())
+        .position(|bytes| bytes == b"a.txt")
+        .unwrap();
+    wrong_info[name_offset] = b'b';
+
+    let (wrong_peer_id_tx, wrong_peer_id_rx) = mpsc::channel();
+    let (wrong_peer, wrong_peer_connected, wrong_peer_closed, wrong_peer_worker) =
+        start_peer_with_attempt_observer(
+            info_hash.clone(),
+            wrong_info,
+            wrong_peer_id_rx,
+            false,
+            Some((1, events_tx.clone())),
+        );
+    let (second_peer, second_attempted, second_peer_worker) =
+        start_quick_failure_peer(info_hash.clone(), 2, events_tx.clone());
+    let (third_peer, third_attempted, third_peer_worker) =
+        start_quick_failure_peer(info_hash.clone(), 3, events_tx.clone());
+    let (valid_peer_id_tx, valid_peer_id_rx) = mpsc::channel();
+    let (fourth_peer, fourth_peer_connected, fourth_peer_closed, fourth_peer_worker) =
+        start_peer_with_attempt_observer(
+            info_hash.clone(),
+            raw_info,
+            valid_peer_id_rx,
+            false,
+            Some((4, events_tx.clone())),
+        );
+    drop(events_tx);
+    let fifth_trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    fifth_trap.set_nonblocking(true).unwrap();
+    let fifth_peer = fifth_trap.local_addr().unwrap().to_string();
+    let peers = vec![
+        wrong_peer.clone(),
+        second_peer.clone(),
+        third_peer.clone(),
+        fourth_peer.clone(),
+        fifth_peer.clone(),
+    ];
+
+    let (tracker_peer_id_tx, tracker_peer_id_rx) = mpsc::channel();
+    let (tracker, announced, tracker_worker) = tracker_fixture_with_peers(
+        info_hash.clone(),
+        format!("/announce?token={PASSKEY}").into_bytes(),
+        peers.clone(),
+        tracker_peer_id_tx,
+    );
+    dir.configure_server(std::slice::from_ref(&tracker), &peers);
+    let mut server = StandaloneServer::start(&dir);
+
+    let peer_id_fanout = thread::spawn(move || {
+        let peer_id = tracker_peer_id_rx
+            .recv_timeout(FIXTURE_CHANNEL_WAIT)
+            .unwrap();
+        wrong_peer_id_tx.send(peer_id.clone()).unwrap();
+        valid_peer_id_tx.send(peer_id).unwrap();
+    });
+    let cli = cli_binary();
+    let source = magnet(
+        &[format!("udp://{tracker}/announce?token={PASSKEY}")],
+        &info_hash,
+    );
+    let output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &[
+            "torrent",
+            "inspect-magnet-tracker",
+            "--stdin",
+            "--tracker-index",
+            "0",
+        ],
+        Some(&source),
+        true,
+    );
+    assert!(
+        output.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    wrong_peer_connected
+        .recv_timeout(FIXTURE_CHANNEL_WAIT)
+        .unwrap();
+    wrong_peer_closed
+        .recv_timeout(FIXTURE_CHANNEL_WAIT)
+        .unwrap();
+    second_attempted.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    third_attempted.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    fourth_peer_connected
+        .recv_timeout(FIXTURE_CHANNEL_WAIT)
+        .unwrap();
+    fourth_peer_closed
+        .recv_timeout(FIXTURE_CHANNEL_WAIT)
+        .unwrap();
+    peer_id_fanout.join().unwrap();
+    tracker_worker.join().unwrap();
+    wrong_peer_worker.join().unwrap();
+    second_peer_worker.join().unwrap();
+    third_peer_worker.join().unwrap();
+    fourth_peer_worker.join().unwrap();
+    let events = events_rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        vec![
+            PeerEvent::Accepted(1),
+            PeerEvent::Closed(1),
+            PeerEvent::Accepted(2),
+            PeerEvent::Closed(2),
+            PeerEvent::Accepted(3),
+            PeerEvent::Closed(3),
+            PeerEvent::Accepted(4),
+            PeerEvent::Closed(4),
+        ],
+        "Tracker peers must be attempted and closed sequentially, with at most four attempts"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, PeerEvent::Accepted(5) | PeerEvent::Closed(5))),
+        "the fifth peer must not receive an event"
+    );
+
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["info_hash"], info_hash);
+    assert_eq!(result["total_bytes"], 3);
+    assert_eq!(result["files"][0]["path"], json!(["a.txt"]));
+    assert!(matches!(
+        fifth_trap.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    for output in [&output.stdout, &output.stderr] {
+        let output = String::from_utf8_lossy(output);
+        assert!(!output.contains(PASSKEY));
+        for peer in &peers {
+            assert!(!output.contains(peer));
+        }
+    }
+    server.stop();
+    assert_no_inspection_persistence(
+        &dir,
+        &[
+            PASSKEY,
+            &tracker,
+            &wrong_peer,
+            &second_peer,
+            &third_peer,
+            &fourth_peer,
+            &fifth_peer,
+        ],
+    );
+    assert!(!server.stderr().contains(PASSKEY));
+    for peer in &peers {
+        assert!(!server.stderr().contains(peer));
+    }
 }
 
 #[test]
