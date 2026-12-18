@@ -210,7 +210,7 @@ fn managed_metainfo_inspection_is_private_and_expires_on_process_restart() {
 }
 
 #[test]
-fn managed_shutdown_cancels_and_joins_live_magnet_peer_worker() {
+fn managed_shutdown_exits_and_closes_live_magnet_peer_socket() {
     let dir = TestDir::new();
     let mut child = ManagedChild::start(&dir.data);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

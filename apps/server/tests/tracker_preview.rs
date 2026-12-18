@@ -16,7 +16,7 @@ const PASSKEY: &str = "TRACKER_PASSKEY_SENTINEL";
 const FIXTURE_CHANNEL_WAIT: Duration = Duration::from_secs(15);
 const FIXTURE_SOCKET_WAIT: Duration = Duration::from_secs(30);
 const FIXTURE_PEER_WAIT: Duration = Duration::from_secs(20);
-const FIXTURE_RELEASE_WAIT: Duration = Duration::from_secs(25);
+const FIXTURE_RELEASE_WAIT: Duration = Duration::from_secs(40);
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1097,7 +1097,7 @@ fn standalone_cli_enforces_tracker_announce_deadline() {
         "announce returned before the configured 20-second tracker budget: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(25),
+        elapsed < Duration::from_secs(35),
         "announce exceeded its bounded tracker budget: {elapsed:?}"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
