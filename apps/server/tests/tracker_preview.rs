@@ -289,6 +289,24 @@ fn start_peer_with_attempt_observer(
     attempt_observer: Option<(usize, mpsc::Sender<PeerEvent>)>,
 ) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    start_peer_on_listener(
+        listener,
+        info_hash,
+        raw_info,
+        peer_id,
+        stalled,
+        attempt_observer,
+    )
+}
+
+fn start_peer_on_listener(
+    listener: TcpListener,
+    info_hash: String,
+    raw_info: Vec<u8>,
+    peer_id: Option<Receiver<Vec<u8>>>,
+    stalled: bool,
+    attempt_observer: Option<(usize, mpsc::Sender<PeerEvent>)>,
+) -> (String, Receiver<()>, Receiver<()>, JoinHandle<()>) {
     listener.set_nonblocking(false).unwrap();
     let address = listener.local_addr().unwrap();
     let (connected_tx, connected) = mpsc::channel();
@@ -459,13 +477,71 @@ fn tracker_fixture_with_peers(
     tracker_fixture_with_announce_payload(expected_hash, expected_url_data, compact_peers, peer_id)
 }
 
+fn tracker_fixture_with_ipv6_peers(
+    expected_hash: String,
+    expected_url_data: Vec<u8>,
+    peers: Vec<String>,
+    peer_id: mpsc::Sender<Vec<u8>>,
+) -> (String, Receiver<()>, JoinHandle<()>) {
+    let mut compact_peers = Vec::with_capacity(peers.len() * 18);
+    for peer in peers {
+        let endpoint = peer.parse::<std::net::SocketAddr>().unwrap();
+        let std::net::SocketAddr::V6(endpoint) = endpoint else {
+            panic!("fixture expects IPv6 peer");
+        };
+        compact_peers.extend_from_slice(&endpoint.ip().octets());
+        compact_peers.extend_from_slice(&endpoint.port().to_be_bytes());
+    }
+    tracker_fixture_with_announce_response_on(
+        UdpSocket::bind("[::1]:0").unwrap(),
+        expected_hash,
+        expected_url_data,
+        1,
+        compact_peers,
+        peer_id,
+    )
+}
+
 fn tracker_fixture_with_announce_payload(
     expected_hash: String,
     expected_url_data: Vec<u8>,
     announce_payload: Vec<u8>,
     peer_id: mpsc::Sender<Vec<u8>>,
 ) -> (String, Receiver<()>, JoinHandle<()>) {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tracker_fixture_with_announce_response(
+        expected_hash,
+        expected_url_data,
+        1,
+        announce_payload,
+        peer_id,
+    )
+}
+
+fn tracker_fixture_with_announce_response(
+    expected_hash: String,
+    expected_url_data: Vec<u8>,
+    announce_action: u32,
+    announce_payload: Vec<u8>,
+    peer_id: mpsc::Sender<Vec<u8>>,
+) -> (String, Receiver<()>, JoinHandle<()>) {
+    tracker_fixture_with_announce_response_on(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        expected_hash,
+        expected_url_data,
+        announce_action,
+        announce_payload,
+        peer_id,
+    )
+}
+
+fn tracker_fixture_with_announce_response_on(
+    socket: UdpSocket,
+    expected_hash: String,
+    expected_url_data: Vec<u8>,
+    announce_action: u32,
+    announce_payload: Vec<u8>,
+    peer_id: mpsc::Sender<Vec<u8>>,
+) -> (String, Receiver<()>, JoinHandle<()>) {
     socket.set_read_timeout(Some(FIXTURE_SOCKET_WAIT)).unwrap();
     let address = socket.local_addr().unwrap();
     let (announced_tx, announced) = mpsc::channel();
@@ -512,7 +588,7 @@ fn tracker_fixture_with_announce_payload(
         announced_tx.send(()).unwrap();
 
         let mut response = Vec::new();
-        response.extend_from_slice(&1u32.to_be_bytes());
+        response.extend_from_slice(&announce_action.to_be_bytes());
         response.extend_from_slice(&transaction);
         response.extend_from_slice(&1800u32.to_be_bytes());
         response.extend_from_slice(&0u32.to_be_bytes());
@@ -521,6 +597,26 @@ fn tracker_fixture_with_announce_payload(
         socket.send_to(&response, source).unwrap();
     });
     (address.to_string(), announced, worker)
+}
+
+fn tracker_fixture_with_connect_action(action: u32) -> (String, Receiver<()>, JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(FIXTURE_SOCKET_WAIT)).unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    let (request_tx, request_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut request = [0; 1400];
+        let (length, source) = socket.recv_from(&mut request).unwrap();
+        assert_eq!(length, 16);
+        assert_eq!(u32::from_be_bytes(request[8..12].try_into().unwrap()), 0);
+        let mut response = Vec::new();
+        response.extend_from_slice(&action.to_be_bytes());
+        response.extend_from_slice(&request[12..16]);
+        response.extend_from_slice(&0x0102030405060708u64.to_be_bytes());
+        socket.send_to(&response, source).unwrap();
+        request_tx.send(()).unwrap();
+    });
+    (address, request_rx, worker)
 }
 
 fn waiting_tracker_fixture() -> (String, Receiver<()>, mpsc::Sender<()>, JoinHandle<()>) {
@@ -580,15 +676,24 @@ fn assert_tcp_listener_unconnected(listener: &TcpListener) {
 }
 
 fn assert_standalone_tracker_announce_error(announce_payload: Vec<u8>, expected_error: &str) {
+    assert_standalone_tracker_announce_response_error(1, announce_payload, expected_error);
+}
+
+fn assert_standalone_tracker_announce_response_error(
+    action: u32,
+    announce_payload: Vec<u8>,
+    expected_error: &str,
+) {
     let dir = TestDir::new();
     let (info_hash, _) = identity();
     let peer_trap = TcpListener::bind("127.0.0.1:0").unwrap();
     peer_trap.set_nonblocking(true).unwrap();
     let peer_address = peer_trap.local_addr().unwrap().to_string();
     let (peer_id_tx, peer_id_rx) = mpsc::channel();
-    let (tracker, announced, tracker_worker) = tracker_fixture_with_announce_payload(
+    let (tracker, announced, tracker_worker) = tracker_fixture_with_announce_response(
         info_hash.clone(),
         format!("/announce?token={PASSKEY}").into_bytes(),
+        action,
         announce_payload,
         peer_id_tx,
     );
@@ -620,6 +725,61 @@ fn assert_standalone_tracker_announce_error(announce_payload: Vec<u8>, expected_
     announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
     tracker_worker.join().unwrap();
     drop(peer_id_rx);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(expected_error), "{stderr}");
+    for value in [PASSKEY, TOKEN, tracker.as_str(), peer_address.as_str()] {
+        assert!(!stdout.contains(value), "CLI stdout leaked {value}");
+        assert!(!stderr.contains(value), "CLI stderr leaked {value}");
+    }
+    assert_tcp_listener_unconnected(&peer_trap);
+
+    server.stop();
+    let server_stderr = server.stderr();
+    for value in [PASSKEY, TOKEN, tracker.as_str(), peer_address.as_str()] {
+        assert!(
+            !server_stderr.contains(value),
+            "Server stderr leaked {value}"
+        );
+    }
+    assert_no_inspection_persistence(&dir, &[PASSKEY, TOKEN, &tracker, &peer_address]);
+}
+
+fn assert_standalone_tracker_connect_error(action: u32, expected_error: &str) {
+    let dir = TestDir::new();
+    let (info_hash, _) = identity();
+    let peer_trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    peer_trap.set_nonblocking(true).unwrap();
+    let peer_address = peer_trap.local_addr().unwrap().to_string();
+    let (tracker, request_seen, tracker_worker) = tracker_fixture_with_connect_action(action);
+    dir.configure_server(
+        std::slice::from_ref(&tracker),
+        std::slice::from_ref(&peer_address),
+    );
+    let mut server = StandaloneServer::start(&dir);
+    let cli = cli_binary();
+    let source = magnet(
+        &[format!("udp://{tracker}/announce?token={PASSKEY}")],
+        &info_hash,
+    );
+    let output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &[
+            "torrent",
+            "inspect-magnet-tracker",
+            "--stdin",
+            "--tracker-index",
+            "0",
+        ],
+        Some(&source),
+        true,
+    );
+    assert!(!output.status.success());
+    request_seen.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    tracker_worker.join().unwrap();
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -729,6 +889,86 @@ fn standalone_cli_selects_tracker_and_verifies_actual_bep9_metadata() {
 }
 
 #[test]
+fn standalone_cli_inspects_metadata_over_ipv6_tracker_and_peer() {
+    let dir = TestDir::new();
+    let (info_hash, raw_info) = identity();
+    let peer_listener = TcpListener::bind("[::1]:0").unwrap();
+    let peer_address = peer_listener.local_addr().unwrap().to_string();
+    let (peer_id_tx, peer_id_rx) = mpsc::channel();
+    let (_, peer_connected, peer_closed, peer_worker) = start_peer_on_listener(
+        peer_listener,
+        info_hash.clone(),
+        raw_info,
+        Some(peer_id_rx),
+        false,
+        None,
+    );
+    let (tracker, announced, tracker_worker) = tracker_fixture_with_ipv6_peers(
+        info_hash.clone(),
+        format!("/announce?token={PASSKEY}").into_bytes(),
+        vec![peer_address.clone()],
+        peer_id_tx,
+    );
+    dir.configure_server(
+        std::slice::from_ref(&tracker),
+        std::slice::from_ref(&peer_address),
+    );
+    let mut server = StandaloneServer::start(&dir);
+    let cli = cli_binary();
+    let encoded_tracker = tracker.replace('[', "%5B").replace(']', "%5D");
+    let source = magnet(
+        &[format!("udp://{encoded_tracker}/announce?token={PASSKEY}")],
+        &info_hash,
+    );
+    let output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &[
+            "torrent",
+            "inspect-magnet-tracker",
+            "--stdin",
+            "--tracker-index",
+            "0",
+        ],
+        Some(&source),
+        true,
+    );
+    assert!(
+        output.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_connected.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    peer_closed.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    tracker_worker.join().unwrap();
+    peer_worker.join().unwrap();
+
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["info_hash"], info_hash);
+    assert_eq!(result["total_bytes"], 3);
+    assert_eq!(result["files"][0]["path"], json!(["a.txt"]));
+    for value in [PASSKEY, TOKEN, tracker.as_str(), peer_address.as_str()] {
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains(value),
+                "CLI output leaked {value}"
+            );
+        }
+    }
+    server.stop();
+    let server_stderr = server.stderr();
+    for value in [PASSKEY, TOKEN, tracker.as_str(), peer_address.as_str()] {
+        assert!(
+            !server_stderr.contains(value),
+            "Server stderr leaked {value}"
+        );
+    }
+    assert_no_inspection_persistence(&dir, &[PASSKEY, TOKEN, &tracker, &peer_address]);
+}
+
+#[test]
 fn standalone_cli_explicit_peer_ignores_allowlisted_tracker_in_magnet() {
     let dir = TestDir::new();
     let (info_hash, raw_info) = identity();
@@ -802,6 +1042,87 @@ fn standalone_cli_explicit_peer_ignores_allowlisted_tracker_in_magnet() {
 #[test]
 fn standalone_cli_rejects_announce_with_invalid_compact_ipv4_stride() {
     assert_standalone_tracker_announce_error(vec![0x7f], "invalid_tracker_reply");
+}
+
+#[test]
+fn standalone_cli_rejects_connect_response_with_unexpected_action() {
+    assert_standalone_tracker_connect_error(9, "invalid_tracker_reply");
+}
+
+#[test]
+fn standalone_cli_rejects_announce_response_with_unexpected_action() {
+    assert_standalone_tracker_announce_response_error(9, Vec::new(), "invalid_tracker_reply");
+}
+
+#[test]
+fn standalone_cli_enforces_tracker_announce_deadline() {
+    let dir = TestDir::new();
+    let (info_hash, _) = identity();
+    let peer_trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    peer_trap.set_nonblocking(true).unwrap();
+    let peer_address = peer_trap.local_addr().unwrap().to_string();
+    let (tracker, announced, release, tracker_worker) = waiting_tracker_fixture();
+    dir.configure_server(
+        std::slice::from_ref(&tracker),
+        std::slice::from_ref(&peer_address),
+    );
+    let mut server = StandaloneServer::start(&dir);
+    let cli = cli_binary();
+    let source = magnet(
+        &[format!("udp://{tracker}/announce?token={PASSKEY}")],
+        &info_hash,
+    );
+    let started = Instant::now();
+    let output = run_cli(
+        &cli,
+        &dir,
+        &server,
+        &[
+            "torrent",
+            "inspect-magnet-tracker",
+            "--stdin",
+            "--tracker-index",
+            "0",
+        ],
+        Some(&source),
+        true,
+    );
+    let elapsed = started.elapsed();
+    assert!(!output.status.success());
+    announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
+    release.send(()).unwrap();
+    tracker_worker.join().unwrap();
+    assert!(
+        elapsed >= Duration::from_secs(18),
+        "announce returned before the configured 20-second tracker budget: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(25),
+        "announce exceeded its bounded tracker budget: {elapsed:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("tracker_deadline_exceeded"), "{stderr}");
+    for value in [PASSKEY, TOKEN, tracker.as_str(), peer_address.as_str()] {
+        assert!(!stdout.contains(value), "CLI stdout leaked {value}");
+        assert!(!stderr.contains(value), "CLI stderr leaked {value}");
+    }
+    assert_tcp_listener_unconnected(&peer_trap);
+    server.stop();
+    let server_stderr = server.stderr();
+    for value in [PASSKEY, TOKEN, tracker.as_str(), peer_address.as_str()] {
+        assert!(
+            !server_stderr.contains(value),
+            "Server stderr leaked {value}"
+        );
+    }
+    assert_no_inspection_persistence(&dir, &[PASSKEY, TOKEN, &tracker, &peer_address]);
+}
+
+#[test]
+fn standalone_cli_redacts_tracker_rejection_payload() {
+    let payload = format!("rejected {PASSKEY}").into_bytes();
+    assert_standalone_tracker_announce_response_error(3, payload, "tracker_rejected_announce");
 }
 
 #[test]
