@@ -217,6 +217,19 @@ fn run_cli(
     stdin: Option<&str>,
     with_credentials: bool,
 ) -> Output {
+    spawn_cli(cli, dir, server, arguments, stdin, with_credentials)
+        .wait_with_output()
+        .unwrap()
+}
+
+fn spawn_cli(
+    cli: &Path,
+    dir: &TestDir,
+    server: &StandaloneServer,
+    arguments: &[&str],
+    stdin: Option<&str>,
+    with_credentials: bool,
+) -> Child {
     let config = dir.cli_config.join("nexum/config.txt");
     let mut contents = format!("default_server = tls://localhost:{}\n", server.port);
     if with_credentials {
@@ -242,7 +255,41 @@ fn run_cli(
             .write_all(stdin.as_bytes())
             .unwrap();
     }
-    child.wait_with_output().unwrap()
+    child
+}
+
+fn wait_with_output_timeout(mut child: Child, timeout: Duration) -> Result<Output, ()> {
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout_reader.join().unwrap(),
+        stderr: stderr_reader.join().unwrap(),
+    })
 }
 
 fn info() -> Vec<u8> {
@@ -1073,7 +1120,7 @@ fn standalone_cli_enforces_tracker_announce_deadline() {
         &info_hash,
     );
     let started = Instant::now();
-    let output = run_cli(
+    let child = spawn_cli(
         &cli,
         &dir,
         &server,
@@ -1087,6 +1134,13 @@ fn standalone_cli_enforces_tracker_announce_deadline() {
         Some(&source),
         true,
     );
+    let output = match wait_with_output_timeout(child, Duration::from_secs(35)) {
+        Ok(output) => output,
+        Err(()) => {
+            let _ = release.send(());
+            panic!("CLI did not exit within the tracker deadline test watchdog");
+        }
+    };
     let elapsed = started.elapsed();
     assert!(!output.status.success());
     announced.recv_timeout(FIXTURE_CHANNEL_WAIT).unwrap();
