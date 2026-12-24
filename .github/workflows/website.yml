@@ -36,6 +36,9 @@ jobs:
       - run: node --test apps/website/*.test.mjs
       - run: node apps/website/build.mjs
         env:
+          # Read-only, build-time only: it raises the API rate limit for the release lookup and
+          # never reaches the site, the Pages artifact or the logs.
+          GH_TOKEN: ${{ github.token }}
           SITE_BASE_PATH: ${{ github.ref == 'refs/heads/main' && (steps.pages.outputs.base_path || '/') || '/Nexum/' }}
       - uses: actions/upload-artifact@v4
         with:

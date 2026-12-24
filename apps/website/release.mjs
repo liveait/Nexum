@@ -1,5 +1,38 @@
 const repository = "liveait/Nexum";
 const maximumManifestBytes = 64 * 1024;
+// GitHub-hosted runners egress from shared IP pools, so an unauthenticated API call is
+// routinely rate limited (403) or throttled (429). One attempt is not enough to tell those
+// apart from a real outage.
+const retryableStatuses = new Set([403, 429, 500, 502, 503, 504]);
+const maximumAttempts = 3;
+const retryBaseDelayMs = 1_000;
+const retryMaximumDelayMs = 30_000;
+
+function apiHeaders(token) {
+  return {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "Nexum-website-build",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+function retryDelayMs(response, attempt) {
+  // A missing Retry-After reads as null, and Number(null) is 0 — that would retry with no wait.
+  const retryAfter = Number(response.headers?.get?.("retry-after") ?? Number.NaN);
+  if (Number.isFinite(retryAfter) && retryAfter >= 0) return Math.min(retryAfter * 1_000, retryMaximumDelayMs);
+  return Math.min(retryBaseDelayMs * 2 ** attempt, retryMaximumDelayMs);
+}
+
+async function requestWithRetry(fetcher, url, options, sleep) {
+  let response;
+  for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
+    response = await fetcher(url, options);
+    if (!retryableStatuses.has(response.status) || attempt === maximumAttempts - 1) return response;
+    await sleep(retryDelayMs(response, attempt));
+  }
+  return response;
+}
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(`Invalid release metadata: ${message}`);
@@ -44,18 +77,27 @@ export function validatedRelease(release, manifest) {
   };
 }
 
-export async function fetchRelease(fetcher = fetch) {
-  const response = await fetcher(`https://api.github.com/repos/${repository}/releases/latest`, {
-    headers: { Accept: "application/vnd.github+json", "User-Agent": "Nexum-website-build" },
-    signal: AbortSignal.timeout(15_000),
-  });
+// GH_TOKEN authenticates only the api.github.com lookup, raising the shared-runner limit from
+// 60/hour per IP to 5000/hour per token. The manifest URL comes from that API response, so it
+// stays unauthenticated even though assetUrl() pins it to this repository and release.
+export async function fetchRelease(fetcher = fetch, {
+  token = process.env.GH_TOKEN,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  const response = await requestWithRetry(
+    fetcher,
+    `https://api.github.com/repos/${repository}/releases/latest`,
+    { headers: apiHeaders(token), signal: AbortSignal.timeout(15_000), redirect: "error" },
+    sleep,
+  );
   if (response.status === 404) return { available: false };
   if (!response.ok) throw new Error(`GitHub release lookup failed: ${response.status}`);
   const release = await response.json();
   const asset = release.assets?.find((item) => item.name === "nexum-release.json");
   requireValue(asset?.state === "uploaded" && asset.size > 0 && asset.size <= maximumManifestBytes, "bounded nexum-release.json required");
   const url = assetUrl(asset.browser_download_url, release.tag_name, asset.name);
-  const metadata = await fetcher(url, { signal: AbortSignal.timeout(15_000) });
+  // No redirect:"error" here: a release asset URL answers 302 to the CDN and must be followed.
+  const metadata = await requestWithRetry(fetcher, url, { signal: AbortSignal.timeout(15_000) }, sleep);
   if (!metadata.ok) throw new Error(`Release manifest lookup failed: ${metadata.status}`);
   // Bound streamed bytes as well as the untrusted API size, before JSON parsing.
   requireValue(metadata.body, "release manifest body missing");
