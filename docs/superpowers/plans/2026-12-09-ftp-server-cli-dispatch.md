@@ -1,8 +1,8 @@
 # FTP Server／CLI 接线计划 / FTP Server/CLI Dispatch Plan
 
-基线：`fc3479238e01f00338328fe1a167e247acdf1bba`。工作区：`/Users/archlich/.codex/worktrees/nexum-ftp-first-release/Nexum`，分支：`codex/ftp-first-release`。目标是在不回归 HTTP 安全与恢复契约的前提下，使普通 FTP 匿名及认证单文件下载可从 CLI 经真实 Server 派发，并验证暂停、取消和跨重启恢复。
+基线：`fc3479238e01f00338328fe1a167e247acdf1bba`。工作区：`<worktree-root>/nexum-ftp-first-release/Nexum`，分支：`codex/ftp-first-release`。目标是在不回归 HTTP 安全与恢复契约的前提下，使普通 FTP 匿名及认证单文件下载可从 CLI 经真实 Server 派发，并验证暂停、取消和跨重启恢复。
 
-Baseline: `fc3479238e01f00338328fe1a167e247acdf1bba`. Workspace: `/Users/archlich/.codex/worktrees/nexum-ftp-first-release/Nexum`, branch: `codex/ftp-first-release`. Enable anonymous and authenticated plain-FTP single-file downloads from the CLI through the real Server dispatcher, without regressing HTTP safety/recovery, and verify pause, cancellation and restart recovery.
+Baseline: `fc3479238e01f00338328fe1a167e247acdf1bba`. Workspace: `<worktree-root>/nexum-ftp-first-release/Nexum`, branch: `codex/ftp-first-release`. Enable anonymous and authenticated plain-FTP single-file downloads from the CLI through the real Server dispatcher, without regressing HTTP safety/recovery, and verify pause, cancellation and restart recovery.
 
 ## 范围与决策 / Scope and rulings
 
