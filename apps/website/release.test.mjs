@@ -41,9 +41,61 @@ test("rejects incomplete acceptance, mismatched artifacts, unsupported platforms
   }
 });
 
+const noSleep = async () => {};
+
+function withManifest(release) {
+  release.assets.push({ name: "nexum-release.json", size: 1024, state: "uploaded", browser_download_url: "https://github.com/liveait/Nexum/releases/download/v0.1.0/nexum-release.json" });
+  return release;
+}
+
 test("a repository without releases has no download link; API outages fail the build", async () => {
-  assert.deepEqual(await fetchRelease(async () => new Response(null, { status: 404 })), { available: false });
-  await assert.rejects(fetchRelease(async () => new Response(null, { status: 503 })), /lookup failed/);
+  assert.deepEqual(await fetchRelease(async () => new Response(null, { status: 404 }), { sleep: noSleep }), { available: false });
+  await assert.rejects(fetchRelease(async () => new Response(null, { status: 503 }), { sleep: noSleep }), /lookup failed/);
+});
+
+test("authenticates the API lookup but never carries the token to the API-supplied manifest URL", async () => {
+  const { release, manifest } = fixture();
+  withManifest(release);
+  const seen = [];
+  let calls = 0;
+  const fetcher = async (url, init) => {
+    seen.push({ url, authorization: init?.headers?.Authorization });
+    calls += 1;
+    return new Response(JSON.stringify(calls === 1 ? release : manifest));
+  };
+  assert.equal((await fetchRelease(fetcher, { token: "gh_test_token", sleep: noSleep })).available, true);
+  assert.equal(seen[0].url, "https://api.github.com/repos/liveait/Nexum/releases/latest");
+  assert.equal(seen[0].authorization, "Bearer gh_test_token");
+  assert.equal(seen[1].url, "https://github.com/liveait/Nexum/releases/download/v0.1.0/nexum-release.json");
+  assert.equal(seen[1].authorization, undefined);
+});
+
+test("omits the Authorization header entirely when no token is configured", async () => {
+  let headers;
+  await fetchRelease(async (url, init) => { headers = init.headers; return new Response(null, { status: 404 }); }, { token: undefined, sleep: noSleep });
+  assert.equal("Authorization" in headers, false);
+  assert.equal(headers["X-GitHub-Api-Version"], "2022-11-28");
+});
+
+test("retries rate-limited lookups honouring Retry-After, and fails once the retry budget is spent", async () => {
+  const { release, manifest } = fixture();
+  withManifest(release);
+  const delays = [];
+  const sleep = async (ms) => { delays.push(ms); };
+  let calls = 0;
+  const throttled = async () => {
+    calls += 1;
+    if (calls <= 2) return new Response(JSON.stringify({ message: "API rate limit exceeded" }), { status: 429, headers: { "Retry-After": "2" } });
+    return new Response(JSON.stringify(calls === 3 ? release : manifest));
+  };
+  assert.equal((await fetchRelease(throttled, { sleep })).available, true);
+  assert.deepEqual(delays, [2_000, 2_000]);
+
+  delays.length = 0;
+  calls = 0;
+  await assert.rejects(fetchRelease(async () => { calls += 1; return new Response(null, { status: 403 }); }, { sleep }), /lookup failed: 403/);
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [1_000, 2_000]);
 });
 
 test("fetches a bounded public manifest and rejects oversized streamed bodies", async () => {
