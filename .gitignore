@@ -7,6 +7,7 @@ apps/desktop/src-tauri/resources/
 .DS_Store
 .idea/
 .vscode/
+.superpowers/
 *.log
 .env
 .env.*
