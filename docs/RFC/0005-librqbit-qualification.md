@@ -65,7 +65,7 @@ cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/ne
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
 # Expand about.toml's accepted list to the values shown below before generation.
-cargo_home=${CARGO_HOME:-/Users/archlich/.cargo}
+cargo_home=${CARGO_HOME:?"CARGO_HOME must point at the cargo home"}
 about_template=$(find "$cargo_home/registry/src" -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
 /tmp/nexum-cargo-about/bin/cargo-about generate \
   "$about_template" \
@@ -100,7 +100,7 @@ cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/ne
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
 # Expand about.toml's accepted list to the values shown below before generation.
-cargo_home=${CARGO_HOME:-/Users/archlich/.cargo}
+cargo_home=${CARGO_HOME:?"CARGO_HOME must point at the cargo home"}
 about_template=$(find "$cargo_home/registry/src" -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
 /tmp/nexum-cargo-about/bin/cargo-about generate \
   "$about_template" \
