@@ -198,8 +198,10 @@ jobs:
 
       # cargo-about reads licence files out of the extracted sources, so they
       # have to be on disk first; --offline then keeps the run reproducible.
+      # No --workspace: `cargo fetch` takes no package selection and already
+      # covers every member, so the flag is a usage error, not a no-op.
       - name: Fetch dependencies
-        run: cargo fetch --locked --workspace
+        run: cargo fetch --locked
 
       - name: Generate third-party notices
         run: >-

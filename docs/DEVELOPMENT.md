@@ -247,14 +247,14 @@ Accepted third-party licences live in [`licensing/about.toml`](../licensing/abou
 After changing Rust dependencies, re-run this from the repository root:
 
 ```bash
-cargo fetch --locked --workspace
+cargo fetch --locked
 cargo-about generate --manifest-path Cargo.toml --config licensing/about.toml \
   --locked --offline --fail --format json --output-file nexum-notices.json
 ```
 
-`--fail` 是关键：没有它，无法解析的许可只是警告。`cargo-about` 不在项目依赖里，需要单独安装（`cargo install cargo-about --version 0.9.3 --locked --features cli`）；CI 用的是钉住校验和的预编译二进制。另外 `--format json` 与位置参数模板互相顶撞——给了模板，handlebars 就赢，`--format json` 被静默忽略。
+`--fail` 是关键：没有它，无法解析的许可只是警告。`cargo-about` 不在项目依赖里，需要单独安装（`cargo install cargo-about --version 0.9.3 --locked --features cli`）；CI 用的是钉住校验和的预编译二进制。另外两个容易踩的空：`cargo fetch` 不接受 `--workspace`——它本来就覆盖整个 workspace，没有包选择参数，带上这个 flag 会直接以用法错误退出；`--format json` 与位置参数模板互相顶撞——给了模板，handlebars 就赢，`--format json` 被静默忽略。
 
-`--fail` is what makes it a gate: without it, an unresolvable licence is only a warning. `cargo-about` is not a project dependency and must be installed separately (`cargo install cargo-about --version 0.9.3 --locked --features cli`); CI uses a checksum-pinned prebuilt binary. Note also that `--format json` collides with a positional template — give a template and handlebars wins, silently ignoring `--format json`.
+`--fail` is what makes it a gate: without it, an unresolvable licence is only a warning. `cargo-about` is not a project dependency and must be installed separately (`cargo install cargo-about --version 0.9.3 --locked --features cli`); CI uses a checksum-pinned prebuilt binary. Two easy traps: `cargo fetch` takes no `--workspace` — it already covers the whole workspace and has no package selection, so the flag aborts with a usage error rather than doing nothing; and `--format json` collides with a positional template — give a template and handlebars wins, silently ignoring `--format json`.
 
 **门槛失败时怎么办。** 先读失败信息指向的 manifest 与许可表达式，判断这是不是一个可以接受的新许可。可以接受就往 `accepted` 里加一项，并在同一处写清为什么；**不要**为了变绿而加一个当前没有依赖需要的许可——那份列表里曾经有五项正是这样来的，包括 `LGPL-2.1-or-later`，它从来没有任何依赖需要，去掉它之后真正 LGPL-only 的依赖才会撞上这道门。每一项都按单个 licensee 解析，所以 `OR` 的分支要拆开、只需接受其中一支；带 `WITH` 的许可（如 `Apache-2.0 WITH LLVM-exception`）必须整条写出。
 
