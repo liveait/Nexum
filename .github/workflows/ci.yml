@@ -40,6 +40,75 @@ jobs:
               - 'scripts/verify-desktop-bundle.mjs'
               - '.github/workflows/ci.yml'
 
+  # The librqbit qualification harness is its own Cargo workspace with a
+  # committed lockfile, so nothing outside its directory can change how it
+  # resolves or builds. Gating on that directory therefore covers everything
+  # that can affect it, without paying for a librqbit dependency build on
+  # every unrelated pull request.
+  qualification-changes:
+    name: Detect qualification changes
+    runs-on: ubuntu-latest
+    outputs:
+      qualification: ${{ steps.filter.outputs.qualification }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            qualification:
+              - 'qualification/librqbit-wrapper/**'
+
+  # Runs the B1 librqbit qualification gates on the workspace's minimum
+  # toolchain rather than on stable. The harness's dependency resolution is the
+  # fragile part: `leaky-bucket` only lands on a 1.89-compatible version because
+  # the harness declares `rust-version = "1.89"` under resolver 3, and a drift
+  # there is invisible on stable but breaks the floor. Running here keeps the
+  # committed lockfile honest.
+  #
+  # The harness is not product code and needs no system packages, so it runs on
+  # the cheap Ubuntu pool rather than competing for the scarce macOS one.
+  librqbit-qualification:
+    name: librqbit qualification
+    needs: qualification-changes
+    # Fail open, matching the Desktop macOS job: every push to main runs it so
+    # post-merge verification keeps its evidence, and a pull request also runs
+    # it when path detection could not produce an answer, so a broken gate can
+    # never silently drop the qualification evidence.
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'pull_request' ||
+      needs.qualification-changes.result != 'success' ||
+      needs.qualification-changes.outputs.qualification == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: qualification/librqbit-wrapper
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check
+        run: cargo check --locked --all-targets
+
+      - name: Test
+        run: cargo test --locked -- --test-threads=1
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
   rust:
     name: Rust
     runs-on: ubuntu-latest

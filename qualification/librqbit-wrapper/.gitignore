@@ -1,0 +1,3 @@
+# The root .gitignore's `/target/` is root-anchored, so this nested workspace's
+# build directory needs its own rule.
+/target/

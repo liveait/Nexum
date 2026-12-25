@@ -1,0 +1,40 @@
+[package]
+name = "nexum-librqbit-qualification"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Durable qualification harness for the pinned librqbit 9.1.0 B1 dependency candidate. Not product code."
+
+# Declares its own workspace root so this harness never joins the Nexum product
+# workspace, and the product Cargo.lock / CI gates stay untouched.
+[workspace]
+resolver = "3"
+
+[dependencies]
+# Pinned candidate recorded in docs/RFC/0005-librqbit-qualification.md.
+# default-features = false keeps `default-tls` off so the SHA backend is selected
+# once, by `rust-tls` (sha1-ring), instead of being unified with sha1-crypto-hash.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+
+# Direct dependency so the harness can implement the public TorrentStorage trait
+# and name ValidPieceIndex. Same sha1-ring backend as above; no sha1-crypto-hash.
+librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
+
+# No manual leaky-bucket pin is needed. librqbit -> librqbit-dht -> leaky-bucket
+# would otherwise resolve to 1.1.5, whose parking_lot 0.13.0 chain declares
+# rust-version 1.95. Declaring rust-version = "1.89" above with resolver = "3"
+# makes cargo select 1.1.2 (which declares 1.63) by itself; 1.1.4 is not enough,
+# it also declares 1.95. Verified by resolving with and without an explicit
+# "=1.1.2" constraint: both select 1.1.2. Do not re-add the constraint, it would
+# freeze the version instead of tracking the declared MSRV.
+
+anyhow = "1"
+bytes = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

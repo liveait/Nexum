@@ -37,9 +37,17 @@ The Linux Tauri dependency graph currently includes `glib 0.18.5` through GTK 3 
 
 ## 最低受支持工具链 / Minimum supported toolchain
 
-项目的最低受支持 Rust 版本是 **1.89**。CI 的 `msrv` job 在下限工具链上运行 `cargo check --locked --workspace --all-targets`，因此该下限由 CI 保护，而不只是文档约定。工作区清单不声明 `rust-version`；抬高下限时改 CI 的 pin 与本文档即可。
+项目的最低受支持 Rust 版本是 **1.89**。CI 的 `msrv` job 在下限工具链上运行 `cargo check --locked --workspace --all-targets`，因此该下限由 CI 保护，而不只是文档约定。工作区根与全部 14 个成员清单都声明 `rust-version = "1.89"`；抬高下限时改 CI 的 pin、这 14 行声明与本文档。
 
-The project's minimum supported Rust version is **1.89**. The CI `msrv` job runs `cargo check --locked --workspace --all-targets` on the floor toolchain, so the floor is enforced by CI rather than being a documentation convention alone. Workspace manifests do not declare `rust-version`; raising the floor is a CI pin change plus this document.
+The project's minimum supported Rust version is **1.89**. The CI `msrv` job runs `cargo check --locked --workspace --all-targets` on the floor toolchain, so the floor is enforced by CI rather than being a documentation convention alone. The workspace root and all 14 member manifests declare `rust-version = "1.89"`; raising the floor means changing the CI pin, those 14 declarations and this document.
+
+成员清单上的这行声明不只是元数据，它会约束解析。在仓库外的临时工作区里做对照实验：根只有 `resolver = "3"`、没有 `rust-version`，只在一个**成员**上声明，依赖 `librqbit = "=9.1.0"`。声明时 Cargo 报「Locking 346 packages to latest Rust **1.89** compatible versions」并显式记录 `Adding leaky-bucket v1.1.2 (available: v1.1.5, requires Rust 1.95)`；不声明时报「Locking 350 packages to latest Rust **1.98.1** compatible versions」，`leaky-bucket` 落到 **1.1.5**，包数从 347 涨到 351。也就是说成员级声明确实绑定 MSRV 感知解析——这正是接入 librqbit 后保住 `msrv` job 的机制，不需要手工钉 `leaky-bucket`。
+
+The declaration on a member manifest is not merely metadata: it constrains resolution. A controlled experiment in a scratch workspace outside the repository — root carrying only `resolver = "3"` and no `rust-version`, the declaration placed on a single **member**, depending on `librqbit = "=9.1.0"` — reports "Locking 346 packages to latest Rust **1.89** compatible versions" with `Adding leaky-bucket v1.1.2 (available: v1.1.5, requires Rust 1.95)` recorded explicitly when declared, and "Locking 350 packages to latest Rust **1.98.1** compatible versions" when not, where `leaky-bucket` lands on **1.1.5** and the package count grows from 347 to 351. Member-level declarations therefore do bind MSRV-aware resolution. That is the mechanism that keeps the `msrv` job intact once librqbit is wired in, and it removes any need to pin `leaky-bucket` by hand.
+
+对现有依赖没有影响：加上这 14 行后，已提交的 555 包 `Cargo.lock` 在 1.89 上仍通过 `cargo metadata --locked`，锁文件逐字节未变。现有依赖本来就全部兼容 1.89，所以这是纯声明性改动；它改变的是**将来**重新解析时的上限。
+
+Existing dependencies are unaffected: with those 14 lines added, the committed 555-package `Cargo.lock` still passes `cargo metadata --locked` on 1.89 and is byte-for-byte unchanged. Existing dependencies were already 1.89-compatible, so this is a purely declarative change; what it changes is the ceiling on **future** re-resolution.
 
 下列实测在 macOS `aarch64-apple-darwin`（宿主 stable Rust 1.98.1）完成；CI 在 Ubuntu 上强制同一下限，但尚未在 Linux 上重跑完整工具链矩阵。
 
@@ -115,6 +123,10 @@ cargo +1.89.0 clippy --locked --workspace --all-targets -- -D warnings  # 0 warn
 `librqbit 9.1.0` 自身不声明 `rust-version`，使用 edition 2024，并在 `src/session.rs` 等处使用 let-chain，源码下限不低于 1.88。按当前解析，它经非可选依赖 `librqbit-dht` 引入 `leaky-bucket`（没有可关闭该链的 feature），而 `leaky-bucket >= 1.1.3` 拉起需要 Rust 1.95 的 `parking_lot 0.13` 链。因此 B1 引入 librqbit 的 PR 必须同时带上 `leaky-bucket` 固定；该固定不改变项目的 1.89 下限。
 
 `librqbit 9.1.0` declares no `rust-version` of its own, uses edition 2024, and uses let-chains (for example in `src/session.rs`), putting its source floor at no lower than 1.88. As resolved today it reaches `leaky-bucket` through the non-optional `librqbit-dht` dependency (no feature disables that chain), and `leaky-bucket >= 1.1.3` pulls the `parking_lot 0.13` chain that requires Rust 1.95. The PR that integrates librqbit for B1 must therefore carry the `leaky-bucket` pin as well; the pin does not change the project's 1.89 floor.
+
+2026-12-25 在[资格工具](#librqbit-qualification)中实测到另一条路径：该工具声明 `rust-version = "1.89"` 后，`resolver = "3"` 让 Cargo 自动选中 `leaky-bucket 1.1.2`，无需手工固定。这**不**推翻上面那句集成要求——工作区当前没有任何 manifest 声明 `rust-version`，本工具也没在产品 workspace 中验证过——但它说明固定不是唯一手段，集成时应先试声明下限再看是否仍需要固定。
+
+A second route was measured on 2026-12-25 in the [qualification harness](#librqbit-qualification): with `rust-version = "1.89"` declared, `resolver = "3"` makes Cargo select `leaky-bucket 1.1.2` on its own, with no manual pin. This does **not** overturn the integration requirement above — no manifest in the workspace declares `rust-version` today, and the harness was never verified inside the product workspace — but it shows pinning is not the only mechanism, so an integration should declare the floor first and see whether a pin is still needed.
 
 <a id="workspace"></a>
 <a id="工作区"></a>
@@ -197,6 +209,30 @@ The latter isolates persistence/process scenarios; it does not replace the full 
 Desktop 前端改动还需从 `apps/desktop` 运行 `pnpm install --frozen-lockfile`、`pnpm build` 和 `pnpm test`。涉及原生行为或打包时，还需本指南 Desktop 节中的 `.app` 构建、包验证与原生验收。纯文档改动执行 diff、内容和链接检查，不要求本地重跑无关构建。
 
 For Desktop frontend changes, also run `pnpm install --frozen-lockfile`, `pnpm build`, and `pnpm test` from `apps/desktop`. Native behavior or packaging changes additionally require the Desktop section's app build, bundle verification, and native acceptance. Documentation-only changes need diff, content, and link inspection without unrelated local builds.
+
+<a id="librqbit-qualification"></a>
+
+### librqbit 资格工具 / The librqbit qualification harness
+
+`qualification/librqbit-wrapper` 是 B1 的资格工具，不是产品代码。它自带 `[workspace]` 与 `Cargo.lock`，且不在根 `members` 中，因此上面的完整门槛看不到它，它也不会弄坏那些门槛。代价是产品门槛不会替它跑，所以 CI 有专门的 `librqbit qualification` job。改动该目录时从该目录单独运行：
+
+`qualification/librqbit-wrapper` holds the B1 qualification harness. It is not product code. It carries its own `[workspace]` and `Cargo.lock` and is absent from the root `members`, so the complete gates above cannot see it and it cannot break them. The cost is that the product gates will not run it either, so CI has a dedicated `librqbit qualification` job. When changing that directory, run these from inside it:
+
+```bash
+cd qualification/librqbit-wrapper
+cargo +1.89.0 fmt --all -- --check
+cargo +1.89.0 check --locked --all-targets
+cargo +1.89.0 test --locked -- --test-threads=1
+cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+```
+
+CI 的 `librqbit qualification` job 在下限工具链 1.89.0 上执行同样四步（`--test-threads=1`，与产品门槛一致），仅在 `qualification/librqbit-wrapper/**` 改动时运行——该目录是工具自解析、自锁定的，目录外没有东西能影响它。选 1.89 而非 stable 是因为依赖解析才是脆弱处：`leaky-bucket` 落在 1.89 兼容版本上全靠声明 `rust-version = "1.89"` 加 resolver 3。job 沿用 fail-open 写法，跑在 Ubuntu 池上，工具不需要系统依赖。
+
+The CI `librqbit qualification` job runs the same four steps on the 1.89.0 floor toolchain with `--test-threads=1`, matching the product gates, and only when `qualification/librqbit-wrapper/**` changes — that directory self-resolves and self-locks, so nothing outside it can affect the harness. 1.89 rather than stable is chosen because dependency resolution is the fragile part: `leaky-bucket` landing on a 1.89-compatible version depends entirely on declaring `rust-version = "1.89"` under resolver 3. The job is fail-open and runs on the Ubuntu pool, since the harness needs no system packages.
+
+测试在 loopback 上跑真实 BT 传输（seeder 经 `initial_peers` 直连，组播与 DHT 关闭），不需要网络、tracker 或外部 fixture，整轮约四秒。结果、Linux 验证缺口与其余已知缺口记录在 [RFC 0005](RFC/0005-librqbit-qualification.md)。
+
+The tests run real BT transfers over loopback (the seeder is reached directly via `initial_peers`, with multicast and DHT disabled), needing no network, tracker or external fixture; a full run takes about four seconds. Results, the Linux verification gap and other known gaps are recorded in [RFC 0005](RFC/0005-librqbit-qualification.md).
 
 <a id="checking-ci-after-merge"></a>
 <a id="合并后的-ci-核对"></a>
