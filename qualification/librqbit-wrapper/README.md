@@ -50,9 +50,13 @@ Dependencies resolve through `resolver = "3"` plus `rust-version = "1.89"`, whic
 cd qualification/librqbit-wrapper
 cargo +1.89.0 fmt --all -- --check
 cargo +1.89.0 check --locked --all-targets
-cargo +1.89.0 test --locked
+cargo +1.89.0 test --locked -- --test-threads=1
 cargo +1.89.0 clippy --locked --all-targets -- -D warnings
 ```
+
+CI 的 `librqbit qualification` job 在 Rust 1.89.0 上跑同样四步，只在 `qualification/librqbit-wrapper/**` 改动时运行。用 1.89 而不是 stable，是因为 `leaky-bucket` 落在 1.89 兼容版本上全靠这里的 `rust-version = "1.89"` 加 resolver 3 —— 那种漂移在 stable 上看不出来。
+
+The CI `librqbit qualification` job runs the same four steps on Rust 1.89.0, only when `qualification/librqbit-wrapper/**` changes. 1.89 rather than stable, because `leaky-bucket` landing on a 1.89-compatible version depends entirely on the `rust-version = "1.89"` plus resolver 3 declared here — that drift is invisible on stable.
 
 测试在 loopback 上跑真实 BT 传输：本地 seeder 通过 `initial_peers` 直连，`disable_local_service_discovery` 与 `dht: None` 关掉组播和 DHT。不需要网络、tracker 或外部 fixture。整轮约 4 秒。
 

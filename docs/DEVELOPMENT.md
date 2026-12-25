@@ -206,21 +206,25 @@ For Desktop frontend changes, also run `pnpm install --frozen-lockfile`, `pnpm b
 
 ### librqbit 资格工具 / The librqbit qualification harness
 
-`qualification/librqbit-wrapper` 是 B1 的资格工具，不是产品代码。它自带 `[workspace]` 与 `Cargo.lock`，且不在根 `members` 中，因此上面的完整门槛与 CI 都看不到它：它既不会弄坏这些门槛，也没有任何自动门槛在跑它。改动该目录时从该目录单独运行：
+`qualification/librqbit-wrapper` 是 B1 的资格工具，不是产品代码。它自带 `[workspace]` 与 `Cargo.lock`，且不在根 `members` 中，因此上面的完整门槛看不到它，它也不会弄坏那些门槛。代价是产品门槛不会替它跑，所以 CI 有专门的 `librqbit qualification` job。改动该目录时从该目录单独运行：
 
-`qualification/librqbit-wrapper` holds the B1 qualification harness. It is not product code. It carries its own `[workspace]` and `Cargo.lock` and is absent from the root `members`, so the complete gates above and CI never see it: it cannot break them, and no automated gate runs it either. When changing that directory, run these from inside it:
+`qualification/librqbit-wrapper` holds the B1 qualification harness. It is not product code. It carries its own `[workspace]` and `Cargo.lock` and is absent from the root `members`, so the complete gates above cannot see it and it cannot break them. The cost is that the product gates will not run it either, so CI has a dedicated `librqbit qualification` job. When changing that directory, run these from inside it:
 
 ```bash
 cd qualification/librqbit-wrapper
 cargo +1.89.0 fmt --all -- --check
 cargo +1.89.0 check --locked --all-targets
-cargo +1.89.0 test --locked
+cargo +1.89.0 test --locked -- --test-threads=1
 cargo +1.89.0 clippy --locked --all-targets -- -D warnings
 ```
 
-测试在 loopback 上跑真实 BT 传输（seeder 经 `initial_peers` 直连，组播与 DHT 关闭），不需要网络、tracker 或外部 fixture，整轮约四秒。结果与已知缺口记录在 [RFC 0005](RFC/0005-librqbit-qualification.md)。
+CI 的 `librqbit qualification` job 在下限工具链 1.89.0 上执行同样四步（`--test-threads=1`，与产品门槛一致），仅在 `qualification/librqbit-wrapper/**` 改动时运行——该目录是工具自解析、自锁定的，目录外没有东西能影响它。选 1.89 而非 stable 是因为依赖解析才是脆弱处：`leaky-bucket` 落在 1.89 兼容版本上全靠声明 `rust-version = "1.89"` 加 resolver 3。job 沿用 fail-open 写法，跑在 Ubuntu 池上，工具不需要系统依赖。
 
-The tests run real BT transfers over loopback (the seeder is reached directly via `initial_peers`, with multicast and DHT disabled), needing no network, tracker or external fixture; a full run takes about four seconds. Results and known gaps are recorded in [RFC 0005](RFC/0005-librqbit-qualification.md).
+The CI `librqbit qualification` job runs the same four steps on the 1.89.0 floor toolchain with `--test-threads=1`, matching the product gates, and only when `qualification/librqbit-wrapper/**` changes — that directory self-resolves and self-locks, so nothing outside it can affect the harness. 1.89 rather than stable is chosen because dependency resolution is the fragile part: `leaky-bucket` landing on a 1.89-compatible version depends entirely on declaring `rust-version = "1.89"` under resolver 3. The job is fail-open and runs on the Ubuntu pool, since the harness needs no system packages.
+
+测试在 loopback 上跑真实 BT 传输（seeder 经 `initial_peers` 直连，组播与 DHT 关闭），不需要网络、tracker 或外部 fixture，整轮约四秒。结果、Linux 验证缺口与其余已知缺口记录在 [RFC 0005](RFC/0005-librqbit-qualification.md)。
+
+The tests run real BT transfers over loopback (the seeder is reached directly via `initial_peers`, with multicast and DHT disabled), needing no network, tracker or external fixture; a full run takes about four seconds. Results, the Linux verification gap and other known gaps are recorded in [RFC 0005](RFC/0005-librqbit-qualification.md).
 
 <a id="checking-ci-after-merge"></a>
 <a id="合并后的-ci-核对"></a>
