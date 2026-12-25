@@ -37,9 +37,17 @@ The Linux Tauri dependency graph currently includes `glib 0.18.5` through GTK 3 
 
 ## 最低受支持工具链 / Minimum supported toolchain
 
-项目的最低受支持 Rust 版本是 **1.89**。CI 的 `msrv` job 在下限工具链上运行 `cargo check --locked --workspace --all-targets`，因此该下限由 CI 保护，而不只是文档约定。工作区清单不声明 `rust-version`；抬高下限时改 CI 的 pin 与本文档即可。
+项目的最低受支持 Rust 版本是 **1.89**。CI 的 `msrv` job 在下限工具链上运行 `cargo check --locked --workspace --all-targets`，因此该下限由 CI 保护，而不只是文档约定。工作区根与全部 14 个成员清单都声明 `rust-version = "1.89"`；抬高下限时改 CI 的 pin、这 14 行声明与本文档。
 
-The project's minimum supported Rust version is **1.89**. The CI `msrv` job runs `cargo check --locked --workspace --all-targets` on the floor toolchain, so the floor is enforced by CI rather than being a documentation convention alone. Workspace manifests do not declare `rust-version`; raising the floor is a CI pin change plus this document.
+The project's minimum supported Rust version is **1.89**. The CI `msrv` job runs `cargo check --locked --workspace --all-targets` on the floor toolchain, so the floor is enforced by CI rather than being a documentation convention alone. The workspace root and all 14 member manifests declare `rust-version = "1.89"`; raising the floor means changing the CI pin, those 14 declarations and this document.
+
+成员清单上的这行声明不只是元数据，它会约束解析。在仓库外的临时工作区里做对照实验：根只有 `resolver = "3"`、没有 `rust-version`，只在一个**成员**上声明，依赖 `librqbit = "=9.1.0"`。声明时 Cargo 报「Locking 346 packages to latest Rust **1.89** compatible versions」并显式记录 `Adding leaky-bucket v1.1.2 (available: v1.1.5, requires Rust 1.95)`；不声明时报「Locking 350 packages to latest Rust **1.98.1** compatible versions」，`leaky-bucket` 落到 **1.1.5**，包数从 347 涨到 351。也就是说成员级声明确实绑定 MSRV 感知解析——这正是接入 librqbit 后保住 `msrv` job 的机制，不需要手工钉 `leaky-bucket`。
+
+The declaration on a member manifest is not merely metadata: it constrains resolution. A controlled experiment in a scratch workspace outside the repository — root carrying only `resolver = "3"` and no `rust-version`, the declaration placed on a single **member**, depending on `librqbit = "=9.1.0"` — reports "Locking 346 packages to latest Rust **1.89** compatible versions" with `Adding leaky-bucket v1.1.2 (available: v1.1.5, requires Rust 1.95)` recorded explicitly when declared, and "Locking 350 packages to latest Rust **1.98.1** compatible versions" when not, where `leaky-bucket` lands on **1.1.5** and the package count grows from 347 to 351. Member-level declarations therefore do bind MSRV-aware resolution. That is the mechanism that keeps the `msrv` job intact once librqbit is wired in, and it removes any need to pin `leaky-bucket` by hand.
+
+对现有依赖没有影响：加上这 14 行后，已提交的 555 包 `Cargo.lock` 在 1.89 上仍通过 `cargo metadata --locked`，锁文件逐字节未变。现有依赖本来就全部兼容 1.89，所以这是纯声明性改动；它改变的是**将来**重新解析时的上限。
+
+Existing dependencies are unaffected: with those 14 lines added, the committed 555-package `Cargo.lock` still passes `cargo metadata --locked` on 1.89 and is byte-for-byte unchanged. Existing dependencies were already 1.89-compatible, so this is a purely declarative change; what it changes is the ceiling on **future** re-resolution.
 
 下列实测在 macOS `aarch64-apple-darwin`（宿主 stable Rust 1.98.1）完成；CI 在 Ubuntu 上强制同一下限，但尚未在 Linux 上重跑完整工具链矩阵。
 

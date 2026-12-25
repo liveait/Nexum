@@ -3,6 +3,7 @@ name = "nexum-desktop"
 version = "0.1.0"
 description = "Nexum desktop application"
 edition = "2024"
+rust-version = "1.89"
 
 [dependencies]
 tauri = { version = "=2.11.6", features = [] }
