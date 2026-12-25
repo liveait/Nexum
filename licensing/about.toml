@@ -3,10 +3,19 @@
 # it with `--fail`, so a dependency whose licence expression cannot be satisfied
 # from this list breaks the build instead of reaching a shipped bundle.
 #
-# This is a ceiling, not a wish list. Every entry below was derived empirically:
-# the list was started empty, and each generation failure named the one licence
-# that was actually required. Nothing here is accepted "just in case", which is
-# what makes a future failure meaningful rather than noise.
+# This is a ceiling, not a wish list. An entry earns its place only if some
+# crate's licence expression cannot be satisfied without it. Nothing here is
+# accepted "just in case", which is what makes a future failure meaningful
+# rather than noise.
+#
+# The rule that decides this, and it is load-bearing: an `OR` expression is
+# satisfied by any ONE accepted branch, so a licence that only ever appears as
+# a branch of a disjunction with an already-accepted alternative is not
+# required. The current report proves it from four directions at once —
+# `BSL-1.0`, `LGPL-2.1-or-later`, `Unlicense` and `CC0-1.0` all occur in the
+# resolved graph, none is listed here, and the gate still passes. Conversely an
+# `AND` expression needs every branch, and a bare expression needs exactly
+# itself.
 #
 # Deliberately absent, and why:
 #
@@ -22,6 +31,16 @@
 #       Also carried by that earlier probe, also required by nothing currently
 #       resolved. Add one back when a dependency asks for it, with a reason.
 #
+#   0BSD, MIT-0
+#       Added by the first pass at this list and removed again on review: each
+#       is the sole namesake of exactly one crate, and that crate is disjunctive
+#       — `adler2` is `0BSD OR MIT OR Apache-2.0`, `dunce` is
+#       `CC0-1.0 OR MIT-0 OR Apache-2.0` — so the MIT/Apache branches already
+#       satisfy them. Keeping them would have been the very "accepted just in
+#       case" this file forbids. Note that the qualification harness is not a
+#       reason either: CI runs cargo-about against the root manifest only, so
+#       the harness's own graph is outside this gate.
+#
 # MPL-2.0 is accepted, and that is a real decision rather than a formality. Five
 # crates in the macOS product graph are MPL-2.0 — `cssparser`, `cssparser-macros`,
 # `selectors` and `dtoa-short` via Tauri's `dom_query`, plus `option-ext` via
@@ -30,19 +49,16 @@
 # those files would require making the modified files available under the MPL.
 
 accepted = [
-    "0BSD",
     "Apache-2.0",
-    # `target-lexicon`, reached through Tauri's build dependencies. cargo-about
-    # parses each entry as a single licensee, so the exception has to travel with
-    # the licence id rather than being listed on its own.
+    # `target-lexicon` is bare `Apache-2.0 WITH LLVM-exception` — no fallback
+    # branch — so this one is strictly required. cargo-about parses each entry
+    # as a single licensee, so the exception has to travel with the licence id
+    # rather than being listed on its own.
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
-    # Only the qualification harness needs this one; it is kept here so a single
-    # file serves both workspaces.
-    "MIT-0",
     "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
