@@ -234,6 +234,36 @@ The CI `librqbit qualification` job runs the same four steps on the 1.89.0 floor
 
 The tests run real BT transfers over loopback (the seeder is reached directly via `initial_peers`, with multicast and DHT disabled), needing no network, tracker or external fixture; a full run takes about four seconds. Results, the Linux verification gap and other known gaps are recorded in [RFC 0005](RFC/0005-librqbit-qualification.md).
 
+<a id="third-party-licences"></a>
+
+### 第三方许可 / Third-party licences
+
+可接受的第三方许可写在 [`licensing/about.toml`](../licensing/about.toml)，由 CI 的 `notices` job 用 `cargo-about` 消费。它是一份**上限**而不是一张愿望清单：依赖的许可表达式没法从这份列表满足时构建就失败，而不是被放行到 bundle 里。列表里的每一项都是实测出来的——从空列表开始，让每次生成失败自己指出真正需要的那一项——所以将来某次失败意味着真事情，而不是噪音。
+
+Accepted third-party licences live in [`licensing/about.toml`](../licensing/about.toml) and are consumed by the CI `notices` job with `cargo-about`. The list is a **ceiling**, not a wish list: when a dependency's licence expression cannot be satisfied from it, the build fails rather than the dependency being waved into a bundle. Every entry was derived empirically — starting from an empty list and letting each generation failure name the licence actually required — so a future failure means something real rather than noise.
+
+改动 Rust 依赖后在仓库根目录重跑：
+
+After changing Rust dependencies, re-run this from the repository root:
+
+```bash
+cargo fetch --locked --workspace
+cargo-about generate --manifest-path Cargo.toml --config licensing/about.toml \
+  --locked --offline --fail --format json --output-file nexum-notices.json
+```
+
+`--fail` 是关键：没有它，无法解析的许可只是警告。`cargo-about` 不在项目依赖里，需要单独安装（`cargo install cargo-about --version 0.9.3 --locked --features cli`）；CI 用的是钉住校验和的预编译二进制。另外 `--format json` 与位置参数模板互相顶撞——给了模板，handlebars 就赢，`--format json` 被静默忽略。
+
+`--fail` is what makes it a gate: without it, an unresolvable licence is only a warning. `cargo-about` is not a project dependency and must be installed separately (`cargo install cargo-about --version 0.9.3 --locked --features cli`); CI uses a checksum-pinned prebuilt binary. Note also that `--format json` collides with a positional template — give a template and handlebars wins, silently ignoring `--format json`.
+
+**门槛失败时怎么办。** 先读失败信息指向的 manifest 与许可表达式，判断这是不是一个可以接受的新许可。可以接受就往 `accepted` 里加一项，并在同一处写清为什么；**不要**为了变绿而加一个当前没有依赖需要的许可——那份列表里曾经有五项正是这样来的，包括 `LGPL-2.1-or-later`，它从来没有任何依赖需要，去掉它之后真正 LGPL-only 的依赖才会撞上这道门。每一项都按单个 licensee 解析，所以 `OR` 的分支要拆开、只需接受其中一支；带 `WITH` 的许可（如 `Apache-2.0 WITH LLVM-exception`）必须整条写出。
+
+**When the gate fails.** Read the manifest and licence expression the failure points at, and decide whether this is a newly acceptable licence. If so, add one entry to `accepted` and say why right there. Do **not** add a licence no current dependency needs just to go green — five such entries had accumulated in this list, `LGPL-2.1-or-later` among them, none required by anything; dropping it is what makes a genuinely LGPL-only dependency hit the gate. Each entry parses as a single licensee, so OR branches are split and only one needs accepting, and a `WITH` licence such as `Apache-2.0 WITH LLVM-exception` must be written whole.
+
+**这道门不管 bundle。** 它关的是许可清单。Desktop App 目前仍然不携带任何第三方许可文件：`apps/desktop/src-tauri/resources/` 是空的，而 `tauri.conf.json` 把它映射进了 bundle。把生成的报告放进包里、并在 `scripts/verify-desktop-bundle.mjs` 里加检查，属于 M3 分发工作，还没有做；许可文本完整度也还有缺口（macOS 产品图里 91 个 crate 用的是通用默认文本而不是各自包内的文件）。复核过程与全部实测数字见 [RFC 0005 的第三方许可复核一节](RFC/0005-librqbit-qualification.md#第三方许可复核--third-party-licence-review)。
+
+**This gate does not cover the bundle.** It polices the licence list. The Desktop app still ships no third-party licence files: `apps/desktop/src-tauri/resources/` is empty even though `tauri.conf.json` maps it into the bundle. Putting a generated report into the package and checking for it in `scripts/verify-desktop-bundle.mjs` belongs to the M3 distribution work and has not been done; licence-text completeness also has a gap (91 crates in the macOS product graph are served by the generic default text rather than a file from their own package). The review itself, with all measured figures, is in the third-party licence review section of [RFC 0005](RFC/0005-librqbit-qualification.md#第三方许可复核--third-party-licence-review).
+
 <a id="checking-ci-after-merge"></a>
 <a id="合并后的-ci-核对"></a>
 

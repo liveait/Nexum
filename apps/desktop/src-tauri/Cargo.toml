@@ -1,6 +1,7 @@
 [package]
 name = "nexum-desktop"
 version = "0.1.0"
+license = "MIT"
 description = "Nexum desktop application"
 edition = "2024"
 rust-version = "1.89"

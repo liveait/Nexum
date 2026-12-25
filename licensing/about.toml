@@ -1,0 +1,49 @@
+# Accepted third-party licences for the Nexum product workspace, consumed by
+# `cargo-about generate --config licensing/about.toml`. The `notices` CI job runs
+# it with `--fail`, so a dependency whose licence expression cannot be satisfied
+# from this list breaks the build instead of reaching a shipped bundle.
+#
+# This is a ceiling, not a wish list. Every entry below was derived empirically:
+# the list was started empty, and each generation failure named the one licence
+# that was actually required. Nothing here is accepted "just in case", which is
+# what makes a future failure meaningful rather than noise.
+#
+# Deliberately absent, and why:
+#
+#   LGPL-2.1-or-later
+#       No crate in the product graph needs it. `r-efi` offers it only as one
+#       option in `MIT OR Apache-2.0 OR LGPL-2.1-or-later`, which the MIT and
+#       Apache branches already satisfy, and `r-efi` is not in the
+#       aarch64-apple-darwin graph at all. An earlier probe's list carried this
+#       entry; dropping it means a genuinely LGPL-only dependency now fails the
+#       gate instead of being waved into a bundle.
+#
+#   BSD-2-Clause, BSL-1.0, CC0-1.0, Unlicense
+#       Also carried by that earlier probe, also required by nothing currently
+#       resolved. Add one back when a dependency asks for it, with a reason.
+#
+# MPL-2.0 is accepted, and that is a real decision rather than a formality. Five
+# crates in the macOS product graph are MPL-2.0 — `cssparser`, `cssparser-macros`,
+# `selectors` and `dtoa-short` via Tauri's `dom_query`, plus `option-ext` via
+# `wry` -> `dirs` — and all five ship their own licence text. MPL-2.0 is
+# file-level copyleft: unmodified use imposes no obligation, but patching one of
+# those files would require making the modified files available under the MPL.
+
+accepted = [
+    "0BSD",
+    "Apache-2.0",
+    # `target-lexicon`, reached through Tauri's build dependencies. cargo-about
+    # parses each entry as a single licensee, so the exception has to travel with
+    # the licence id rather than being listed on its own.
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    # Only the qualification harness needs this one; it is kept here so a single
+    # file serves both workspaces.
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]

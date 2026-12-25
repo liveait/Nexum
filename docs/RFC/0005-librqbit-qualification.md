@@ -64,6 +64,9 @@ cargo metadata --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml --locked --f
 cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/nexum-cargo-about
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
+# SUPERSEDED — do not copy this list. It is the original probe's, and a later
+# review found five of its entries required by nothing and one required licence
+# missing from it. Use licensing/about.toml; see "Third-party licence review".
 # Expand about.toml's accepted list to the values shown below before generation.
 cargo_home=${CARGO_HOME:?"CARGO_HOME must point at the cargo home"}
 about_template=$(find "$cargo_home/registry/src" -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
@@ -99,6 +102,9 @@ cargo metadata --manifest-path /tmp/nexum-rqbit-qual-cli/Cargo.toml --locked --f
 cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/nexum-cargo-about
 cd /tmp/nexum-rqbit-qual-cli
 /tmp/nexum-cargo-about/bin/cargo-about init --no-handlebars
+# SUPERSEDED — do not copy this list. It is the original probe's, and a later
+# review found five of its entries required by nothing and one required licence
+# missing from it. Use licensing/about.toml; see "Third-party licence review".
 # Expand about.toml's accepted list to the values shown below before generation.
 cargo_home=${CARGO_HOME:?"CARGO_HOME must point at the cargo home"}
 about_template=$(find "$cargo_home/registry/src" -path '*/cargo-about-0.9.3/resources/default.hbs' -print -quit)
@@ -293,3 +299,70 @@ CI therefore gains a `librqbit qualification` job that runs the four gates above
 **Linux verified by the job's first run.** Every local result above was taken on macOS arm64. The job passed on `ubuntu-latest` in 1 minute 34 seconds at commit `d96f368` in [its first run](https://github.com/liveait/Nexum/actions/runs/51780491254/job/160078669677), with `Check formatting`, `Check`, `Test` and `Clippy` all executed and passing — checked step by step rather than inferred from a green badge. The `Detect qualification changes` gate passed in the same run, showing the gate really let the job through instead of silently skipping it; the latter is indistinguishable from "all fine" in appearance and is the failure mode this job most needs to guard against.
 
 This is the first Linux evidence, but it covers only this job: the tool's timeouts (120s park, 180s transfer, 60s quiesce) sit far above observed durations, and a single pass does not establish the absence of flakes. Repeated stability on Linux remains unmeasured.
+
+## 第三方许可复核 / Third-party licence review
+
+B1 的最后一项具名缺口是「最终 notices/bundle 复核」。2026-12-25 在 `aarch64-apple-darwin`、stable Rust 1.98.1、`cargo-about 0.9.3` 上完成，结论是**产品当前一份第三方许可都不随包分发**，而候选依赖本身不引入任何 copyleft。
+
+The last named B1 gap was the "final notices/bundle review". Completed 2026-12-25 on `aarch64-apple-darwin`, stable Rust 1.98.1, `cargo-about 0.9.3`. The conclusion is that **the product ships no third-party notices at all**, while the candidate dependency itself introduces no copyleft.
+
+**产品侧没有任何许可交付物。** `apps/desktop/src-tauri/resources/` 是空目录，而 `tauri.conf.json` 把 `"resources/": ""` 映射进 bundle；仓库里除根 `LICENSE`（MIT）外没有任何 LICENSE/COPYING/NOTICE 被 git 跟踪；`scripts/verify-desktop-bundle.mjs` 不检查许可；`.github/workflows/` 里 `cargo-about`、license、notices 一次都没出现。仓库中匹配 `*notice*` 的文件只有 `firstRunNotice.ts` / `upgradeNotice.ts` 及其测试，属于界面文案，与许可无关。
+
+**The product has no licence deliverable.** `apps/desktop/src-tauri/resources/` is an empty directory even though `tauri.conf.json` maps `"resources/": ""` into the bundle; apart from the root `LICENSE` (MIT) no LICENSE/COPYING/NOTICE file is tracked by git; `scripts/verify-desktop-bundle.mjs` checks no licences; and `cargo-about`, license and notices appear nowhere in `.github/workflows/`. The only `*notice*` files in the repository are `firstRunNotice.ts`, `upgradeNotice.ts` and their tests, which are UI copy unrelated to licensing.
+
+**`nexum-desktop` 缺 `license` 字段，这会让报告直接生成失败。** 14 个成员中有 13 个声明 `license = "MIT"`，只有 Desktop 没有；根 `LICENSE` 也是 MIT，故补上同一行。缺它时 cargo-about 不是警告而是报错退出：`unable to synthesize license expression … encountered 1 errors resolving licenses, unable to generate output`。资格工具 `nexum-librqbit-qualification` 有同样问题，在 `--fail` 下同样失败，一并补上。
+
+**`nexum-desktop` had no `license` field, and that fails generation outright.** Thirteen of the fourteen members declare `license = "MIT"`; only Desktop did not, and the root `LICENSE` is MIT, so the same line was added. Without it cargo-about does not warn but errors out: `unable to synthesize license expression … encountered 1 errors resolving licenses, unable to generate output`. The harness `nexum-librqbit-qualification` had the same defect and fails under `--fail` for the same reason; both were fixed.
+
+**本 RFC 前面那份 accepted 列表是错的，两个方向都错。** 它被沿用到本次复核，但把它清空、让每次生成失败自己指出真正需要的许可，得到的结果完全不同：有 5 项没有任何依赖需要（`BSD-2-Clause`、`BSL-1.0`、`CC0-1.0`、`LGPL-2.1-or-later`、`Unlicense`），另有 1 项被需要却没有（`Apache-2.0 WITH LLVM-exception`，来自 Tauri 构建依赖链上的 `target-lexicon 0.12.16`）。现在仓库里的 `licensing/about.toml` 共 11 项，是产品图与候选图各自最小集的并积。
+
+**The accepted list earlier in this RFC was wrong, in both directions.** It had been carried forward into this review, but emptying it and letting each generation failure name the licence actually required gives a different answer: five entries are needed by nothing (`BSD-2-Clause`, `BSL-1.0`, `CC0-1.0`, `LGPL-2.1-or-later`, `Unlicense`) and one required licence was missing (`Apache-2.0 WITH LLVM-exception`, from `target-lexicon 0.12.16` on Tauri's build-dependency chain). The repository's `licensing/about.toml` now holds 11 entries, the union of the two workspaces' individually minimal sets.
+
+其中 `LGPL-2.1-or-later` 值得单说：它从来不是被需要的，`r-efi` 只是在 `MIT OR Apache-2.0 OR LGPL-2.1-or-later` 这个三重许可里把它列为选项之一，MIT 与 Apache 分支已经满足要求。把它从列表里去掉意味着以后真的出现 LGPL-only 依赖时，门槛会失败并要求一次明确决定，而不是静默放行进 bundle。
+
+`LGPL-2.1-or-later` deserves its own sentence: it was never actually required. `r-efi` merely lists it as one option in the triple `MIT OR Apache-2.0 OR LGPL-2.1-or-later`, which the MIT and Apache branches already satisfy. Removing it from the list means a future genuinely LGPL-only dependency fails the gate and forces an explicit decision instead of slipping into a bundle.
+
+两个解析细节踩过了才写进配置注释：`accepted` 的每一项按单个 `Licensee` 解析，`"0BSD OR MIT OR Apache-2.0"` 这种整条表达式会报 `expected a 'WITH' here`，所以 OR 的每个分支要拆开、只需接受其中一支；而 `satisfies` 会连 `WITH` 附加项一起比较，所以 `Apache-2.0 WITH LLVM-exception` 必须整条写出，单列 `LLVM-exception` 同样解析失败。
+
+Two parsing details had to be learned before the config comments could be written: each `accepted` entry is parsed as a single `Licensee`, so a whole expression like `"0BSD OR MIT OR Apache-2.0"` fails with `expected a 'WITH' here` — the OR branches must be split and only one of them accepted; and `satisfies` compares the `WITH` addition too, so `Apache-2.0 WITH LLVM-exception` has to be written whole, while listing `LLVM-exception` on its own fails to parse as well.
+
+**候选依赖不引入 copyleft。** 按 `--target aarch64-apple-darwin` 过滤后，候选图 257 个 crate、93 条许可文本；其中 186 个不在产品 macOS 图里，这 186 个中**copyleft 表达式为 0**。13 个 `librqbit*` crate 全部是 Apache-2.0。
+
+**The candidate introduces no copyleft.** Filtered to `--target aarch64-apple-darwin`, the candidate graph holds 257 crates and 93 licence texts; 186 of them are not in the product's macOS graph, and **zero** of those 186 carry a copyleft expression. All thirteen `librqbit*` crates are Apache-2.0.
+
+**真正编进 macOS 的 copyleft 只有 MPL-2.0，而且来自 Tauri，不来自 librqbit。** `cssparser 0.36.0`、`cssparser-macros 0.6.1`、`selectors 0.36.1`、`dtoa-short 0.3.5` 经 `dom_query` ← `tauri-plugin-fs`／`tauri-utils` 进入，`option-ext 0.2.0` 经 `wry` → `dirs` 进入；五个都自带许可文本（`LICENSE` 或 `LICENSE.txt`）。MPL-2.0 是文件级 copyleft：不修改不产生义务，一旦改动其中某个文件就要按 MPL 公开改动后的文件。`r-efi` 的 LGPL 选项不在 `aarch64-apple-darwin` 图内。
+
+**The only copyleft actually compiled for macOS is MPL-2.0, and it comes from Tauri, not from librqbit.** `cssparser 0.36.0`, `cssparser-macros 0.6.1`, `selectors 0.36.1` and `dtoa-short 0.3.5` arrive via `dom_query` ← `tauri-plugin-fs` / `tauri-utils`, and `option-ext 0.2.0` via `wry` → `dirs`; all five ship their own licence text (`LICENSE` or `LICENSE.txt`). MPL-2.0 is file-level copyleft: unmodified use creates no obligation, but patching one of those files requires publishing the modified files under the MPL. The `r-efi` LGPL option is not in the `aarch64-apple-darwin` graph.
+
+**计数与其边界。** 产品全目标图 513 个 crate、138 条许可文本；macOS 过滤后 317 个（303 个 registry 包 + 14 个工作区成员）、109 条文本。303 这个数与 `cargo tree --workspace --target aarch64-apple-darwin` 的结果**逐一相等，双向差集都是 0**——第一次比对出现 426 对 317 的差异，原因是 `--prefix none` 的输出带 `(*)` 与 `(proc-macro)` 后缀而解析脚本没剥掉，那次比对作废，此处是重做后的结果。按 normal 边只有 284 个，即报告里仍有 19 个是构建期或开发期依赖（`tauri-build`、`cc`、`pkg-config`、`vcpkg`、`embed-resource` 等），不会随包分发；五个 MPL crate 都不在这 19 个里。
+
+**Counts, and their limits.** The product's all-targets graph is 513 crates with 138 licence texts; filtered to macOS it is 317 (303 registry packages plus 14 workspace members) with 109 texts. The 303 is **exactly equal** to `cargo tree --workspace --target aarch64-apple-darwin`, with an empty difference in both directions — an earlier comparison reporting 426 against 317 was void, because `--prefix none` output carries `(*)` and `(proc-macro)` suffixes that the parsing script did not strip; the figure here is the redo. On normal edges only there are 284, so 19 crates in the report are build-time or development-time dependencies (`tauri-build`, `cc`, `pkg-config`, `vcpkg`, `embed-resource` and others) that never ship; none of the five MPL crates is among those 19.
+
+**许可文本的完整度有一处真实缺口。** macOS 产品图里 91 个 crate 用的是 cargo-about 的**通用默认文本**而不是各自包内的文件（70 个 Apache-2.0、20 个 MIT、1 个 BSD-3-Clause），原因是它们只声明 SPDX 表达式而没有随包放许可文件；候选图对应的是 57 个。条款本身照常适用，缺的是署名文本，这属于 notices 完整度问题而不是许可冲突，但在补齐前不能声称报告已经可分发。
+
+**Licence-text completeness has one real gap.** In the macOS product graph, 91 crates are served by cargo-about's **generic default text** rather than a file from their own package (70 Apache-2.0, 20 MIT, 1 BSD-3-Clause), because they declare an SPDX expression without shipping a licence file; the candidate graph's figure is 57. The terms still apply — what is missing is attribution text. That is a notices-completeness problem rather than a licence conflict, but until it is closed the report cannot be claimed as distributable.
+
+**门槛已经落地，不是临时脚本。** CI 新增 `notices` job：装钉住校验和的 cargo-about 0.9.3 预编译二进制（`x86_64-unknown-linux-musl`，SHA-256 `3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4`），`cargo fetch --locked --workspace` 把源码解到本地，再跑 `cargo-about generate --manifest-path Cargo.toml --config licensing/about.toml --locked --offline --fail --format json`，结果作为 artifact 上传。`--fail` 的两侧都实测过：产品侧 exit 0、零警告；候选侧在补 `license` 字段之前 exit 1，补之后才是干净的，所以这道门对两边都真的会响。资格工具**故意不进这道门**：它不分发任何东西，而且等 librqbit 进入产品依赖图后，这道门会自动覆盖它。
+
+**The gate is real, not a throwaway script.** CI gains a `notices` job: it installs the checksum-pinned cargo-about 0.9.3 prebuilt binary (`x86_64-unknown-linux-musl`, SHA-256 `3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4`), runs `cargo fetch --locked --workspace` to get sources on disk, then `cargo-about generate --manifest-path Cargo.toml --config licensing/about.toml --locked --offline --fail --format json`, and uploads the result as an artifact. `--fail` was tested on both sides: the product exits 0 with zero warnings, and the candidate exited 1 before its `license` field was added and is clean after, so the gate genuinely fires for both. The harness is **deliberately not gated here**: it ships nothing, and once librqbit joins the product dependency graph this job covers it automatically.
+
+复现命令如下。注意 `--format json` 与位置参数模板互相顶撞：只要给了模板，handlebars 就赢，`--format json` 被静默忽略——本次复核早期就因此把一份 HTML 当成了 JSON（文件字节数与同名 HTML 完全一致才发现）。要么给模板出 HTML，要么不给模板出 JSON。
+
+The reproduction commands follow. Note that `--format json` and a positional template collide: give a template and handlebars wins, silently ignoring `--format json` — early in this review that turned an HTML report into a file named `.json`, caught only because its byte count matched the same-named HTML exactly. Either pass a template for HTML, or pass neither for JSON.
+
+```bash
+cargo install cargo-about --version 0.9.3 --locked --features cli --root /tmp/nexum-cargo-about
+# JSON, no template (a positional template would silently override --format json)
+/tmp/nexum-cargo-about/bin/cargo-about generate \
+  --manifest-path Cargo.toml --config licensing/about.toml \
+  --locked --offline --fail --format json --output-file nexum-notices.json
+# The qualification harness is its own workspace:
+/tmp/nexum-cargo-about/bin/cargo-about generate \
+  --manifest-path qualification/librqbit-wrapper/Cargo.toml \
+  --config licensing/about.toml --locked --offline --format json \
+  --output-file /tmp/nexum-candidate-notices.json
+```
+
+**仍未完成 / Still open.** 这道门关的是许可清单，不是 bundle：App 目前仍然不携带任何第三方许可文件，`resources/` 依旧为空，把生成的报告放进 bundle 并在 `verify-desktop-bundle.mjs` 里加检查属于 M3 分发工作，本次没有做。91 个依赖通用默认文本的 crate 也仍未取得各自署名文本。最终报告仍需在 librqbit 真正进入产品依赖图、锁文件定型后按产品目标平台重生成。
+
+**Still open.** This gate polices the licence list, not the bundle: the app still carries no third-party licence files, `resources/` is still empty, and putting a generated report into the bundle with a matching check in `verify-desktop-bundle.mjs` belongs to the M3 distribution work and was not done here. The 91 crates served by the generic default text still lack their own attribution text either. The final report still has to be regenerated for the product's target platforms once librqbit is actually in the product dependency graph and the lockfile has settled.
