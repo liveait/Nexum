@@ -1230,7 +1230,7 @@ mod tests {
     fn rpc_result_ok_serializes() {
         let result = RpcResult::ok(serde_json::json!({"tasks": []}));
         assert!(result.success);
-        assert!(!result.error.is_some());
+        assert!(result.error.is_none());
     }
 
     #[test]

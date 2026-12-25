@@ -88,6 +88,28 @@ cargo update -p leaky-bucket --precise 1.1.2   # 断开 1.95 依赖链 / breaks 
 
 Pinning `leaky-bucket` to `1.1.2` removes `lock_api 0.5.0`, `parking_lot 0.13.0`, `parking_lot_core 0.10.0` and `redox_syscall 0.9.5`; `1.1.4` is not enough because it also declares 1.95 and still pulls in `parking_lot 0.13`.
 
+### 1.89 上的其他门槛 / Other gates on 1.89
+
+CI 的 `msrv` job 只强制 `cargo check`。但本指南[「Rust 检查」](#rust-checks)一节要求开发者运行 Clippy，所以 1.89 上的 Clippy 同样必须干净，否则照文档操作的 1.89 开发者会撞上失败。1.89 与 stable 的 Clippy lint 集合不同：以下两种写法在 stable 上不报，只在 1.89 上报错，均已修正。
+
+The CI `msrv` job enforces `cargo check` only. The [Rust Checks](#rust-checks) section of this guide requires developers to run Clippy, so Clippy must also be clean on 1.89 — otherwise a 1.89 developer following the documentation hits a failure. The 1.89 and stable Clippy lint sets differ: the two constructs below are not reported on stable and are errors on 1.89. Both are fixed.
+
+- `clippy::needless_doctest_main`：`crates/engine/src/ftp/resume.rs` 的 `compile_fail` doctest 多套了一层 `fn main`。doctest 本身已被包裹，去掉外层即可，`compile_fail` 行为不变。
+
+  `clippy::needless_doctest_main`: the `compile_fail` doctest in `crates/engine/src/ftp/resume.rs` wrapped its body in an extra `fn main`. Doctests are already wrapped, so removing the outer one is enough and `compile_fail` behaviour is unchanged.
+- `clippy::nonminimal_bool`：`apps/desktop/src-tauri/src/desktop_lib.rs` 的 `assert!(!result.error.is_some())` 改写为 `assert!(result.error.is_none())`。
+
+  `clippy::nonminimal_bool`: `assert!(!result.error.is_some())` in `apps/desktop/src-tauri/src/desktop_lib.rs` is rewritten as `assert!(result.error.is_none())`.
+
+除 `cargo check --locked --workspace --all-targets` 外，1.89 上还单独通过：
+
+Beyond `cargo check --locked --workspace --all-targets`, 1.89 also passes:
+
+```bash
+cargo +1.89.0 test --locked --workspace --doc                        # 2 passed / 0 failed
+cargo +1.89.0 clippy --locked --workspace --all-targets -- -D warnings  # 0 warnings
+```
+
 ### 与 librqbit 集成的关系 / Relation to the librqbit integration
 
 `librqbit 9.1.0` 自身不声明 `rust-version`，使用 edition 2024，并在 `src/session.rs` 等处使用 let-chain，源码下限不低于 1.88。按当前解析，它经非可选依赖 `librqbit-dht` 引入 `leaky-bucket`（没有可关闭该链的 feature），而 `leaky-bucket >= 1.1.3` 拉起需要 Rust 1.95 的 `parking_lot 0.13` 链。因此 B1 引入 librqbit 的 PR 必须同时带上 `leaky-bucket` 固定；该固定不改变项目的 1.89 下限。
