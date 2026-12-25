@@ -209,6 +209,57 @@ fn managed_metainfo_inspection_is_private_and_expires_on_process_restart() {
     assert!(restarted.exit(Duration::from_secs(3)).success());
 }
 
+#[test]
+fn managed_shutdown_exits_and_closes_live_magnet_peer_socket() {
+    let dir = TestDir::new();
+    let mut child = ManagedChild::start(&dir.data);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_address = listener.local_addr().unwrap();
+    let (handshake_tx, handshake_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut handshake = [0; 68];
+        stream.read_exact(&mut handshake).unwrap();
+        assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
+        handshake_tx.send(()).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            stream.read(&mut byte).unwrap(),
+            0,
+            "managed orderly shutdown must close the active peer socket"
+        );
+        closed_tx.send(()).unwrap();
+    });
+    let source = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=sentinel-passkey";
+    let begin = child.call(
+        "torrent.inspect.begin",
+        Some(json!({"magnet":source,"peer":peer_address.to_string()})),
+    );
+    let inspection_id = begin["inspection_id"].as_str().unwrap();
+    assert_eq!(inspection_id.len(), 32);
+    handshake_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(child.call("task.list", None), json!([]));
+    child.frame(&json!({"type":"shutdown", "control_version":1}));
+    assert!(child.exit(Duration::from_secs(3)).success());
+    closed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    peer.join().unwrap();
+    child.assert_private_output("sentinel-passkey");
+    for entry in fs::read_dir(&dir.data).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("sentinel-passkey"),
+                "managed storage persisted the raw Magnet display name"
+            );
+        }
+    }
+}
+
 struct TestDir {
     root: PathBuf,
     data: PathBuf,

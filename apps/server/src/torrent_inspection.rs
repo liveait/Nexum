@@ -645,6 +645,84 @@ mod tests {
         inspector.shutdown();
     }
 
+    #[test]
+    fn expiring_tracker_inspection_joins_before_any_announce() {
+        use std::net::UdpSocket;
+        let tracker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tracker
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let endpoint = tracker.local_addr().unwrap();
+        let (connect_seen_tx, connect_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let tracker_worker = thread::spawn(move || {
+            let mut request = [0; 1200];
+            let (length, source) = tracker.recv_from(&mut request).unwrap();
+            assert_eq!(length, 16);
+            assert_eq!(u32::from_be_bytes(request[8..12].try_into().unwrap()), 0);
+            connect_seen_tx
+                .send((source, request[12..16].to_vec()))
+                .unwrap();
+            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let mut response = Vec::new();
+            response.extend_from_slice(&0_u32.to_be_bytes());
+            response.extend_from_slice(&request[12..16]);
+            response.extend_from_slice(&0x0102030405060708_u64.to_be_bytes());
+            tracker.send_to(&response, source).unwrap();
+            tracker
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            assert!(
+                matches!(
+                    tracker.recv_from(&mut request),
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                ),
+                "expired tracker worker sent an announce after its connect reply"
+            );
+        });
+
+        let mut inspector = Inspector::with_parser(
+            Arc::new(torrent::inspect_metainfo),
+            Duration::from_millis(100),
+            PARSE_BUDGET,
+        )
+        .unwrap();
+        inspector.tracker_policy =
+            Some(EndpointPolicy::parse(&endpoint.to_string(), &endpoint.to_string()).unwrap());
+        let magnet = format!(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://{endpoint}"
+        );
+        let started = inspector
+            .begin_with_transport(
+                Principal::Authenticated,
+                &json!({"magnet":magnet,"tracker_index":0}),
+                true,
+            )
+            .unwrap();
+        let id = id(started);
+        let (_, transaction) = connect_seen_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(transaction.len(), 4);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while inspector
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .jobs
+            .contains_key(&id)
+        {
+            assert!(Instant::now() < deadline, "expired worker was not joined");
+            thread::sleep(Duration::from_millis(2));
+        }
+        release_tx.send(()).unwrap();
+        tracker_worker.join().unwrap();
+        inspector.shutdown();
+    }
+
     fn params() -> Value {
         // A three-byte, one-piece v1 torrent; only the info dictionary is hashed.
         let raw = [
