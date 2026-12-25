@@ -3,7 +3,7 @@
 
 # 开发指南 / Development Guide
 
-导航 / Contents: [环境 / Environment](#environment) · [工作区 / Workspace](#workspace) · [开发流程入口 / Development Workflow Entry](#development-workflow-entry) · [Rust 检查 / Rust Checks](#rust-checks) · [合并后的 CI 核对 / Checking CI After Merge](#checking-ci-after-merge) · [Server 与 CLI / Server and CLI](#server-and-cli) · [认证 / Authentication](#authentication) · [RPC 限流 / RPC Rate Limiting](#rpc-rate-limiting) · [Desktop](#desktop) · [浏览器扩展 / Browser Extension](#browser-extension)
+导航 / Contents: [环境 / Environment](#environment) · [最低受支持工具链 / Minimum supported toolchain](#msrv) · [工作区 / Workspace](#workspace) · [开发流程入口 / Development Workflow Entry](#development-workflow-entry) · [Rust 检查 / Rust Checks](#rust-checks) · [合并后的 CI 核对 / Checking CI After Merge](#checking-ci-after-merge) · [Server 与 CLI / Server and CLI](#server-and-cli) · [认证 / Authentication](#authentication) · [RPC 限流 / RPC Rate Limiting](#rpc-rate-limiting) · [Desktop](#desktop) · [浏览器扩展 / Browser Extension](#browser-extension)
 
 <a id="environment"></a>
 <a id="环境"></a>
@@ -14,9 +14,9 @@ Nexum 是使用 Rust 2024 edition 的工作区，桌面客户端采用 Tauri 2�
 
 Nexum is a Rust 2024-edition workspace with a Tauri 2 desktop client. The desktop frontend uses TypeScript and React; the browser extension is written in TypeScript.
 
-- Rust stable（1.85 或更新版本）、Cargo、`rustfmt` 和 Clippy
+- Rust stable（最低 1.89，见[最低受支持工具链](#msrv)）、Cargo、`rustfmt` 和 Clippy
 
-  Rust stable (1.85 or newer), Cargo, `rustfmt`, and Clippy
+  Rust stable (1.89 minimum, see [Minimum supported toolchain](#msrv)), Cargo, `rustfmt`, and Clippy
 - Node.js（macOS Desktop CI job 使用 Node.js 22）和 pnpm；Desktop 固定 pnpm 11.25.0，并有独立的冻结依赖锁文件
 
   Node.js (the macOS Desktop CI job uses Node.js 22) and pnpm; Desktop pins pnpm 11.25.0 and has its own frozen dependency lockfile
@@ -31,6 +31,68 @@ The Ubuntu CI job installs `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` before che
 当前 Linux Tauri 依赖图通过 GTK 3（`gtk 0.18.2`）引入 `glib 0.18.5`。Dependabot 将其报告为 `GHSA-wrw7-89jp-8q8g` / RustSec `RUSTSEC-2024-0429`；不能把 `glib 0.20` 强制 patch 进依赖图，因为 GTK 3 的 `glib = ^0.18` 约束不兼容。Tauri 2.12.0 和 wry 0.57.0 仍声明 GTK 3 / `glib = 0.18`，常规小版本升级无法移除该告警。在上游 Tauri/wry 的 Linux runtime 迁移到已修复的 GTK binding 版本线，或项目明确迁移到兼容的 GTK 4 栈之前，应保留该告警；macOS 构建不包含这条仅 Linux 的依赖路径。
 
 The Linux Tauri dependency graph currently includes `glib 0.18.5` through GTK 3 (`gtk 0.18.2`). This is reported by Dependabot as `GHSA-wrw7-89jp-8q8g` / RustSec `RUSTSEC-2024-0429`; do not force `glib 0.20` into the graph because GTK 3's `glib = ^0.18` requirement is incompatible. Tauri 2.12.0 and wry 0.57.0 still declare GTK 3 / `glib = 0.18`, so a routine minor upgrade does not remove the advisory. Keep the alert open until the upstream Tauri/wry Linux runtime moves to a fixed GTK binding line or the Linux desktop build is intentionally migrated to a compatible GTK 4 stack; macOS builds do not include this Linux-only dependency path.
+
+<a id="msrv"></a>
+<a id="最低受支持工具链"></a>
+
+## 最低受支持工具链 / Minimum supported toolchain
+
+项目的最低受支持 Rust 版本是 **1.89**。CI 的 `msrv` job 在下限工具链上运行 `cargo check --locked --workspace --all-targets`，因此该下限由 CI 保护，而不只是文档约定。工作区清单不声明 `rust-version`；抬高下限时改 CI 的 pin 与本文档即可。
+
+The project's minimum supported Rust version is **1.89**. The CI `msrv` job runs `cargo check --locked --workspace --all-targets` on the floor toolchain, so the floor is enforced by CI rather than being a documentation convention alone. Workspace manifests do not declare `rust-version`; raising the floor is a CI pin change plus this document.
+
+下列实测在 macOS `aarch64-apple-darwin`（宿主 stable Rust 1.98.1）完成；CI 在 Ubuntu 上强制同一下限，但尚未在 Linux 上重跑完整工具链矩阵。
+
+The measurements below were taken on macOS `aarch64-apple-darwin` (host stable Rust 1.98.1); CI enforces the same floor on Ubuntu, but the full toolchain matrix has not been re-run on Linux.
+
+### 1.89 的由来 / Why 1.89
+
+下限由产品源码和依赖图两处约束共同决定：
+
+The floor is set jointly by product source and the dependency graph:
+
+- 产品源码 / Product source：`apps/server/src/main.rs` 里有两处与工具链版本相关的 API 使用。`:3014` 的 `File::try_lock`（`file_lock`）在 1.88 上报 E0658，在 1.89 上可用；`:2923` 和 `:3872` 的 `PathBuf::is_empty` 在 1.88 和 1.89 上都报 E0599（方法不存在）。把它们改写为 `PathBuf::as_os_str().is_empty()` 后，1.89 上 `--workspace --all-targets` 全绿。
+
+  `apps/server/src/main.rs` contains two toolchain-version-sensitive API uses. `File::try_lock` (`file_lock`) at `:3014` reports E0658 on 1.88 and is available on 1.89; `PathBuf::is_empty` at `:2923` and `:3872` reports E0599 (method not found) on both 1.88 and 1.89. Rewriting them as `PathBuf::as_os_str().is_empty()` makes `--workspace --all-targets` fully green on 1.89.
+- 依赖图 / Dependency graph：在 1.85 上 `cargo check --locked --workspace` 在规划阶段即失败（exit 101）——`darling 0.24.1`、`encoding_rs 0.8.41`、`icu_* 2.3.0`、`idna_adapter 1.2.2`、`plist 1.10.1`、`quick-xml 0.42.0`、`serde_with 3.23.0`、`time 0.3.55` 等声明需要 1.86 至 1.88。本文档先前的「1.85 或更新版本」因此一直不成立。
+
+  On 1.85, `cargo check --locked --workspace` fails during planning (exit 101): `darling 0.24.1`, `encoding_rs 0.8.41`, `icu_* 2.3.0`, `idna_adapter 1.2.2`, `plist 1.10.1`, `quick-xml 0.42.0`, `serde_with 3.23.0`, `time 0.3.55` and others declare 1.86 through 1.88. The previously documented "1.85 or newer" was therefore never true.
+
+### 验证命令与结果 / Verification commands and results
+
+在 `main` @ `ce342b3` 的干净工作树上运行，`CARGO_TARGET_DIR` 指向 `/tmp` 下的隔离目录，避免污染仓库 `target/`：
+
+Run on a clean worktree at `main` @ `ce342b3`, with `CARGO_TARGET_DIR` pointed at an isolated directory under `/tmp` so the repository `target/` stays untouched:
+
+| 目标 / Target | 工具链 / Toolchain | 命令 / Command | 结果 / Result |
+| --- | --- | --- | --- |
+| 工作区 / Workspace | 1.85.0 | `cargo check --locked --workspace` | exit 101 —— 依赖声明 1.86–1.88 |
+| 工作区 / Workspace | 1.88.0 | 同上 / same | exit 101 —— `PathBuf::is_empty`（E0599）、`File::try_lock`（E0658 `file_lock`） |
+| 工作区 / Workspace | 1.89.0（修复前 / before fix） | `cargo check --locked --workspace --all-targets` | exit 101 —— 仅剩 `PathBuf::is_empty` |
+| 工作区 / Workspace | 1.89.0（修复后 / after fix） | 同上 / same | **exit 0** |
+| librqbit 探针 / probe | 1.85.0 | `cargo check --locked` | exit 101 —— `leaky-bucket 1.1.5`、`parking_lot 0.13.0`、`lock_api 0.5.0`、`parking_lot_core 0.10.0` 需要 1.95 |
+| librqbit 探针 / probe | 1.89.0（新锁文件 / fresh lock） | 同上 / same | exit 101 —— 同上四个 1.95 包 |
+| librqbit 探针 / probe | 1.89.0（`leaky-bucket` 固定 1.1.2 / pinned） | 同上 / same | **exit 0**，librqbit 全图通过 |
+| librqbit 探针 / probe | 1.88.0（固定 / pinned） | 同上 / same | exit 101 —— 仅剩 `uuid 1.30.0`（需 1.89） |
+
+librqbit 探针是工作区之外的独立消费者（`librqbit = "=9.1.0"`、`default-features = false`、`features = ["rust-tls"]`，解析出 350 个包），用于在不改动产品依赖图和不写入 `Cargo.lock` 的前提下，测出固定候选的真实下限：
+
+The librqbit probe is a standalone consumer outside the workspace (`librqbit = "=9.1.0"`, `default-features = false`, `features = ["rust-tls"]`, resolving to 350 packages). It measures the pinned candidate's real floor without touching the product dependency graph or writing to `Cargo.lock`:
+
+```bash
+cargo +1.89.0 check --locked --target-dir /tmp/nexum-msrv-target-probe-189
+cargo update -p leaky-bucket --precise 1.1.2   # 断开 1.95 依赖链 / breaks the 1.95 chain
+```
+
+固定 `leaky-bucket` 到 `1.1.2` 会移除 `lock_api 0.5.0`、`parking_lot 0.13.0`、`parking_lot_core 0.10.0` 和 `redox_syscall 0.9.5`；`1.1.4` 不够，因为它同样声明 1.95 并仍拉入 `parking_lot 0.13`。
+
+Pinning `leaky-bucket` to `1.1.2` removes `lock_api 0.5.0`, `parking_lot 0.13.0`, `parking_lot_core 0.10.0` and `redox_syscall 0.9.5`; `1.1.4` is not enough because it also declares 1.95 and still pulls in `parking_lot 0.13`.
+
+### 与 librqbit 集成的关系 / Relation to the librqbit integration
+
+`librqbit 9.1.0` 自身不声明 `rust-version`，使用 edition 2024，并在 `src/session.rs` 等处使用 let-chain，源码下限不低于 1.88。按当前解析，它经非可选依赖 `librqbit-dht` 引入 `leaky-bucket`（没有可关闭该链的 feature），而 `leaky-bucket >= 1.1.3` 拉起需要 Rust 1.95 的 `parking_lot 0.13` 链。因此 B1 引入 librqbit 的 PR 必须同时带上 `leaky-bucket` 固定；该固定不改变项目的 1.89 下限。
+
+`librqbit 9.1.0` declares no `rust-version` of its own, uses edition 2024, and uses let-chains (for example in `src/session.rs`), putting its source floor at no lower than 1.88. As resolved today it reaches `leaky-bucket` through the non-optional `librqbit-dht` dependency (no feature disables that chain), and `leaky-bucket >= 1.1.3` pulls the `parking_lot 0.13` chain that requires Rust 1.95. The PR that integrates librqbit for B1 must therefore carry the `leaky-bucket` pin as well; the pin does not change the project's 1.89 floor.
 
 <a id="workspace"></a>
 <a id="工作区"></a>
@@ -93,9 +155,9 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-仓库会提交 `Cargo.lock`，因为此工作区包含 Server、CLI 和 Desktop 可执行程序；修改 Rust 依赖时应同步更新它。CI 的 Rust job 应在 Ubuntu 上执行完整门槛，必须包含 Server 单元、`managed` 和 `persistence` 测试；是否实际执行以当前 workflow 与运行日志为准，不以绿色状态代替覆盖核对。另有 macOS job 使用 `--frozen-lockfile` 和 `apps/desktop/pnpm-lock.yaml` 安装 Desktop 依赖，执行 `pnpm build`、`pnpm test`，构建 `.app`，并检查 App 内的语言声明、签名和托管 Server 资源。它不构建 Browser 扩展，也不生成完成分发签名和公证的发布产物。
+仓库会提交 `Cargo.lock`，因为此工作区包含 Server、CLI 和 Desktop 可执行程序；修改 Rust 依赖时应同步更新它。CI 的 Rust job 应在 Ubuntu 上执行完整门槛，必须包含 Server 单元、`managed` 和 `persistence` 测试；是否实际执行以当前 workflow 与运行日志为准，不以绿色状态代替覆盖核对。独立的 `msrv` job 在[最低受支持工具链](#msrv)上下限版本上执行 `cargo check`，因此抬高依赖下限会让该 job 而不是文档先失败。另有 macOS job 使用 `--frozen-lockfile` 和 `apps/desktop/pnpm-lock.yaml` 安装 Desktop 依赖，执行 `pnpm build`、`pnpm test`，构建 `.app`，并检查 App 内的语言声明、签名和托管 Server 资源。它不构建 Browser 扩展，也不生成完成分发签名和公证的发布产物。
 
-`Cargo.lock` is committed because this workspace ships Server, CLI, and Desktop binaries; keep it updated when changing Rust dependencies. The Rust CI job should run the complete gates on Ubuntu, including Server unit, `managed`, and `persistence` tests. Verify the actual workflow and logs; green status alone does not establish coverage. A separate macOS job installs the Desktop package from `apps/desktop/pnpm-lock.yaml` with `--frozen-lockfile`, runs `pnpm build` and `pnpm test`, builds the `.app` bundle, and verifies localization declarations, signatures, and managed Server resources. It does not build the Browser extension or produce signed and notarized release artifacts.
+`Cargo.lock` is committed because this workspace ships Server, CLI, and Desktop binaries; keep it updated when changing Rust dependencies. The Rust CI job should run the complete gates on Ubuntu, including Server unit, `managed`, and `persistence` tests. Verify the actual workflow and logs; green status alone does not establish coverage. A separate `msrv` job runs `cargo check` on the floor version from the [Minimum supported toolchain](#msrv) section, so raising a dependency floor fails that job rather than the documentation first. A separate macOS job installs the Desktop package from `apps/desktop/pnpm-lock.yaml` with `--frozen-lockfile`, runs `pnpm build` and `pnpm test`, builds the `.app` bundle, and verifies localization declarations, signatures, and managed Server resources. It does not build the Browser extension or produce signed and notarized release artifacts.
 
 如需排查 Server 回归，可以先在仓库根目录运行：
 

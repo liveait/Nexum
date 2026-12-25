@@ -2920,7 +2920,7 @@ fn parse_cli_args(args: &[String]) -> Result<(ServerConfig, PathBuf, bool, bool)
     }
 
     // Load from config file if provided, applying file defaults only where CLI didn't override
-    if !config_path.is_empty() {
+    if !config_path.as_os_str().is_empty() {
         let file_config = ServerConfig::from_file(config_path.to_str().unwrap_or(""))?;
         config.ftp_transfer_preview |= file_config.ftp_transfer_preview;
         config.tracker_policy = file_config.tracker_policy;
@@ -3869,7 +3869,7 @@ mod tests {
         let (config, config_path, show_version, show_help) = parse_cli_args(&[]).unwrap();
         assert_eq!(config.port, 39100);
         assert_eq!(config.max_connections, 100);
-        assert!(config_path.is_empty());
+        assert!(config_path.as_os_str().is_empty());
         assert!(!show_version);
         assert!(!show_help);
     }
