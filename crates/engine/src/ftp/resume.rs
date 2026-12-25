@@ -71,10 +71,8 @@ pub struct FtpResumeRequest<'a> {
 /// use nexum_engine::ftp::FtpStagingReservation;
 /// use serde::de::DeserializeOwned;
 ///
-/// fn main() {
-///     fn requires_bounded_decode<T: DeserializeOwned>() {}
-///     requires_bounded_decode::<FtpStagingReservation>();
-/// }
+/// fn requires_bounded_decode<T: DeserializeOwned>() {}
+/// requires_bounded_decode::<FtpStagingReservation>();
 /// ```
 #[derive(Clone, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
