@@ -10,6 +10,36 @@ permissions:
   contents: read
 
 jobs:
+  # The macos-15 pool is scarce: a queued Desktop macOS job that cannot find a
+  # runner within roughly fifteen minutes is cancelled without running a single
+  # step. Deciding up front whether the job is needed keeps documentation-only
+  # and other non-native changes from competing for that pool.
+  changes:
+    name: Detect macOS-relevant changes
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          # The macOS job also runs the Engine, Core and Server test suites, so
+          # the native crates belong here alongside the Desktop app itself.
+          filters: |
+            desktop:
+              - 'apps/desktop/**'
+              - 'crates/engine/**'
+              - 'crates/core/**'
+              - 'apps/server/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'scripts/verify-desktop-bundle.mjs'
+              - '.github/workflows/ci.yml'
+
   rust:
     name: Rust
     runs-on: ubuntu-latest
@@ -58,7 +88,26 @@ jobs:
 
   desktop-macos:
     name: Desktop macOS
+    needs: changes
+    # Fail open. Every push to main keeps full macOS coverage, so the
+    # post-merge verification stays meaningful. On a pull request the job runs
+    # when the changed paths touch native code, the Desktop app, the workspace
+    # manifests, the bundle verifier or this workflow — and also when path
+    # detection itself could not produce an answer, so a broken gate can never
+    # silently drop macOS coverage.
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'pull_request' ||
+      needs.changes.result != 'success' ||
+      needs.changes.outputs.desktop == 'true')
     runs-on: macos-15
+    # Serialize macOS jobs so a waiting job keeps its place in line instead of
+    # racing the other runs for the same scarce pool. The bound matters: without
+    # one, a single hung job would hold the whole queue for the default limit.
+    concurrency:
+      group: nexum-desktop-macos
+      cancel-in-progress: false
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
