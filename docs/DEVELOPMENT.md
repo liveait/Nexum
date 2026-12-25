@@ -116,6 +116,10 @@ cargo +1.89.0 clippy --locked --workspace --all-targets -- -D warnings  # 0 warn
 
 `librqbit 9.1.0` declares no `rust-version` of its own, uses edition 2024, and uses let-chains (for example in `src/session.rs`), putting its source floor at no lower than 1.88. As resolved today it reaches `leaky-bucket` through the non-optional `librqbit-dht` dependency (no feature disables that chain), and `leaky-bucket >= 1.1.3` pulls the `parking_lot 0.13` chain that requires Rust 1.95. The PR that integrates librqbit for B1 must therefore carry the `leaky-bucket` pin as well; the pin does not change the project's 1.89 floor.
 
+2026-12-25 在[资格工具](#librqbit-qualification)中实测到另一条路径：该工具声明 `rust-version = "1.89"` 后，`resolver = "3"` 让 Cargo 自动选中 `leaky-bucket 1.1.2`，无需手工固定。这**不**推翻上面那句集成要求——工作区当前没有任何 manifest 声明 `rust-version`，本工具也没在产品 workspace 中验证过——但它说明固定不是唯一手段，集成时应先试声明下限再看是否仍需要固定。
+
+A second route was measured on 2026-12-25 in the [qualification harness](#librqbit-qualification): with `rust-version = "1.89"` declared, `resolver = "3"` makes Cargo select `leaky-bucket 1.1.2` on its own, with no manual pin. This does **not** overturn the integration requirement above — no manifest in the workspace declares `rust-version` today, and the harness was never verified inside the product workspace — but it shows pinning is not the only mechanism, so an integration should declare the floor first and see whether a pin is still needed.
+
 <a id="workspace"></a>
 <a id="工作区"></a>
 
@@ -197,6 +201,26 @@ The latter isolates persistence/process scenarios; it does not replace the full 
 Desktop 前端改动还需从 `apps/desktop` 运行 `pnpm install --frozen-lockfile`、`pnpm build` 和 `pnpm test`。涉及原生行为或打包时，还需本指南 Desktop 节中的 `.app` 构建、包验证与原生验收。纯文档改动执行 diff、内容和链接检查，不要求本地重跑无关构建。
 
 For Desktop frontend changes, also run `pnpm install --frozen-lockfile`, `pnpm build`, and `pnpm test` from `apps/desktop`. Native behavior or packaging changes additionally require the Desktop section's app build, bundle verification, and native acceptance. Documentation-only changes need diff, content, and link inspection without unrelated local builds.
+
+<a id="librqbit-qualification"></a>
+
+### librqbit 资格工具 / The librqbit qualification harness
+
+`qualification/librqbit-wrapper` 是 B1 的资格工具，不是产品代码。它自带 `[workspace]` 与 `Cargo.lock`，且不在根 `members` 中，因此上面的完整门槛与 CI 都看不到它：它既不会弄坏这些门槛，也没有任何自动门槛在跑它。改动该目录时从该目录单独运行：
+
+`qualification/librqbit-wrapper` holds the B1 qualification harness. It is not product code. It carries its own `[workspace]` and `Cargo.lock` and is absent from the root `members`, so the complete gates above and CI never see it: it cannot break them, and no automated gate runs it either. When changing that directory, run these from inside it:
+
+```bash
+cd qualification/librqbit-wrapper
+cargo +1.89.0 fmt --all -- --check
+cargo +1.89.0 check --locked --all-targets
+cargo +1.89.0 test --locked
+cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+```
+
+测试在 loopback 上跑真实 BT 传输（seeder 经 `initial_peers` 直连，组播与 DHT 关闭），不需要网络、tracker 或外部 fixture，整轮约四秒。结果与已知缺口记录在 [RFC 0005](RFC/0005-librqbit-qualification.md)。
+
+The tests run real BT transfers over loopback (the seeder is reached directly via `initial_peers`, with multicast and DHT disabled), needing no network, tracker or external fixture; a full run takes about four seconds. Results and known gaps are recorded in [RFC 0005](RFC/0005-librqbit-qualification.md).
 
 <a id="checking-ci-after-merge"></a>
 <a id="合并后的-ci-核对"></a>

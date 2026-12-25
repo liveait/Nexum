@@ -206,3 +206,58 @@ Supplemented 2026-12-25 at base `b06adbb`. This section does not change the prot
 **librqbit 9.1.0's own floor was measured separately.** In a temporary consumer outside the workspace (`librqbit = "=9.1.0"`, `default-features = false`, `features = ["rust-tls"]`, resolving 350 packages): default resolution selects `leaky-bucket 1.1.5`, whose `parking_lot 0.13.0` → `lock_api 0.5.0` and `parking_lot_core 0.10.0` declare Rust 1.95, so `check --locked` failed with exit 101 on both 1.85 and 1.89. Pinning `leaky-bucket` to `1.1.2` makes 1.89 pass (`1.1.4` is not enough; it also declares 1.95), while 1.88 still fails only on `uuid 1.30.0`, which needs 1.89. `librqbit-dht` is a non-optional dependency, so no feature disables that chain. librqbit itself is edition 2024, declares no `rust-version`, and uses let-chain syntax in `src`, so its source floor is at least 1.88. The probe did not modify the product `Cargo.lock`.
 
 **The prototype source is no longer retrievable.** The recorded `/tmp/nexum-rqbit-b1-wrapper` was lost on reboot. The surviving evidence is the payload digest `cb6203ed…` and `Cargo.lock` SHA-256 `dd623552…` recorded above plus the preserved `<wrapper-target-dir>` backup; reproducing requires rebuilding the consumer from those digests. The B1 qualification gate itself still has not passed, and B2/M6 still do not start.
+
+## 持久化资格工具与两项门槛 / Durable qualification harness and the two gates
+
+2026-12-25 在 `qualification/librqbit-wrapper/` 重建了原型，作为工作区内可复现的消费者 crate，取代上文的 `/tmp` 载荷。它有自己的 `[workspace]` 与 `Cargo.lock`，且不在根 `Cargo.toml` 的 `members` 中，因此产品 workspace 与产品 `Cargo.lock` 不受影响。
+
+On 2026-12-25 the prototype was rebuilt at `qualification/librqbit-wrapper/` as a reproducible in-repo consumer crate, replacing the `/tmp` payload above. It carries its own `[workspace]` and `Cargo.lock` and is absent from the root `Cargo.toml`'s `members`, so the product workspace and product `Cargo.lock` are unaffected.
+
+**`leaky-bucket` 不需要手工钉版本。** 消费者以 `resolver = "3"` 与 `rust-version = "1.89"` 解析时，Cargo 自动选中 `leaky-bucket 1.1.2`（`cargo tree --locked -i leaky-bucket` 显示 `librqbit-dht` → `librqbit` 这条唯一链路）。上文「把 `leaky-bucket` 钉到 `1.1.2`」是 MSRV 探测中的手工手段，不是集成所需；解析共 358 个包。
+
+**`leaky-bucket` needs no manual pin.** Resolved with `resolver = "3"` and `rust-version = "1.89"`, Cargo selects `leaky-bucket 1.1.2` on its own (`cargo tree --locked -i leaky-bucket` shows the single `librqbit-dht` → `librqbit` path). The pinning described above was a manual device of the MSRV probe, not an integration requirement; resolution totals 358 packages.
+
+两项门槛都在真实 loopback BT 传输上验证，seeder 经 `initial_peers` 直连，`disable_local_service_discovery` 与 `dht: None` 关掉组播与 DHT，不需要 tracker 或外部 fixture。
+
+Both gates were verified on real loopback BT transfers, with the seeder reached directly via `initial_peers` and `disable_local_service_discovery` plus `dht: None` disabling multicast and DHT, so no tracker or external fixture is needed.
+
+**门槛 A：分片完成错误。** `tests/piece_error_propagation.rs` 让自定义 Storage 的 `on_piece_completed` 返回注入错误。引擎的 `wait_until_completed()` 仍报告成功 —— 上游的丢弃行为在固定 API 上可复现；包装层的 `CompletionGate` 锁存该错误并拒绝完成。对照测试确认干净传输下 gate 为干净状态，因此拒绝不是因为 gate 恒假。
+
+**Gate A: piece-completion errors.** `tests/piece_error_propagation.rs` makes the custom Storage's `on_piece_completed` return an injected error. The engine's `wait_until_completed()` still reports success, reproducing upstream's discard over the pinned API; the wrapper's `CompletionGate` latches the error and refuses completion. A control test confirms the gate stays clean on a clean transfer, so the refusal is not the gate being unconditionally false.
+
+**门槛 B：worker 静默。** `tests/worker_quiescence.rs` 把一次真实分片写入停在关闭的 `WriteGate` 上，从另一线程执行 `pause` → `Session::stop` → 屏障 → runtime 销毁 → 线程 join。测试确认 `Session::stop` 返回时仍有 1 个写入在飞（缺陷复现），join 在该写入释放前不返回，返回时在飞写入为零、静默后无新写入，随后新的 owner 重新下载并逐字节核对 payload，seeder 全程存活。
+
+**Gate B: worker quiescence.** `tests/worker_quiescence.rs` parks a real piece write on a closed `WriteGate`, then from another thread runs `pause` → `Session::stop` → barrier → runtime drop → thread join. The test confirms `Session::stop` returned with 1 write still in flight (the defect reproduced), that the join does not return before that write is released, that active writes are zero on return with no later write attempts, and then that a fresh owner re-downloads and byte-compares the payload with the seeder alive throughout.
+
+**变异测试：屏障单独充分，不依赖 `Runtime::drop`。** 第一次变异（去掉屏障的 `wait_until_quiet`、保留 `drop(runtime)`）**没有**让行为断言失败 —— 静默其实来自 Tokio `Runtime::drop` 等待 `spawn_blocking` 任务结束。为区分两种机制，屏障现在上报 `BarrierReturned` 事件与 `OwnerReport::active_at_barrier_start`，测试据此断言屏障确实在有写入在飞时开始等待。三次变异结果：
+
+**Mutation testing: the barrier alone suffices, independently of `Runtime::drop`.** The first mutation (removing the barrier's `wait_until_quiet` while keeping `drop(runtime)`) did **not** fail the behavioural assertion — the quiescence was coming from Tokio's `Runtime::drop` waiting for `spawn_blocking` tasks. To tell the two mechanisms apart, the barrier now reports a `BarrierReturned` event and `OwnerReport::active_at_barrier_start`, and the test asserts the barrier began waiting with a write actually in flight. Three mutations:
+
+| 变异 / Mutation | 结果 / Result |
+|---|---|
+| 去掉屏障，保留 `drop(runtime)` / barrier removed, `drop(runtime)` kept | 行为断言仍通过（`Runtime::drop` 顶住了），但「屏障未上报返回」失败 / behavioural assertion still passes (`Runtime::drop` holds it), but "the barrier never reported returning" fails |
+| 去掉屏障并把 `drop(runtime)` 换成 `mem::forget` / barrier removed and `drop(runtime)` replaced with `mem::forget` | 失败：`stop_and_join returned while a write was still parked` / fails: `stop_and_join returned while a write was still parked` |
+| **保留屏障**，把 `drop(runtime)` 换成 `mem::forget` / **barrier kept**, `drop(runtime)` replaced with `mem::forget` | **通过** —— 屏障单独提供静默 / **passes** — the barrier alone provides quiescence |
+
+第三行是关键：门槛 B 的保证不依赖 Tokio 的 `Runtime::drop` 语义，包装层自己的屏障就是充分的。第二行说明两者都不在时保证确实会破。第一行说明单靠 `Runtime::drop` 也能顶住，但那是无期限、无法报告失败的等待；屏障给出有界超时（`QUIESCE_TIMEOUT`，60 秒）与显式失败，这一点由 `storage.rs` 的单元测试 `barrier_reports_failure_rather_than_hanging` 单独覆盖。原记录中把静默归因于 runtime 销毁的说法由此更正。
+
+The third row is the finding that matters: Gate B's guarantee does not depend on Tokio's `Runtime::drop` semantics — the wrapper's own barrier is sufficient. The second row shows the guarantee genuinely breaks when neither is present. The first row shows `Runtime::drop` alone can also hold it, but that wait has no deadline and no way to report failure; the barrier supplies a bounded timeout (`QUIESCE_TIMEOUT`, 60 seconds) and an explicit failure, covered on its own by the `storage.rs` unit test `barrier_reports_failure_rather_than_hanging`. The earlier record's attribution of quiescence to runtime destruction is hereby corrected.
+
+```bash
+cd qualification/librqbit-wrapper
+cargo +1.89.0 fmt --all -- --check
+cargo +1.89.0 check --locked --all-targets
+cargo +1.89.0 test --locked
+cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+cargo +1.89.0 tree --locked -i leaky-bucket
+```
+
+在 macOS arm64（`aarch64-apple-darwin`）上，Rust `1.89.0` 的格式检查、`check --locked --all-targets`、`test --locked` 与 `clippy --locked --all-targets -- -D warnings` 全部通过。9 项测试（6 项单元、2 项门槛 A、1 项门槛 B）连续 4 轮全绿，未出现 flake；整轮约 4 秒。工具自身 `Cargo.lock` SHA-256 为 `35c091d2d324235b73fdc79e4f4129dee91dd904e16aaf278a64b005d55efa44`；对 `src/`、`tests/` 与两份 manifest 逐文件取 SHA-256 后再取其摘要，得 `5254ea6603c33122363cf807d5a56498b30c732672c937887abd94e3a0a24fb0`。产品侧核验：根 `Cargo.lock` 不含 `nexum-librqbit-qualification` 也不含 `leaky-bucket`，`cargo metadata --locked` 通过，`git status` 只显示未跟踪的 `qualification/`，无已跟踪文件被修改。
+
+On macOS arm64 (`aarch64-apple-darwin`) with Rust `1.89.0`, formatting, `check --locked --all-targets`, `test --locked` and `clippy --locked --all-targets -- -D warnings` all passed. The 9 tests (6 unit, 2 Gate A, 1 Gate B) were green across 4 consecutive runs with no flake; a full run takes about four seconds. The harness's own `Cargo.lock` SHA-256 is `35c091d2d324235b73fdc79e4f4129dee91dd904e16aaf278a64b005d55efa44`; taking SHA-256 per file over `src/`, `tests/` and both manifests and then digesting that list gives `5254ea6603c33122363cf807d5a56498b30c732672c937887abd94e3a0a24fb0`. Product-side verification: the root `Cargo.lock` contains neither `nexum-librqbit-qualification` nor `leaky-bucket`, `cargo metadata --locked` passes, and `git status` shows only the untracked `qualification/` with no tracked file modified.
+
+**仍未完成 / Still open.** 工具通过两项门槛不等于候选获接受：B1、MSRV 集成、最终 notices/bundle 复核与 wrapper 集成都未关闭，B2／M6 仍不进入。工具只在 macOS arm64 上验证，未触碰产品代码、持久文件存储、任务 API、SQLite 或 Server 集成；每个可独立取消的传输需独占 Session 与 runtime 这一点是候选设计，尚未落地。
+
+**工具不在 CI 中运行。** 因为它自成一个 workspace 且不是根 `members` 的成员，CI 的 `cargo fmt --all`、`check --locked --workspace --all-targets` 与 `test --locked --workspace` 都看不到它（已核验：根 `cargo metadata --no-deps` 不含该包，根 `cargo fmt --all -- --check` 通过）。因此它不会弄坏 CI，但也没有任何自动门槛在跑它 —— 复现目前依赖手工执行上面那组命令。是否新增一个 CI job 是单独的决定，本记录不代其决定。
+
+**The harness does not run in CI.** Because it is its own workspace and not a member of the root `members`, CI's `cargo fmt --all`, `check --locked --workspace --all-targets` and `test --locked --workspace` all skip it (verified: root `cargo metadata --no-deps` does not list the package, and root `cargo fmt --all -- --check` passes). It therefore cannot break CI, but no automated gate runs it either — reproduction currently depends on running the commands above by hand. Whether to add a CI job is a separate decision, which this record does not make.
