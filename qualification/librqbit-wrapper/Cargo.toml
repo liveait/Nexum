@@ -3,6 +3,9 @@ name = "nexum-librqbit-qualification"
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.89"
+# Not shipped, but declared so `cargo-about --fail` over this workspace resolves
+# every crate instead of warning about the root.
+license = "MIT"
 publish = false
 description = "Durable qualification harness for the pinned librqbit 9.1.0 B1 dependency candidate. Not product code."
 

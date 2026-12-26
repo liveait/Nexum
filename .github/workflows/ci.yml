@@ -155,6 +155,66 @@ jobs:
       - name: Check minimum supported toolchain
         run: cargo check --locked --workspace --all-targets
 
+  # Third-party licence gate. Resolves the locked product graph with cargo-about
+  # and fails when a dependency's licence expression cannot be satisfied from
+  # licensing/about.toml, so a newly added copyleft or unreviewed dependency
+  # breaks the build instead of reaching a bundle.
+  #
+  # Every target triple is resolved rather than only the macOS one: a licence
+  # that appears only on Linux or Windows still has to be reviewed, and the
+  # accepted list in licensing/about.toml was derived over the unfiltered graph.
+  #
+  # The qualification harness is deliberately not gated here. It ships nothing,
+  # and once the pinned librqbit candidate joins the product graph this job
+  # covers it without anyone having to remember to.
+  notices:
+    name: Notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # A pinned prebuilt binary rather than `cargo install`: the tool takes no
+      # part in the product build, and compiling it would cost more than the
+      # gate it guards. Bumping the version means re-deriving the digest below.
+      - name: Install cargo-about (pinned)
+        run: |
+          set -euo pipefail
+          asset=cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          curl -sSLo "$RUNNER_TEMP/$asset" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$asset"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/cargo-about"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-about"
+          # -quit rather than a pipe into head: under pipefail a closed pipe
+          # would surface as a SIGPIPE failure from find instead of a match.
+          bin=$(find "$RUNNER_TEMP/cargo-about" -type f -name cargo-about -perm -u+x -print -quit)
+          test -n "$bin"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+
+      # cargo-about reads licence files out of the extracted sources, so they
+      # have to be on disk first; --offline then keeps the run reproducible.
+      # No --workspace: `cargo fetch` takes no package selection and already
+      # covers every member, so the flag is a usage error, not a no-op.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Generate third-party notices
+        run: >-
+          cargo-about generate --manifest-path Cargo.toml
+          --config licensing/about.toml --locked --offline --fail
+          --format json --output-file nexum-notices.json
+
+      - name: Upload notices report
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexum-notices
+          path: nexum-notices.json
+
   desktop-macos:
     name: Desktop macOS
     needs: changes
