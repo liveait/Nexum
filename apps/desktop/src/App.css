@@ -520,6 +520,12 @@ input::placeholder {
   white-space: nowrap;
 }
 
+.task-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .state-badge,
 .status-pill,
 .planned-badge {
@@ -560,6 +566,12 @@ input::placeholder {
   border-color: rgba(79, 209, 138, 0.25);
   color: #95efb9;
   background: rgba(32, 129, 81, 0.18);
+}
+
+.state-file-missing {
+  border-color: rgba(255, 158, 88, 0.28);
+  color: #ffb27e;
+  background: rgba(176, 88, 24, 0.2);
 }
 
 .state-failed,
@@ -1780,6 +1792,12 @@ input::placeholder {
     border-color: rgba(24, 129, 81, 0.24);
     color: #12643f;
     background: #e5f4eb;
+  }
+
+  .state-file-missing {
+    border-color: rgba(176, 88, 24, 0.25);
+    color: #8a4a1c;
+    background: #fdeee2;
   }
 
   .state-failed,

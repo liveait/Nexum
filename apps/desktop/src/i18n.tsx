@@ -206,6 +206,8 @@ const zhCN = {
   "Select {name}, {state}, progress unknown": "选择 {name}，{state}，进度未知",
   "Select {name}, {state}, {percent} percent complete": "选择 {name}，{state}，已完成 {percent}%",
   ", error: {error}": "，错误：{error}",
+  "File missing": "文件缺失",
+  ", file missing": "，文件缺失",
   "Pausing…": "正在暂停…",
   "Pause": "暂停",
   "Resuming…": "正在恢复…",
