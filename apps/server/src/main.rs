@@ -6,6 +6,7 @@ mod ftp_attempt;
 mod ftp_recovery;
 mod managed;
 mod origin_credentials;
+mod orphan_scan;
 #[cfg(test)]
 mod recovery_readiness_tests;
 mod request_framing;
@@ -2519,6 +2520,72 @@ fn persist_pending_progress(state: &Arc<Mutex<ServerState>>) {
     let _ = locked.core.repository.flush();
 }
 
+/// Starts the report-only orphan partial scan (D#14) in the background. Called
+/// after the serving point so the scan can never delay the Ready frame or the
+/// accept loop (Motrix #2631: check for ownerless paths only once RPC is
+/// serving). Finds `.nexum.part` files inside the confinement scan roots that
+/// have no matching task row and reports them on stderr; deletion is left to
+/// the later identity-verified cleanup design, so nothing here removes a file.
+fn spawn_orphan_scan(state: Arc<Mutex<ServerState>>) {
+    let result = std::thread::Builder::new()
+        .name("nexum-orphan-scan".to_owned())
+        .spawn(move || {
+            let (roots, destinations) = {
+                let locked = state.lock_state();
+                let destinations = locked
+                    .core
+                    .tasks
+                    .list()
+                    .map(|task| task.destination.as_str().to_owned())
+                    .collect::<HashSet<String>>();
+                (locked.confinement.scan_roots(), destinations)
+            };
+            let report = orphan_scan::scan_orphan_partials(
+                &roots,
+                &destinations,
+                &orphan_scan::ScanLimits::default(),
+            );
+            if report.is_quiet() {
+                return;
+            }
+            if report.orphans.is_empty() {
+                // Read failures only: the scan made no finding, so it must
+                // not print a "0 partial file(s)" line that reads like one.
+                for error in &report.errors {
+                    eprintln!("orphan partial scan could not read a root: {error}");
+                }
+                return;
+            }
+            // "No task row in this server": a sibling server sharing the save
+            // directory would see its in-flight partials here too; only the
+            // deferred identity-verified design can tell those apart.
+            eprintln!(
+                "orphan partial scan: {} resumable partial file(s) with no task row in this server{}",
+                report.orphans.len(),
+                if report.truncated {
+                    " (scan truncated at its limits)"
+                } else {
+                    ""
+                }
+            );
+            for orphan in &report.orphans {
+                eprintln!("  orphaned partial: {}", orphan.display());
+            }
+            if report.orphan_sidecars > 0 {
+                eprintln!(
+                    "  {} sidecar file(s) alongside them",
+                    report.orphan_sidecars
+                );
+            }
+            for error in &report.errors {
+                eprintln!("  scan could not read: {error}");
+            }
+        });
+    if let Err(error) = result {
+        eprintln!("could not start orphan partial scan: {error}");
+    }
+}
+
 fn write_json_line(stream: &mut SharedStream, encoded: &str) -> io::Result<()> {
     stream.write_all(encoded.as_bytes())?;
     stream.write_all(b"\n")?;
@@ -3620,6 +3687,7 @@ fn run_standalone_with_origins(
 
     origin_credentials::spawn_recovery(&state);
     kick_transfer_dispatch(&state);
+    spawn_orphan_scan(Arc::clone(&state));
 
     // Non-blocking accept so the shutdown flag is polled regularly instead of
     // waiting for the next connection (mirrors the managed loop). Accepted

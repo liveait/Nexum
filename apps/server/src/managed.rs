@@ -290,6 +290,7 @@ pub(super) fn run_with_origins(
     eprintln!("Nexum managed server is ready");
     crate::origin_credentials::spawn_recovery(&state);
     kick_transfer_dispatch(&state);
+    crate::spawn_orphan_scan(Arc::clone(&state));
 
     loop {
         if crate::shutdown::received() {
