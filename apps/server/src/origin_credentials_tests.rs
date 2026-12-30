@@ -604,12 +604,20 @@ fn typed_projection_requires_matching_versioned_binding() {
 #[test]
 fn blocked_provider_does_not_delay_unrelated_http_removal() {
     let fixture = Fixture::new();
+    // The fixture's data dir is the fixture root itself, and task.create now
+    // resolves the destination at the entry point, so the destination must
+    // live in a sibling of the root — the directory the fixture allows — or
+    // the data-dir check rejects it. (On macOS the non-canonical data dir
+    // happens to hide this via the /var symlink; Linux /tmp exposes it.)
+    let destination = fixture
+        .root
+        .parent()
+        .unwrap()
+        .join(format!("nexum-origin-http-{}", random_id().unwrap()));
     let request = RpcRequest::new(
         1,
         "task.create",
-        Some(
-            json!({"id":"http","source":"https://example.com/file","destination":fixture.root.join("http")}),
-        ),
+        Some(json!({"id":"http","source":"https://example.com/file","destination":destination})),
     );
     assert!(
         dispatch_server_request(&fixture.state, &request)
