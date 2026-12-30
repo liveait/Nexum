@@ -41,10 +41,18 @@ struct Configuration {
     binary: PathBuf,
     expected_digest: String,
     data_dir: PathBuf,
+    /// The App-resolved download directory injected as the Server's allowed
+    /// save directory and managed default (ADR 0009 decision 6); `None`
+    /// leaves the Server unconfigured, which confines it to its own default.
+    download_directory: Option<PathBuf>,
 }
 
 enum SupervisorCommand {
     Enable,
+    /// Re-points `download_directory` and restarts a running Server (ADR 0009
+    /// decision 6); commands are applied in order, so an Enable queued after
+    /// an update launches with the new configuration.
+    UpdateDownloadDirectory(Option<PathBuf>),
     Disable(mpsc::Sender<()>),
 }
 
@@ -56,7 +64,12 @@ pub struct ManagedServer {
 }
 
 impl ManagedServer {
-    pub fn new(binary: PathBuf, expected_digest: String, data_dir: PathBuf) -> Self {
+    pub fn new(
+        binary: PathBuf,
+        expected_digest: String,
+        data_dir: PathBuf,
+        download_directory: Option<PathBuf>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(SharedState {
             status: ManagedServerStatus {
                 state: "stopped".to_owned(),
@@ -77,6 +90,7 @@ impl ManagedServer {
                         binary,
                         expected_digest,
                         data_dir,
+                        download_directory,
                     },
                     receiver,
                     worker_state,
@@ -130,6 +144,45 @@ impl ManagedServer {
 
     pub fn retry(&self) -> Result<(), String> {
         self.enable()
+    }
+
+    /// Re-points the injected download directory and restarts a running
+    /// Server so it enforces the new directory (ADR 0009 decision 6). Like
+    /// `enable`, this is asynchronous; the supervisor applies queued commands
+    /// in order, so an `Enable` sent afterwards launches with the new value.
+    pub fn update_download_directory(&self, directory: Option<PathBuf>) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Local service state is unavailable.".to_owned())?;
+        let active = self.enabled.load(Ordering::Acquire)
+            && matches!(
+                state.status.state.as_str(),
+                "starting" | "running" | "restarting"
+            );
+        if active {
+            state.status.state = "starting".to_owned();
+            state.status.error = None;
+            state.route = None;
+        }
+        if self
+            .commands
+            .send(SupervisorCommand::UpdateDownloadDirectory(directory))
+            .is_err()
+        {
+            if active {
+                let error =
+                    "Local service supervisor is unavailable. Restart Nexum to retry.".to_owned();
+                state.status.state = "failed".to_owned();
+                state.status.error = Some(error.clone());
+                return Err(error);
+            }
+            // No Server is running to reconfigure; a disconnected supervisor
+            // means the App itself must restart, and the next enable()
+            // surfaces that failure.
+            return Ok(());
+        }
+        Ok(())
     }
 
     pub fn disable(&self) -> Result<(), String> {
@@ -201,7 +254,7 @@ fn managed_server_args(data_dir: &Path, ftp_transfer_preview: bool) -> Vec<OsStr
 }
 
 fn supervise(
-    config: Configuration,
+    mut config: Configuration,
     commands: mpsc::Receiver<SupervisorCommand>,
     state: Arc<Mutex<SharedState>>,
     enabled: Arc<AtomicBool>,
@@ -212,6 +265,18 @@ fn supervise(
     loop {
         match commands.recv_timeout(POLL_INTERVAL) {
             Ok(SupervisorCommand::Enable) => {
+                if let Some(mut previous) = child.take() {
+                    previous.stop();
+                }
+                restarts = 0;
+                retry_at = None;
+                if !enabled.load(Ordering::Acquire) {
+                    continue;
+                }
+                launch(&config, &state, &enabled, &mut child);
+            }
+            Ok(SupervisorCommand::UpdateDownloadDirectory(directory)) => {
+                config.download_directory = directory;
                 if let Some(mut previous) = child.take() {
                     previous.stop();
                 }
@@ -441,25 +506,33 @@ fn spawn_owned(
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let token = random_token()?;
     let generation = random_token()?;
-    let child = process_launch::spawn_managed(
-        Command::new(&config.binary)
-            .args(managed_server_args(
-                &config.data_dir,
-                cfg!(target_os = "macos"),
-            ))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-        deadline,
-        enabled,
-    )
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::ConnectionAborted => "Local service startup was cancelled.".to_owned(),
-        std::io::ErrorKind::TimedOut => {
-            "Local service startup timed out. Open Settings and retry.".to_owned()
-        }
-        _ => "Cannot launch the bundled local service. Rebuild or reinstall Nexum.".to_owned(),
-    })?;
+    let mut command = Command::new(&config.binary);
+    command
+        .args(managed_server_args(
+            &config.data_dir,
+            cfg!(target_os = "macos"),
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // ADR 0009 decision 6: the App owns the download directory and the Server
+    // learns it only through this injection; the same directory is both the
+    // only allowed save directory and the managed default.
+    if let Some(directory) = &config.download_directory {
+        command.env("NEXUM_ALLOWED_SAVE_DIRS", directory);
+        command.env("NEXUM_DOWNLOAD_DIR", directory);
+    }
+    let child = process_launch::spawn_managed(&mut command, deadline, enabled).map_err(
+        |error| match error.kind() {
+            std::io::ErrorKind::ConnectionAborted => {
+                "Local service startup was cancelled.".to_owned()
+            }
+            std::io::ErrorKind::TimedOut => {
+                "Local service startup timed out. Open Settings and retry.".to_owned()
+            }
+            _ => "Cannot launch the bundled local service. Rebuild or reinstall Nexum.".to_owned(),
+        },
+    )?;
     let mut owned = OwnedChild {
         child,
         stdin: None,
@@ -561,6 +634,9 @@ mod tests {
             ));
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("mode"), mode).unwrap();
+            // A real download directory exists so injected confinement
+            // environment stays valid for production Server binaries.
+            std::fs::create_dir(path.join("downloads")).unwrap();
             Self(path)
         }
         pub(super) fn config(&self) -> Configuration {
@@ -569,11 +645,17 @@ mod tests {
                 expected_digest: binary_digest(&binary).unwrap(),
                 binary,
                 data_dir: self.0.clone(),
+                download_directory: Some(self.0.join("downloads")),
             }
         }
         fn supervisor(&self) -> ManagedServer {
             let config = self.config();
-            ManagedServer::new(config.binary, config.expected_digest, config.data_dir)
+            ManagedServer::new(
+                config.binary,
+                config.expected_digest,
+                config.data_dir,
+                config.download_directory,
+            )
         }
     }
     impl Drop for FixtureDirectory {
@@ -863,6 +945,69 @@ serde_json = "1"
         let mut stale = old_route;
         stale.server = server.route().unwrap().server;
         assert!(stale.call("server.version", None, 1000).is_err());
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn download_directory_update_restarts_and_rotates_the_route() {
+        let fixture = FixtureDirectory::new("normal");
+        let server = fixture.supervisor();
+        server.enable().unwrap();
+        wait_state(&server, "running", Duration::from_secs(3));
+        let old_route = server.route().unwrap();
+        server
+            .update_download_directory(Some(fixture.0.join("downloads")))
+            .unwrap();
+        let status = wait_state(&server, "running", Duration::from_secs(3));
+        assert_eq!(status.generation, 2);
+        assert_eq!(
+            server
+                .route()
+                .unwrap()
+                .call("server.version", None, 1000)
+                .unwrap(),
+            "1"
+        );
+        // The replaced process is gone; its route no longer serves.
+        assert!(old_route.call("server.version", None, 300).is_err());
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn download_directory_injection_reaches_the_child_environment() {
+        let fixture = FixtureDirectory::new("normal");
+        let server = fixture.supervisor();
+        server.enable().unwrap();
+        wait_state(&server, "running", Duration::from_secs(3));
+        // The fixture child dumps the confinement environment it actually
+        // received, proving the injection crosses the process boundary.
+        let expected = fixture.0.join("downloads");
+        let dumped = std::fs::read_to_string(fixture.0.join("child-env")).unwrap();
+        assert_eq!(
+            dumped,
+            format!(
+                "{:?}|{:?}",
+                Some(expected.to_string_lossy().into_owned()),
+                Some(expected.to_string_lossy().into_owned())
+            )
+        );
+        // A changed directory restarts the child with the new injection.
+        let replaced = fixture.0.join("replaced");
+        std::fs::create_dir(&replaced).unwrap();
+        server
+            .update_download_directory(Some(replaced.clone()))
+            .unwrap();
+        let status = wait_state(&server, "running", Duration::from_secs(3));
+        assert_eq!(status.generation, 2);
+        let dumped = std::fs::read_to_string(fixture.0.join("child-env")).unwrap();
+        assert_eq!(
+            dumped,
+            format!(
+                "{:?}|{:?}",
+                Some(replaced.to_string_lossy().into_owned()),
+                Some(replaced.to_string_lossy().into_owned())
+            )
+        );
         server.shutdown().unwrap();
     }
 

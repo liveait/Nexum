@@ -219,6 +219,11 @@ pub(super) fn run_with_origins(
     if should_stop(&controls, control_version)? {
         return Ok(());
     }
+    // Fail fast on an invalid allow list before touching the data directory
+    // (ADR 0009 decision 1); Desktop injects the resolved directories through
+    // NEXUM_ALLOWED_SAVE_DIRS / NEXUM_DOWNLOAD_DIR.
+    let confinement = crate::download_confinement::DownloadConfinement::resolve(&config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
     let opened = configured_core(&config)?;
@@ -236,6 +241,7 @@ pub(super) fn run_with_origins(
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
+        confinement,
         active_http: HashMap::new(),
         stopped_http: HashMap::new(),
         reconcile_completion,
@@ -246,6 +252,11 @@ pub(super) fn run_with_origins(
     }));
     #[cfg(all(test, target_os = "macos"))]
     crate::ftp_recovery::tests::configure_bootstrap(&state);
+    // A termination signal reaches the managed child too (terminal Ctrl-C,
+    // kill); the watcher's hook persists progress exactly like the control
+    // channel's stop path below.
+    let hook_state = Arc::clone(&state);
+    crate::shutdown::register_shutdown_hook(move || crate::persist_pending_progress(&hook_state));
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let endpoint = listener.local_addr()?;
     listener.set_nonblocking(true)?;
@@ -279,11 +290,18 @@ pub(super) fn run_with_origins(
     eprintln!("Nexum managed server is ready");
     crate::origin_credentials::spawn_recovery(&state);
     kick_transfer_dispatch(&state);
+    crate::spawn_orphan_scan(Arc::clone(&state));
 
     loop {
+        if crate::shutdown::received() {
+            // The shutdown watcher already ran the persistence hook before
+            // raising the flag; just stop serving.
+            return Ok(());
+        }
         if should_stop(&controls, control_version)? {
             // Returning from main terminates all workers. Do not join network reads or
             // cancel/remove downloads; their persisted partials are recovered on restart.
+            crate::persist_pending_progress(&state);
             return Ok(());
         }
         match listener.accept() {

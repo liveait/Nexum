@@ -21,6 +21,17 @@ fn main() {
     let dir = std::path::PathBuf::from(&args[data_dir_index + 1]);
     let mode = std::fs::read_to_string(dir.join("mode")).unwrap();
     std::fs::write(dir.join("pid"), std::process::id().to_string()).unwrap();
+    // Record the injected confinement environment so supervisor tests can
+    // assert the App-to-Server wiring reached this process (ADR 0009).
+    std::fs::write(
+        dir.join("child-env"),
+        format!(
+            "{:?}|{:?}",
+            std::env::var("NEXUM_ALLOWED_SAVE_DIRS").ok(),
+            std::env::var("NEXUM_DOWNLOAD_DIR").ok()
+        ),
+    )
+    .unwrap();
     let mut input = io::stdin();
     let start = frame(&mut input).unwrap();
     let start: serde_json::Value = serde_json::from_str(&start).unwrap();

@@ -17,16 +17,18 @@ use std::sync::atomic::AtomicU64;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-struct RecoveryFixture {
-    root: PathBuf,
-    data: PathBuf,
-    destination: PathBuf,
-    source: String,
-    context: CompletionContext,
+// pub(super) so the main tests module can reuse the fixture and the
+// ServerState builder for the shutdown-hook test.
+pub(super) struct RecoveryFixture {
+    pub(super) root: PathBuf,
+    pub(super) data: PathBuf,
+    pub(super) destination: PathBuf,
+    pub(super) source: String,
+    pub(super) context: CompletionContext,
 }
 
 impl RecoveryFixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
             "nexum-recovery-ready-{}-{}",
             std::process::id(),
@@ -191,6 +193,7 @@ impl RecoveryChild {
                 "--nocapture",
             ])
             .env(CHILD_DIRECTORY, &fixture.root)
+            .env("NEXUM_ALLOWED_SAVE_DIRS", &fixture.root)
             .stdin(Stdio::piped())
             .stdout(File::create(fixture.root.join("child-stdout")).unwrap())
             .stderr(File::create(fixture.root.join("child-stderr")).unwrap())
@@ -432,7 +435,7 @@ fn a_receipt_removed_while_queued_never_turns_recovery_into_a_download() {
     assert!(!fixture.destination.exists());
 }
 
-fn state_for(fixture: &RecoveryFixture, opened: OpenedCore) -> ServerState {
+pub(super) fn state_for(fixture: &RecoveryFixture, opened: OpenedCore) -> ServerState {
     ServerState {
         origins: origin_credentials::Coordinator::production(&opened.core.repository).unwrap(),
         core: opened.core,
@@ -444,6 +447,7 @@ fn state_for(fixture: &RecoveryFixture, opened: OpenedCore) -> ServerState {
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: lock_data_dir(&fixture.data).unwrap(),
         data_dir: fixture.data.clone(),
+        confinement: DownloadConfinement::for_test(Some(vec![fixture.root.clone()]), None),
         active_http: HashMap::new(),
         stopped_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,

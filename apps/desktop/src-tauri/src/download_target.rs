@@ -42,13 +42,15 @@ pub fn validate_source(source: &str) -> Result<String, String> {
 
 pub fn validate_filename(filename: &str) -> Result<(), String> {
     if filename.trim().is_empty()
+        || filename.trim() != filename
+        || nexum_protocol::has_bidi_override(filename)
         || matches!(filename, "." | "..")
         || filename.len() > 255
         || filename.contains(['/', '\\', ':'])
         || filename.chars().any(char::is_control)
     {
         return Err(
-            "file name must be a single safe name without separators or control characters"
+            "file name must be a single safe name without separators, control characters, surrounding whitespace, or bidi overrides"
                 .to_owned(),
         );
     }
@@ -252,7 +254,20 @@ mod tests {
             assert!(validate_source(source).is_err());
         }
         assert!(validate_source("https://example.com/archive.zip?q=1").is_ok());
-        for name in ["", " ", ".", "..", "../escape", "a/b", "a\\b", "a\n", "a:b"] {
+        for name in [
+            "",
+            " ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a\n",
+            "a:b",
+            "padded ",
+            " padded",
+            "re\u{202B}port",
+        ] {
             assert!(validate_filename(name).is_err());
         }
         assert!(validate_filename("下载.zip").is_ok());

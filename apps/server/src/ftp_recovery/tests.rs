@@ -48,6 +48,10 @@ impl Fixture {
             reconcile_completion: reconcile_http_transfer,
             _data_dir_lock: lock_data_dir(data).unwrap(),
             data_dir: data.to_owned(),
+            confinement: DownloadConfinement::for_test(
+                Some(vec![data.parent().unwrap().to_owned()]),
+                None,
+            ),
             events: EventHub::default(),
             authentication: AuthenticationConfig {
                 required: false,

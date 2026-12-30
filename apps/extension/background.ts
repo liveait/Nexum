@@ -1,5 +1,6 @@
 // Nexum browser extension background service worker
 
+import { suggestFileName } from "./file_name";
 import { jsonRpcUrl } from "./transport";
 
 type ServerConfig = {
@@ -109,7 +110,11 @@ async function sendToNexum(url: string, tabId?: number): Promise<void> {
 /** Create a task on the Nexum server via JSON-RPC */
 async function createTask(server: string, source: string): Promise<NexumTask> {
   const id = `browser-${Date.now()}`;
-  const destination = `/tmp/nexum-${id}`;
+  // ADR 0009 decision 6: the Server owns the download directory. The
+  // extension submits only a bare file name (URL-derived, client-checked as
+  // UX) and never constructs a server-side path; the Server resolves the name
+  // inside its managed default directory and allocates collisions.
+  const destination = suggestFileName(source);
 
   // The server keeps creation and queueing as separate operations. Create the
   // persisted task first, then queue that same ID so the dispatcher can start it.

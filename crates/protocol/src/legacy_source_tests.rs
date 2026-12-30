@@ -90,6 +90,84 @@ fn legacy_http_creation_retains_resolver_case_and_whitespace_behavior() {
 }
 
 #[test]
+fn legacy_create_rejects_unsafe_ids_sources_and_destinations_without_reflection() {
+    let mut core = Core::new(SchedulerConfig::default()).unwrap();
+    let oversized_id = format!("{}SECRET_ID", "i".repeat(250));
+    let oversized_destination = format!("{}SECRET_DEST", "d".repeat(32 * 1024));
+    let cases = [
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":"out\u{7}DESTINATION_SECRET"}),
+            "DESTINATION_SECRET",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":"out/TRAILING_SECRET "}),
+            "TRAILING_SECRET",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":"out/ LEADING_SECRET.bin"}),
+            "LEADING_SECRET",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":"out\u{202E}BIDI_SECRET"}),
+            "BIDI_SECRET",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":"out\u{2066}BIDI2_SECRET\u{2069}"}),
+            "BIDI2_SECRET",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":"out\u{202C}BIDI3_SECRET\u{202D}"}),
+            "BIDI3_SECRET",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/\u{1}SOURCE_SECRET","destination":"output"}),
+            "SOURCE_SECRET",
+        ),
+        (
+            json!({"id":"id\u{7}ID_SECRET","source":"http://example.invalid/ok","destination":"output"}),
+            "ID_SECRET",
+        ),
+        (
+            json!({"id":oversized_id,"source":"http://example.invalid/ok","destination":"output"}),
+            "SECRET_ID",
+        ),
+        (
+            json!({"id":"ok","source":"http://example.invalid/ok","destination":oversized_destination}),
+            "SECRET_DEST",
+        ),
+    ];
+    for (params, marker) in cases {
+        let response =
+            RpcDispatcher::dispatch(&mut core, &RpcRequest::new(1, "task.create", Some(params)))
+                .unwrap();
+        assert_eq!(response.error.as_ref().unwrap().code, -32602);
+        assert!(!serde_json::to_string(&response).unwrap().contains(marker));
+    }
+    assert_eq!(core.tasks.list().count(), 0);
+    assert!(core.repository.list().unwrap().is_empty());
+    assert!(core.tasks.drain_events().is_empty());
+}
+
+#[test]
+fn legacy_create_accepts_inputs_at_the_size_bounds() {
+    let mut core = Core::new(SchedulerConfig::default()).unwrap();
+    let id = "i".repeat(256);
+    let destination = "d".repeat(32 * 1024);
+    let response = RpcDispatcher::dispatch(
+        &mut core,
+        &RpcRequest::new(
+            1,
+            "task.create",
+            Some(json!({"id":id,"source":"http://example.invalid/file","destination":destination})),
+        ),
+    )
+    .unwrap();
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(core.tasks.list().count(), 1);
+    assert_eq!(core.repository.list().unwrap().len(), 1);
+}
+
+#[test]
 fn legacy_get_and_list_hide_source_and_error_without_rewriting_storage() {
     let mut core = Core::new(SchedulerConfig::default()).unwrap();
     let sources = [

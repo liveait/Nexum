@@ -1,19 +1,26 @@
 //! Nexum TCP server with configuration support.
 
+mod download_confinement;
 mod download_namespace;
 mod ftp_attempt;
 mod ftp_recovery;
 mod managed;
 mod origin_credentials;
+mod orphan_scan;
 #[cfg(test)]
 mod recovery_readiness_tests;
 mod request_framing;
+mod shutdown;
 mod torrent_inspection;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../tests/support/ftp_producer.rs"]
 mod ftp_producer;
 
+use download_confinement::{
+    BARE_FILE_NAME_MAX_BYTES, DestinationRejection, DownloadConfinement, allocate_unique_name,
+    parse_bare_file_name, reserved_paths,
+};
 use download_namespace::{
     DownloadNamespace, FtpProtectionSnapshot, HttpNamespaceLease, HttpNamespaceProbe,
     LegacyHttpMutation, NamespaceConflict,
@@ -32,8 +39,8 @@ use nexum_core::{
     },
     nexum_resolver::ResolveKind,
     nexum_scheduler::{BandwidthPolicyKind, SchedulerConfig},
-    nexum_storage::SqliteRepository,
     nexum_storage::StoredTask,
+    nexum_storage::{SqliteRepository, TaskRepository},
     nexum_task::TaskState,
 };
 use nexum_protocol::{
@@ -153,6 +160,8 @@ struct ServerState {
     // Workers retain the lock along with the database until process termination.
     _data_dir_lock: File,
     data_dir: PathBuf,
+    /// Resolved once at startup (ADR 0009); shared by every dispatch path.
+    confinement: DownloadConfinement,
     active_http: HashMap<TaskId, HttpTransfer>,
     // A stopped worker retains its original cleanup binding until removal
     // commits. Its scheduler slot is settled independently on rejection.
@@ -489,6 +498,10 @@ pub struct ServerConfig {
     pub port: u16,
     pub max_connections: usize,
     pub data_dir: PathBuf,
+    /// Server-side allowed save directories (ADR 0009); `None` is unconfigured.
+    pub allowed_save_dirs: Option<Vec<PathBuf>>,
+    /// Managed default download directory; `None` falls back to the platform default.
+    pub download_dir: Option<PathBuf>,
     pub require_auth: bool,
     pub auth_scheme: Option<String>,
     pub auth_token: Option<String>,
@@ -507,6 +520,8 @@ impl std::fmt::Debug for ServerConfig {
             .field("port", &self.port)
             .field("max_connections", &self.max_connections)
             .field("data_dir", &self.data_dir)
+            .field("allowed_save_dirs", &self.allowed_save_dirs)
+            .field("download_dir", &self.download_dir)
             .field("require_auth", &self.require_auth)
             .field("auth_scheme", &self.auth_scheme)
             .field("rate_limit", &self.rate_limit)
@@ -529,6 +544,8 @@ impl Default for ServerConfig {
             port: 39100,
             max_connections: 100,
             data_dir: PathBuf::from("./data"),
+            allowed_save_dirs: None,
+            download_dir: None,
             require_auth: false,
             auth_scheme: None,
             auth_token: None,
@@ -612,6 +629,8 @@ impl ServerConfig {
         let mut rate_limit_rps = None;
         let mut rate_limit_burst = None;
         let mut bandwidth_policy = None;
+        let mut allowed_save_dirs = None;
+        let mut download_dir = None;
         let mut ftp_transfer_preview = false;
         let mut tracker_settings = [None; 3];
         let mut tls_cert_path = None;
@@ -644,6 +663,18 @@ impl ServerConfig {
                     }
                     "data_dir" => {
                         data_dir = Some(PathBuf::from(value.trim()));
+                    }
+                    // A present key wins over the environment; an empty value
+                    // is the explicit "closed" list (ADR 0009).
+                    "allowed_save_dirs" => {
+                        allowed_save_dirs =
+                            Some(download_confinement::split_path_list(value.trim()));
+                    }
+                    "download_dir" => {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            download_dir = Some(PathBuf::from(value));
+                        }
                     }
                     "require_auth" => {
                         require_auth = Some(value.trim().parse::<bool>().unwrap_or(false));
@@ -711,6 +742,8 @@ impl ServerConfig {
             port: port.unwrap_or(Self::default().port),
             max_connections: max_connections.unwrap_or(Self::default().max_connections),
             data_dir: data_dir.unwrap_or(Self::default().data_dir),
+            allowed_save_dirs,
+            download_dir,
             require_auth: require_auth.unwrap_or(Self::default().require_auth),
             auth_scheme,
             auth_token,
@@ -1008,21 +1041,24 @@ fn normalize_http_destination_without_creation(
     destination: &str,
     data_dir: &Path,
 ) -> io::Result<PathBuf> {
-    resolve_download_path(destination, data_dir, false)
+    // Receipt observation and cleanup never re-check confinement (ADR 0009
+    // decision 5): recovery and post-claim bookkeeping must keep working after
+    // the allow-list tightens across restarts.
+    resolve_download_path(destination, data_dir, false, None).map_err(io::Error::other)
 }
 fn resolve_download_path(
     destination: &str,
     data_dir: &Path,
     allow_missing: bool,
-) -> io::Result<PathBuf> {
+    confinement: Option<&DownloadConfinement>,
+) -> Result<PathBuf, DestinationRejection> {
     let destination = Path::new(destination);
     let Some(Component::Normal(name)) = destination.components().next_back() else {
-        return Err(io::Error::other("download destination must name a file"));
+        return Err(DestinationRejection::NotAFileName);
     };
-    let absolute = std::path::absolute(destination)?;
-    let mut parent = absolute
-        .parent()
-        .ok_or_else(|| io::Error::other("download destination has no parent"))?;
+    let absolute =
+        std::path::absolute(destination).map_err(DestinationRejection::ParentUnresolvable)?;
+    let mut parent = absolute.parent().ok_or(DestinationRejection::NoParent)?;
     let mut missing = Vec::new();
     let mut path = loop {
         match std::fs::canonicalize(parent) {
@@ -1031,15 +1067,17 @@ fn resolve_download_path(
                 // Reject a dangling symlink or an ambiguous traversal; creating
                 // directories must not reinterpret the path after admission.
                 if std::fs::symlink_metadata(parent).is_ok() {
-                    return Err(e);
+                    return Err(DestinationRejection::ParentUnresolvable(e));
                 }
                 let Some(Component::Normal(component)) = parent.components().next_back() else {
-                    return Err(e);
+                    return Err(DestinationRejection::ParentUnresolvable(e));
                 };
                 missing.push(component);
-                parent = parent.parent().ok_or(e)?;
+                parent = parent
+                    .parent()
+                    .ok_or(DestinationRejection::ParentUnresolvable(e))?;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(DestinationRejection::ParentUnresolvable(e)),
         }
     };
     for component in missing.into_iter().rev() {
@@ -1047,14 +1085,17 @@ fn resolve_download_path(
     }
     path.push(name);
     if path.starts_with(data_dir) {
-        return Err(io::Error::other(
-            "download destination cannot be inside the server data directory",
-        ));
+        return Err(DestinationRejection::InsideDataDir);
+    }
+    // Defense in depth (ADR 0009 decision 2): a fresh claim re-checks the
+    // allow-list even though task.create already validated the destination.
+    if let Some(confinement) = confinement
+        && !confinement.allows(&path)
+    {
+        return Err(DestinationRejection::OutsideAllowedDirs);
     }
     if path.to_str().is_none() {
-        return Err(io::Error::other(
-            "download destination path must be valid UTF-8",
-        ));
+        return Err(DestinationRejection::NonUtf8);
     }
     Ok(path)
 }
@@ -1172,7 +1213,7 @@ fn claim_http_selected(
     let mut skipped = HashSet::new();
     let mut blocked = None;
     loop {
-        let (id, task, protocol, data, pending, snapshot, mutation) = {
+        let (id, task, protocol, data, confinement, pending, snapshot, mutation) = {
             let mut locked = state.lock_state();
             let Some(id) = locked
                 .core
@@ -1226,6 +1267,7 @@ fn claim_http_selected(
                 task,
                 protocol,
                 locked.data_dir.clone(),
+                locked.confinement.clone(),
                 locked.pending_completions.contains(&id),
                 locked.namespace.protection_snapshot(),
                 mutation,
@@ -1269,8 +1311,15 @@ fn claim_http_selected(
                     "HTTP completion receipt lookup: {error}"
                 )));
             }
-            let path = resolve_download_path(task.destination.as_str(), &data, !recovery_only)
-                .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
+            // A fresh claim re-checks confinement; receipt-only recovery never
+            // re-validates (ADR 0009 decision 5).
+            let path = resolve_download_path(
+                task.destination.as_str(),
+                &data,
+                !recovery_only,
+                (!recovery_only).then_some(&confinement),
+            )
+            .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
             if !recovery_only && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
                 return Err(NamespaceConflict::Unavailable(
                     "download destination cannot be a symbolic link".into(),
@@ -1799,7 +1848,9 @@ fn remove_legacy_http_with_cleanup(
         let paths = if let Some(active) = &active {
             Some((active.destination_path.clone(), active.partial_path.clone()))
         } else {
-            match resolve_download_path(task.destination.as_str(), &data, true) {
+            // Stopping must keep working after the allow-list tightens: no
+            // confinement re-check here (ADR 0009 decision 5).
+            match resolve_download_path(task.destination.as_str(), &data, true, None) {
                 Ok(path) => {
                     let partial = resumable_partial_path(&path);
                     Some((path, partial))
@@ -1934,6 +1985,115 @@ fn settle_stopped_http(
     Ok(true)
 }
 
+/// Maps a destination rejection onto a static `invalid_params` error. The
+/// rejection detail (which may name paths) only goes to the diagnostic log;
+/// the RPC response never reflects the submitted value.
+fn create_destination_rejection(rejection: DestinationRejection) -> RpcErrorObject {
+    eprintln!("task.create destination rejected: {rejection}");
+    let message = match rejection {
+        DestinationRejection::ParentUnresolvable(_) => {
+            "task.create destination parent could not be resolved"
+        }
+        DestinationRejection::NotAFileName | DestinationRejection::NoParent => {
+            "task.create destination must name a file"
+        }
+        DestinationRejection::InsideDataDir => {
+            "task.create destination cannot be inside the server data directory"
+        }
+        DestinationRejection::OutsideAllowedDirs => {
+            "task.create destination is outside the allowed save directories"
+        }
+        DestinationRejection::NonUtf8 => "task.create destination path must be valid UTF-8",
+    };
+    RpcErrorObject::invalid_params(message)
+}
+
+/// Applies ADR 0009 to a legacy `task.create` before any persistence: a bare
+/// file name resolves inside the managed default download directory with
+/// collision-free ` (n)` naming, and a path destination must pass the same
+/// checks a fresh claim enforces. The rewritten request carries the resolved
+/// absolute path in `TaskView.destination`; path destinations are stored as
+/// submitted. Rejections are static errors; the submitted value is never
+/// reflected in an RPC response.
+fn confine_legacy_create(
+    state: &Arc<Mutex<ServerState>>,
+    request: &RpcRequest,
+) -> Result<RpcRequest, RpcErrorObject> {
+    let params = request.params.clone().unwrap_or(serde_json::Value::Null);
+    let destination = params
+        .get("destination")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RpcErrorObject::invalid_params("missing destination"))?;
+    let (confinement, data_dir, destinations) = {
+        let locked = state.lock_state();
+        (
+            locked.confinement.clone(),
+            locked.data_dir.clone(),
+            locked
+                .core
+                .tasks
+                .list()
+                .map(|task| task.destination.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let reserved = reserved_paths(&destinations);
+    let resolved = if let Some(file_name) = parse_bare_file_name(destination) {
+        if file_name.len() > BARE_FILE_NAME_MAX_BYTES {
+            return Err(RpcErrorObject::invalid_params(
+                "task.create destination file name must be within 255 bytes",
+            ));
+        }
+        let default_dir = confinement.default_dir().ok_or_else(|| {
+            RpcErrorObject::invalid_params(
+                "managed default download directory is unavailable; configure download_dir or NEXUM_DOWNLOAD_DIR",
+            )
+        })?;
+        // ADR 0009 decisions 2/5: the data-directory exclusion applies to bare
+        // names too; a managed default inside the data directory is a
+        // misconfiguration and its destinations are never persisted.
+        if default_dir.starts_with(&data_dir) {
+            return Err(create_destination_rejection(
+                DestinationRejection::InsideDataDir,
+            ));
+        }
+        if !confinement.allows(default_dir) {
+            return Err(RpcErrorObject::invalid_params(
+                "managed default download directory is outside the allowed save directories; include it in allowed_save_dirs or NEXUM_ALLOWED_SAVE_DIRS",
+            ));
+        }
+        let candidate =
+            allocate_unique_name(default_dir, file_name, &reserved).ok_or_else(|| {
+                RpcErrorObject::invalid_params(
+                    "could not allocate a free file name in the managed default download directory",
+                )
+            })?;
+        if candidate.to_str().is_none() {
+            return Err(RpcErrorObject::invalid_params(
+                "task.create destination path must be valid UTF-8",
+            ));
+        }
+        candidate
+    } else {
+        resolve_download_path(destination, &data_dir, true, Some(&confinement))
+            .map_err(create_destination_rejection)?;
+        // Absolute destinations are stored exactly as submitted.
+        return Ok(request.clone());
+    };
+    let mut rewritten = request.clone();
+    let mut rewritten_params = rewritten.params.take().unwrap_or(serde_json::Value::Null);
+    rewritten_params["destination"] =
+        serde_json::Value::String(resolved.to_string_lossy().into_owned());
+    rewritten.params = Some(rewritten_params);
+    Ok(rewritten)
+}
+
+/// Serializes `task.create` end to end (ADR 0009): bare-name allocation
+/// reserves against the persisted task list, so concurrent creates arriving
+/// on different connections must not interleave allocation and persistence
+/// or they would reserve the same name.
+static TASK_CREATE_LOCK: Mutex<()> = Mutex::new(());
+
 // Orphan receipt cleanup, including the gap after deleting the old database
 // row, belongs to exactly one create/remove operation for this ID.
 fn create_legacy_task(
@@ -1941,6 +2101,21 @@ fn create_legacy_task(
     request: &RpcRequest,
     id: TaskId,
 ) -> Option<RpcResponse> {
+    // ADR 0009 collision-free naming: hold the lock across validation,
+    // allocation, and persistence; a panic elsewhere must not wedge creation.
+    let _create_guard = TASK_CREATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // ADR 0009: confinement applies before receipt probing or persistence, so
+    // an over-broad destination is refused and never stored.
+    let confined;
+    let request = match confine_legacy_create(state, request) {
+        Ok(resolved) => {
+            confined = resolved;
+            &confined
+        }
+        Err(error) => return reply_error(request, error),
+    };
     let (mutation, data, snapshot) = {
         let mut locked = state.lock_state();
         let mutation = match begin_legacy_http_mutation(&mut locked, &id) {
@@ -2287,12 +2462,18 @@ fn dispatch_inspection_request(
 
 const EVENT_PUMP_INTERVAL: Duration = Duration::from_millis(50);
 const EVENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+// Short enough that the poll adds no perceptible latency to the serialized
+// RPC connections the CLI, the extension and the tests open one per request.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn spawn_event_pump(state: Arc<Mutex<ServerState>>) {
     let result = std::thread::Builder::new()
         .name("nexum-events".to_owned())
         .spawn(move || {
             loop {
+                if shutdown::received() {
+                    break;
+                }
                 std::thread::sleep(EVENT_PUMP_INTERVAL);
                 let mut locked = state.lock_state();
                 collect_core_events(&mut locked);
@@ -2300,6 +2481,108 @@ fn spawn_event_pump(state: Arc<Mutex<ServerState>>) {
         });
     if let Err(error) = result {
         eprintln!("could not start event pump: {error}");
+    }
+}
+
+/// Persists the latest sampled progress of every actively downloading HTTP
+/// worker and makes committed state durable. This is the shutdown hook body
+/// (D#12): HTTP workers sample progress into memory between commits, so their
+/// in-memory value can be newer than the database; FTP workers commit at
+/// their own throttle points and leave no fresher sample here. Mirrors the
+/// managed stop policy — nothing is cancelled or joined; the workers stop with
+/// the process and their persisted partials are recovered on restart.
+fn persist_pending_progress(state: &Arc<Mutex<ServerState>>) {
+    let mut locked = state.lock_state();
+    // Snapshot first: the repository writes below need &mut core while the
+    // map iteration holds an immutable borrow of the state.
+    let pending: Vec<(TaskId, nexum_core::nexum_domain::Progress)> = locked
+        .active_http
+        .iter()
+        // Only a downloading worker's sample is newer than its last commit:
+        // pausing commits the fresher session progress and then freezes the
+        // in-memory value (same policy as the worker poll loop), so writing a
+        // paused task's sample would move the database backwards.
+        .filter(|(id, _)| {
+            locked.core.tasks.get(id).map(|task| task.state) == Some(TaskState::Downloading)
+        })
+        .map(|(id, transfer)| {
+            let progress = transfer
+                .fallback_progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (id.clone(), progress)
+        })
+        .collect();
+    for (id, progress) in pending {
+        let _ = locked.core.update_progress(&id, progress);
+    }
+    let _ = locked.core.repository.flush();
+}
+
+/// Starts the report-only orphan partial scan (D#14) in the background. Called
+/// after the serving point so the scan can never delay the Ready frame or the
+/// accept loop (Motrix #2631: check for ownerless paths only once RPC is
+/// serving). Finds `.nexum.part` files inside the confinement scan roots that
+/// have no matching task row and reports them on stderr; deletion is left to
+/// the later identity-verified cleanup design, so nothing here removes a file.
+fn spawn_orphan_scan(state: Arc<Mutex<ServerState>>) {
+    let result = std::thread::Builder::new()
+        .name("nexum-orphan-scan".to_owned())
+        .spawn(move || {
+            let (roots, destinations) = {
+                let locked = state.lock_state();
+                let destinations = locked
+                    .core
+                    .tasks
+                    .list()
+                    .map(|task| task.destination.as_str().to_owned())
+                    .collect::<HashSet<String>>();
+                (locked.confinement.scan_roots(), destinations)
+            };
+            let report = orphan_scan::scan_orphan_partials(
+                &roots,
+                &destinations,
+                &orphan_scan::ScanLimits::default(),
+            );
+            if report.is_quiet() {
+                return;
+            }
+            if report.orphans.is_empty() {
+                // Read failures only: the scan made no finding, so it must
+                // not print a "0 partial file(s)" line that reads like one.
+                for error in &report.errors {
+                    eprintln!("orphan partial scan could not read a root: {error}");
+                }
+                return;
+            }
+            // "No task row in this server": a sibling server sharing the save
+            // directory would see its in-flight partials here too; only the
+            // deferred identity-verified design can tell those apart.
+            eprintln!(
+                "orphan partial scan: {} resumable partial file(s) with no task row in this server{}",
+                report.orphans.len(),
+                if report.truncated {
+                    " (scan truncated at its limits)"
+                } else {
+                    ""
+                }
+            );
+            for orphan in &report.orphans {
+                eprintln!("  orphaned partial: {}", orphan.display());
+            }
+            if report.orphan_sidecars > 0 {
+                eprintln!(
+                    "  {} sidecar file(s) alongside them",
+                    report.orphan_sidecars
+                );
+            }
+            for error in &report.errors {
+                eprintln!("  scan could not read: {error}");
+            }
+        });
+    if let Err(error) = result {
+        eprintln!("could not start orphan partial scan: {error}");
     }
 }
 
@@ -2332,6 +2615,44 @@ fn is_http_request_line(line: &str) -> bool {
         && parts
             .next()
             .is_some_and(|version| version.starts_with("HTTP/"))
+}
+
+/// RFC 9110 token characters; a header name must consist entirely of these.
+fn is_http_header_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(
+                    character,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '.'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '|'
+                        | '~'
+                )
+        })
+}
+
+/// Header values must decode as UTF-8 (so lone surrogates cannot occur) and
+/// must not contain C0/C1 control characters other than horizontal tab, nor
+/// the Unicode line separators U+2028/U+2029. Deliberately more permissive
+/// than the strict RFC 9110 VCHAR/obs-text ranges in both directions: values
+/// are never reflected back, except for the charset-checked CORS origin.
+fn is_http_header_value(value: &str) -> bool {
+    !value.chars().any(|character| {
+        (character.is_control() && character != '\t')
+            || character == '\u{2028}'
+            || character == '\u{2029}'
+    })
 }
 
 fn write_http_response(
@@ -2506,6 +2827,26 @@ fn read_http_request(
                 "malformed HTTP header",
             ));
         };
+        // read_bounded_line keeps the line terminator; validate the bare value.
+        let value = value
+            .strip_suffix("\r\n")
+            .or_else(|| value.strip_suffix('\n'))
+            .unwrap_or(value);
+        // Lenient about surrounding whitespace: each connection handles
+        // exactly one request and there is no downstream proxy, so obs-fold
+        // smuggling through this leniency has no recipient.
+        if !is_http_header_token(name.trim()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP header name",
+            ));
+        }
+        if !is_http_header_value(value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP header value",
+            ));
+        }
         if name.trim().eq_ignore_ascii_case("content-length") {
             let length = value.trim().parse::<usize>().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP content length")
@@ -2954,6 +3295,10 @@ fn parse_cli_args(args: &[String]) -> Result<(ServerConfig, PathBuf, bool, bool)
         if cli_rate_limit_rps.is_none() && cli_rate_limit_burst.is_none() {
             config.rate_limit = file_config.rate_limit;
         }
+        // Confinement has no CLI flag; the file entry always wins over the
+        // environment (ADR 0009).
+        config.allowed_save_dirs = file_config.allowed_save_dirs;
+        config.download_dir = file_config.download_dir;
     }
     if cli_rate_limit_rps.is_some() || cli_rate_limit_burst.is_some() {
         config.rate_limit = configured_rate_limit(cli_rate_limit_rps, cli_rate_limit_burst)?;
@@ -3248,6 +3593,10 @@ fn managed_mode_requested(args: &[String]) -> bool {
 }
 
 fn main() -> io::Result<()> {
+    // Block termination signals on the main thread before anything else: every
+    // thread spawned afterwards inherits the mask, and the watcher consumes
+    // SIGTERM/SIGINT by running the registered shutdown hook (D#12).
+    shutdown::block_and_spawn_watcher();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if managed_mode_requested(&args) {
         return managed::run(&args);
@@ -3286,6 +3635,10 @@ fn run_standalone_with_origins(
             "magnet_udp_tracker_preview requires Server authentication and TLS",
         ));
     }
+    // Fail fast on an invalid allow list before touching the data directory
+    // (ADR 0009 decision 1); the startup diagnostics may name paths.
+    let confinement = DownloadConfinement::resolve(&config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
     let opened = configured_core(&config)?;
@@ -3305,6 +3658,7 @@ fn run_standalone_with_origins(
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
+        confinement,
         active_http: HashMap::new(),
         stopped_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,
@@ -3318,6 +3672,8 @@ fn run_standalone_with_origins(
     }));
     #[cfg(all(test, target_os = "macos"))]
     ftp_recovery::tests::configure_bootstrap(&state);
+    let hook_state = Arc::clone(&state);
+    shutdown::register_shutdown_hook(move || persist_pending_progress(&hook_state));
     let address = format!("127.0.0.1:{}", config.port);
     let listener = TcpListener::bind(&address)?;
     let connection_limiter = ConnectionLimiter::new(config.max_connections);
@@ -3331,10 +3687,25 @@ fn run_standalone_with_origins(
 
     origin_credentials::spawn_recovery(&state);
     kick_transfer_dispatch(&state);
+    spawn_orphan_scan(Arc::clone(&state));
 
-    for connection in listener.incoming() {
-        match connection {
-            Ok(stream) => {
+    // Non-blocking accept so the shutdown flag is polled regularly instead of
+    // waiting for the next connection (mirrors the managed loop). Accepted
+    // streams return to blocking mode; macOS inherits the listener's mode.
+    listener.set_nonblocking(true)?;
+    loop {
+        if shutdown::received() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // A failure here would tear down the whole server for one
+                // connection; match the pre-wave posture of dropping it.
+                if let Err(error) = stream.set_nonblocking(false) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    eprintln!("could not prepare incoming connection: {error}");
+                    continue;
+                }
                 let Some(permit) = connection_limiter.try_acquire() else {
                     let _ = stream.shutdown(Shutdown::Both);
                     eprintln!("connection limit reached; closing incoming connection");
@@ -3362,6 +3733,10 @@ fn run_standalone_with_origins(
                     }
                 });
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => eprintln!("accept error: {error}"),
         }
     }
@@ -3940,5 +4315,105 @@ mod tests {
         )]);
         assert_eq!(hub.subscriber_count(), 1);
         assert_eq!(second.recv().unwrap().params.sequence, 2);
+    }
+
+    #[test]
+    fn the_shutdown_hook_commits_fresh_samples_but_not_paused_ones() {
+        // The hook body (D#12): an actively downloading worker's in-memory
+        // sample can be newer than the database, while a paused task's sample
+        // is frozen older than the progress its pause committed. The hook must
+        // commit the former and leave the latter untouched. The integration
+        // test only proves the process exits cleanly; this pins what the hook
+        // actually writes.
+        use nexum_core::nexum_domain::{Destination, DownloadSource, Progress};
+        use nexum_core::nexum_task::DownloadTask;
+        use recovery_readiness_tests::{RecoveryFixture, state_for};
+
+        const MIB: u64 = 1024 * 1024;
+        let fixture = RecoveryFixture::new();
+        let opened = open_core(&fixture.data, BandwidthPolicyKind::Unlimited).unwrap();
+        let mut state = state_for(&fixture, opened);
+
+        // Seed both tasks after recovery so the database rows and the
+        // in-memory states are exactly what this test sets: committed 1 MiB /
+        // Downloading and 3 MiB / Paused.
+        let mut active = DownloadTask::new(
+            "hook-active",
+            DownloadSource::new(&fixture.source),
+            Destination::new(fixture.destination.to_string_lossy()),
+        );
+        active.state = TaskState::Downloading;
+        active.progress = Progress::new(MIB, Some(64 * MIB));
+        state
+            .core
+            .repository
+            .insert(StoredTask::from(active.clone()))
+            .unwrap();
+        state.core.tasks.restore(active).unwrap();
+
+        let mut paused = DownloadTask::new(
+            "hook-paused",
+            DownloadSource::new(&fixture.source),
+            Destination::new(fixture.destination.to_string_lossy()),
+        );
+        paused.state = TaskState::Paused;
+        paused.progress = Progress::new(3 * MIB, Some(64 * MIB));
+        state
+            .core
+            .repository
+            .insert(StoredTask::from(paused.clone()))
+            .unwrap();
+        state.core.tasks.restore(paused).unwrap();
+
+        // In-memory samples: the downloading worker sampled ahead of its last
+        // commit (5 MiB > 1 MiB); the paused worker's sample is stale
+        // (2 MiB < the 3 MiB its pause committed).
+        let seed_transfer = |id: &str, fallback: Progress| HttpTransfer {
+            id: TaskId::from(id),
+            source: fixture.source.clone(),
+            destination: fixture.destination.to_string_lossy().into_owned(),
+            destination_path: fixture.destination.clone(),
+            partial_path: resumable_partial_path(&fixture.destination),
+            completion_context: CompletionContext::new("hook", &fixture.data),
+            control: HttpTransferControl::new(),
+            completion: Arc::new(HttpWorkerCompletion::default()),
+            fallback_progress: Arc::new(Mutex::new(fallback)),
+            pause_resume: Arc::new(Mutex::new(0)),
+            remove_requested: Arc::new(AtomicBool::new(false)),
+            recovery_only: false,
+            session_factory: None,
+        };
+        state.active_http.insert(
+            TaskId::from("hook-active"),
+            seed_transfer("hook-active", Progress::new(5 * MIB, Some(64 * MIB))),
+        );
+        state.active_http.insert(
+            TaskId::from("hook-paused"),
+            seed_transfer("hook-paused", Progress::new(2 * MIB, Some(64 * MIB))),
+        );
+
+        persist_pending_progress(&Arc::new(Mutex::new(state)));
+
+        // Read back through a second connection: the values must have reached
+        // the database, not just the in-memory task service.
+        let repository = SqliteRepository::open(fixture.data.join(DATABASE_FILE)).unwrap();
+        let active_stored = repository
+            .get(&TaskId::from("hook-active"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            active_stored.progress.downloaded_bytes,
+            5 * MIB,
+            "the downloading task's newer sample must reach the database"
+        );
+        let paused_stored = repository
+            .get(&TaskId::from("hook-paused"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            paused_stored.progress.downloaded_bytes,
+            3 * MIB,
+            "a paused task's frozen sample must not move the database backwards"
+        );
     }
 }

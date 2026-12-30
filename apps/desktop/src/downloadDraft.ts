@@ -79,9 +79,10 @@ export function isFtpSource(source: string): boolean {
 
 export function isValidFileName(name: string): boolean {
   return Boolean(name.trim())
+    && name.trim() === name
     && name !== "."
     && name !== ".."
-    && !/[\\/\u0000-\u001f\u007f]/.test(name);
+    && !/[\\/\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(name);
 }
 
 /** Soft wrapping is visual only; one task still accepts exactly one URL. */

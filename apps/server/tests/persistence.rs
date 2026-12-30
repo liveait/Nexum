@@ -206,6 +206,13 @@ impl ServerProcess {
                 .arg("--tls-key-path")
                 .arg(key_path);
         }
+        // ADR 0009: the fixture root is the single allowed save directory so
+        // the existing output_path destinations stay valid; the confinement
+        // tests below start the Server with explicit overrides instead.
+        command.env(
+            "NEXUM_ALLOWED_SAVE_DIRS",
+            data_dir.parent().expect("data directory has a parent"),
+        );
         let child = command
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -239,6 +246,55 @@ impl ServerProcess {
             .arg(data_dir);
         for arg in extra_args {
             command.arg(arg);
+        }
+        // ADR 0009: same fixture-root allow list as the common option chain.
+        command.env(
+            "NEXUM_ALLOWED_SAVE_DIRS",
+            data_dir.parent().expect("data directory has a parent"),
+        );
+        let child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut server = Self { child, port };
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return server;
+            }
+            if let Some(status) = server.child.try_wait().unwrap() {
+                panic!("server exited before listening: {status}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("server did not listen on port {port}");
+    }
+
+    /// Starts the server with `extra_args` and explicit environment overrides;
+    /// a `None` value removes the variable. Used by the ADR 0009 confinement
+    /// tests, which need allow lists other than the default fixture injection.
+    fn start_with_env(data_dir: &Path, extra_args: &[&str], env: &[(&str, Option<&Path>)]) -> Self {
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nexum-server"));
+        command
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--data-dir")
+            .arg(data_dir);
+        for arg in extra_args {
+            command.arg(arg);
+        }
+        for (key, value) in env {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
         }
         let child = command
             .stdout(Stdio::null())
@@ -2346,20 +2402,23 @@ fn http_download_cannot_replace_server_database_or_lock() {
     let dir = TestDir::new();
     let mut server = ServerProcess::start(dir.path());
     for file in ["nexum.sqlite", "nexum.lock"] {
-        let id = format!("protected-{file}");
-        server.call(
+        // ADR 0009 decision 5: the data-directory exclusion is validated at
+        // create, so the protected paths are never persisted as destinations.
+        let response = server.request(
             "task.create",
             Some(json!({
-                "id": id,
+                "id": format!("protected-{file}"),
                 "source": "http://127.0.0.1:9/file",
                 "destination": dir.path().join(file).to_string_lossy(),
             })),
         );
-        server.call("task.queue", Some(json!({"id": id})));
-        assert!(server.request("task.start", None).get("error").is_some());
-        assert_eq!(server.task_state(&id), "Queued");
-        server.call("task.remove", Some(json!({"id": id})));
+        assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            json!("task.create destination cannot be inside the server data directory")
+        );
     }
+    assert_eq!(server.call("task.list", None), json!([]));
     assert_eq!(server.call("server.version", None), "1");
     server.stop();
 
@@ -3103,6 +3162,110 @@ fn rpc_ingress_rejects_unterminated_oversize_http_headers() {
     assert!(!response.contains("X-Secret"));
     assert!(response.contains("HTTP headers are too large"));
     assert_eq!(server.call("server.version", None), "1");
+    server.stop();
+}
+
+#[test]
+fn rpc_ingress_rejects_malformed_header_names_and_values_without_reflection() {
+    let _test_guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut server = ServerProcess::start(dir.path());
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"server.version"}"#;
+    // U+2028 encodes as e2 80 a8; byte literals cannot hold the escape.
+    let cases: [(Vec<u8>, &str, &str); 6] = [
+        (
+            b"X Bad: NAME_SPACE_SECRET\r\n".to_vec(),
+            "invalid HTTP header name",
+            "NAME_SPACE_SECRET",
+        ),
+        (
+            b"X\x01Bad: NAME_CTRL_SECRET\r\n".to_vec(),
+            "invalid HTTP header name",
+            "NAME_CTRL_SECRET",
+        ),
+        (
+            b": EMPTY_NAME_SECRET\r\n".to_vec(),
+            "invalid HTTP header name",
+            "EMPTY_NAME_SECRET",
+        ),
+        (
+            b"X-Bad: va\x02LUE_SENTINEL\r\n".to_vec(),
+            "invalid HTTP header value",
+            "VALUE_SENTINEL",
+        ),
+        (
+            b"X-Sep: line\xe2\x80\xa8SEP_SENTINEL\r\n".to_vec(),
+            "invalid HTTP header value",
+            "SEP_SENTINEL",
+        ),
+        // The actual CRLF-injection vector: a bare CR embedded mid-value.
+        (
+            b"X-Cr: a\rINJECT_SECRETb\r\n".to_vec(),
+            "invalid HTTP header value",
+            "INJECT_SECRET",
+        ),
+    ];
+    for (header, expected, marker) in cases {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        request.extend_from_slice(
+            b"POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n",
+        );
+        request.extend_from_slice(&header);
+        request.extend_from_slice(b"Content-Type: application/json\r\n");
+        write!(request, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        request.extend_from_slice(body);
+        stream.write_all(&request).unwrap();
+        let mut encoded = String::new();
+        stream.read_to_string(&mut encoded).unwrap();
+        let (headers, response_body) = encoded.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers.lines().next(),
+            Some("HTTP/1.1 400 Bad Request"),
+            "{headers}"
+        );
+        assert!(headers.len() + response_body.len() < 512);
+        assert!(response_body.contains(expected), "{response_body}");
+        assert!(!encoded.contains(marker), "rejection reflected input");
+    }
+    // Non-ASCII, empty, and tab-containing values stay valid and dispatch.
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let request = format!(
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Note: \u{4e2d}\u{6587}\r\nX-Empty:\r\nX-Tab: a\tb\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut encoded = String::new();
+    stream.read_to_string(&mut encoded).unwrap();
+    let (headers, response_body) = encoded.split_once("\r\n\r\n").unwrap();
+    assert_eq!(headers.lines().next(), Some("HTTP/1.1 200 OK"), "{headers}");
+    assert_eq!(
+        serde_json::from_str::<Value>(response_body).unwrap()["result"],
+        json!("1")
+    );
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
+fn server_pre_dispatch_gate_rejects_unsafe_task_create_before_storage_work() {
+    let _test_guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut server = ServerProcess::start(dir.path());
+    let response = server.request(
+        "task.create",
+        Some(json!({"id":"gate","source":"http://example.invalid/file","destination":"out\u{7}GATE_SECRET"})),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert!(!response.to_string().contains("GATE_SECRET"));
+    assert_eq!(server.call("task.list", None), json!([]));
     server.stop();
 }
 
@@ -4995,6 +5158,556 @@ fn ftp_preview_cli_queue_downloads_through_the_server_and_persists_completion() 
     assert_eq!(saved.state, TaskState::Completed);
     assert_eq!(saved.progress, Progress::new(8, Some(8)));
     assert_eq!(repo.completed_ftp_publications().unwrap().len(), 1);
+}
+
+// ADR 0009: download directory confinement. The default helpers inject the
+// fixture root as the single allowed directory; these tests override the
+// environment to exercise each configured state.
+
+#[test]
+fn create_outside_allowed_dirs_is_refused_with_a_static_error() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let elsewhere = dir.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[("NEXUM_ALLOWED_SAVE_DIRS", Some(downloads.as_path()))],
+    );
+    let response = server.request(
+        "task.create",
+        Some(json!({"id":"outside","source":"http://127.0.0.1:1/unused","destination":elsewhere.join("escaped.bin")})),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        json!("task.create destination is outside the allowed save directories")
+    );
+    // The refusal never reflects the submitted value and never persists it.
+    assert!(!response.to_string().contains("escaped.bin"), "{response}");
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
+fn create_inside_allowed_dirs_is_accepted_and_stored_as_submitted() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[("NEXUM_ALLOWED_SAVE_DIRS", Some(downloads.as_path()))],
+    );
+    let destination = dir.output_path("inside.bin");
+    server.call(
+        "task.create",
+        Some(json!({"id":"inside","source":"http://127.0.0.1:1/unused","destination":destination.to_string_lossy()})),
+    );
+    let view = server.call("task.get", Some(json!({"id":"inside"})));
+    assert_eq!(view["destination"], json!(destination.to_string_lossy()));
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn create_refuses_symlink_escape_out_of_the_allowed_dir() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let elsewhere = dir.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, downloads.join("link")).unwrap();
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[("NEXUM_ALLOWED_SAVE_DIRS", Some(downloads.as_path()))],
+    );
+    let response = server.request(
+        "task.create",
+        Some(json!({"id":"link","source":"http://127.0.0.1:1/unused","destination":downloads.join("link").join("escaped.bin")})),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        json!("task.create destination is outside the allowed save directories")
+    );
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
+fn explicit_empty_allow_list_closes_every_destination() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[
+            ("NEXUM_ALLOWED_SAVE_DIRS", Some(Path::new(""))),
+            ("NEXUM_DOWNLOAD_DIR", Some(downloads.as_path())),
+        ],
+    );
+    let response = server.request(
+        "task.create",
+        Some(json!({"id":"closed","source":"http://127.0.0.1:1/unused","destination":dir.output_path("closed.bin")})),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        json!("task.create destination is outside the allowed save directories")
+    );
+    // A bare name fails too: the managed default directory is not allowed.
+    let bare = server.request(
+        "task.create",
+        Some(json!({"id":"closed-bare","source":"http://127.0.0.1:1/unused","destination":"closed.bin"})),
+    );
+    assert_eq!(bare["error"]["code"], json!(-32602), "{bare}");
+    assert!(
+        bare["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("allowed save directories"),
+        "{bare}"
+    );
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
+fn unconfigured_server_confines_downloads_to_the_managed_default_dir() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let elsewhere = dir.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[
+            // Unconfigured: the allow-list variable is removed entirely.
+            ("NEXUM_ALLOWED_SAVE_DIRS", None),
+            ("NEXUM_DOWNLOAD_DIR", Some(downloads.as_path())),
+        ],
+    );
+    server.call(
+        "task.create",
+        Some(json!({"id":"default-inside","source":"http://127.0.0.1:1/unused","destination":dir.output_path("inside.bin")})),
+    );
+    server.call(
+        "task.create",
+        Some(json!({"id":"default-bare","source":"http://127.0.0.1:1/unused","destination":"report.zip"})),
+    );
+    let view = server.call("task.get", Some(json!({"id":"default-bare"})));
+    let expected = dir
+        .root
+        .canonicalize()
+        .unwrap()
+        .join("downloads")
+        .join("report.zip");
+    assert_eq!(view["destination"], json!(expected.to_string_lossy()));
+    let rejected = server.request(
+        "task.create",
+        Some(json!({"id":"default-outside","source":"http://127.0.0.1:1/unused","destination":elsewhere.join("x.bin")})),
+    );
+    assert_eq!(rejected["error"]["code"], json!(-32602), "{rejected}");
+    assert!(server.request("task.get", Some(json!({"id":"default-outside"})))["error"].is_object());
+    server.stop();
+}
+
+#[test]
+fn bare_filenames_resolve_with_collision_free_numbering() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[
+            ("NEXUM_ALLOWED_SAVE_DIRS", Some(downloads.as_path())),
+            ("NEXUM_DOWNLOAD_DIR", Some(downloads.as_path())),
+        ],
+    );
+    let downloads_real = dir.root.canonicalize().unwrap().join("downloads");
+    server.call(
+        "task.create",
+        Some(json!({"id":"first","source":"http://127.0.0.1:1/unused","destination":"report.zip"})),
+    );
+    let view = server.call("task.get", Some(json!({"id":"first"})));
+    assert_eq!(
+        view["destination"],
+        json!(downloads_real.join("report.zip").to_string_lossy())
+    );
+    // A file already on disk blocks the name as well as a reserved task.
+    fs::write(downloads.join("report (1).zip"), b"occupied").unwrap();
+    server.call(
+        "task.create",
+        Some(
+            json!({"id":"second","source":"http://127.0.0.1:1/unused","destination":"report.zip"}),
+        ),
+    );
+    let view = server.call("task.get", Some(json!({"id":"second"})));
+    assert_eq!(
+        view["destination"],
+        json!(downloads_real.join("report (2).zip").to_string_lossy())
+    );
+    server.stop();
+}
+
+#[test]
+fn claim_recheck_blocks_a_task_after_the_allow_list_tightens_across_restarts() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let other = dir.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let destination = dir.output_path("tightened.bin");
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[("NEXUM_ALLOWED_SAVE_DIRS", Some(downloads.as_path()))],
+    );
+    server.call(
+        "task.create",
+        Some(json!({"id":"tight","source":"http://127.0.0.1:1/unused","destination":destination.to_string_lossy()})),
+    );
+    server.stop();
+    // The restarted Server no longer allows the task's directory.
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[("NEXUM_ALLOWED_SAVE_DIRS", Some(other.as_path()))],
+    );
+    let _ = server.request("task.queue", Some(json!({"id":"tight"})));
+    let mut error = None;
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        let view = server.call("task.get", Some(json!({"id":"tight"})));
+        if let Some(message) = view["error"].as_str() {
+            error = Some(message.to_owned());
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let message = error.expect("the blocked claim never recorded a diagnostic");
+    assert!(
+        message.contains("outside the allowed save directories"),
+        "{message}"
+    );
+    // The task stays inspectable, never completes, and its file is untouched.
+    let view = server.call("task.get", Some(json!({"id":"tight"})));
+    assert_ne!(view["state"], json!("Completed"));
+    assert_ne!(view["state"], json!("Downloading"));
+    assert!(!destination.exists());
+    server.stop();
+}
+
+#[test]
+fn server_refuses_to_start_with_a_missing_allowed_dir() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let missing = dir.root.join("no-such-dir");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let output = Command::new(env!("CARGO_BIN_EXE_nexum-server"))
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--data-dir")
+        .arg(dir.path())
+        .env("NEXUM_ALLOWED_SAVE_DIRS", &missing)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    // The startup diagnostic may name the offending entry; it is not an RPC.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("allowed_save_dirs entry is not an existing directory"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ftp_queue_refuses_a_destination_outside_the_allowed_dirs() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let elsewhere = dir.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let destination = elsewhere.join("result");
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &["--ftp-transfer-preview"],
+        &[("NEXUM_ALLOWED_SAVE_DIRS", Some(downloads.as_path()))],
+    );
+    let cli = cli_binary::build();
+    // Creation persists without contacting the origin, and the refusal fires
+    // at queue time before any FTP session opens (ADR 0009 decision 7), so
+    // the endpoint never needs a live server.
+    let input = json!({"version":1,"id":"network","destination":destination,"source":{"kind":"ftp","security":"plain","source_url":"ftp://127.0.0.1:1/pub/a.bin","authentication":{"kind":"anonymous"}}});
+    let config = dir.root.join("config");
+    run_ftp_cli(
+        &cli,
+        &server,
+        &config,
+        &["task", "create-transfer"],
+        Some(&input),
+    );
+    let rejected = server.request("task.queue", Some(json!({"id":"network"})));
+    assert_eq!(rejected["error"]["code"], json!(-32602), "{rejected}");
+    assert_eq!(
+        rejected["error"]["message"],
+        json!(
+            "FTP destination requires an existing safe directory inside the allowed save directories"
+        )
+    );
+    assert!(!rejected.to_string().contains("elsewhere"), "{rejected}");
+    let view = server.call("task.get", Some(json!({"id":"network"})));
+    assert_eq!(view["state"], json!("Created"));
+    assert!(!destination.exists());
+    server.stop();
+}
+
+#[test]
+fn bare_create_is_refused_when_the_default_dir_is_inside_data_dir() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[
+            // A misconfiguration: the managed default points inside the
+            // server data directory. Bare creates must be refused with the
+            // static data-directory error and never persisted (ADR 0009
+            // decisions 2/5), even though the directory is writable.
+            ("NEXUM_ALLOWED_SAVE_DIRS", None),
+            ("NEXUM_DOWNLOAD_DIR", Some(dir.path())),
+        ],
+    );
+    let response = server.request(
+        "task.create",
+        Some(json!({
+            "id": "inside-data",
+            "source": "http://127.0.0.1:1/inside.bin",
+            "destination": "inside.bin",
+        })),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        json!("task.create destination cannot be inside the server data directory")
+    );
+    assert!(!response.to_string().contains("inside.bin"), "{response}");
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
+fn concurrent_bare_creates_receive_distinct_names() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let downloads = dir.root.join("downloads");
+    let mut server = ServerProcess::start_with_env(
+        dir.path(),
+        &[],
+        &[
+            ("NEXUM_ALLOWED_SAVE_DIRS", Some(dir.root.as_path())),
+            ("NEXUM_DOWNLOAD_DIR", Some(downloads.as_path())),
+        ],
+    );
+    // Two connections create the same bare name at once; the create lock must
+    // serialize allocation against persistence so the second task receives
+    // collision-free ` (n)` naming instead of the same destination (ADR 0009).
+    let port = server.port;
+    let handles = ["race-a", "race-b"]
+        .into_iter()
+        .map(|id| {
+            thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "task.create",
+                    "params": {
+                        "id": id,
+                        "source": "http://127.0.0.1:1/race.bin",
+                        "destination": "race.bin",
+                    }
+                });
+                writeln!(stream, "{request}").unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    let responses = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<Value>>();
+    for response in &responses {
+        assert!(response.get("error").is_none(), "{response}");
+    }
+    let prefix = dir.root.canonicalize().unwrap().join("downloads");
+    let mut destinations = server
+        .call("task.list", None)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["destination"].as_str().unwrap().to_owned())
+        .collect::<Vec<String>>();
+    destinations.sort();
+    assert_eq!(
+        destinations,
+        vec![
+            prefix.join("race (1).bin").to_string_lossy().into_owned(),
+            prefix.join("race.bin").to_string_lossy().into_owned(),
+        ]
+    );
+    server.stop();
+}
+
+#[test]
+fn bare_create_refuses_a_file_name_over_255_bytes() {
+    let _guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut server = ServerProcess::start(dir.path());
+    let long_name = "a".repeat(256);
+    let response = server.request(
+        "task.create",
+        Some(json!({
+            "id": "long-name",
+            "source": "http://127.0.0.1:1/long.bin",
+            "destination": long_name,
+        })),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        json!("task.create destination file name must be within 255 bytes")
+    );
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+/// D#12: SIGTERM must not die by the signal default. The serving loops exit
+/// through the normal return path with a success status, and the database
+/// keeps the Downloading row — with its committed progress — that restart
+/// recovery consumes. What the persistence hook itself writes (the fresh
+/// in-memory sample of a downloading task, and the frozen sample of a paused
+/// one left alone) is pinned by the unit test
+/// `the_shutdown_hook_commits_fresh_samples_but_not_paused_ones`; a worker's
+/// own throttled commits already satisfy the assertions below on their own.
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_cleanly_and_persisted_state_stays_recoverable() {
+    let _test_guard = server_test_guard();
+    let dir = TestDir::new();
+    let id = "shutdown-progress";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = format!("http://{}", listener.local_addr().unwrap());
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // macOS can inherit O_NONBLOCK from the listening socket.
+        stream.set_nonblocking(false).unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        // The paced body keeps the engine actively reading until the signal
+        // arrives; a stalled stream would fail the task through the
+        // inactivity timeout before the test could terminate the server.
+        let total: usize = 64 * 1024 * 1024;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        let chunk = vec![0xABu8; 64 * 1024];
+        let mut sent = 0;
+        while sent < total {
+            if stop_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+                break;
+            }
+            if stream.write_all(&chunk).is_err() || stream.flush().is_err() {
+                break;
+            }
+            sent += chunk.len();
+        }
+    });
+    let mut server = ServerProcess::start(dir.path());
+    server.call(
+        "task.create",
+        Some(json!({
+            "id": id,
+            "source": source,
+            "destination": dir.output_path("shutdown.bin").to_string_lossy(),
+        })),
+    );
+    server.call("task.queue", Some(json!({"id": id})));
+
+    // The first progress sample persists immediately and later samples are
+    // throttled to 1MiB/250ms; wait until in-memory progress passes the first
+    // threshold, proving the worker is live and has committed at least once.
+    let mut observed = 0;
+    for _ in 0..200 {
+        let task = server.call("task.get", Some(json!({"id": id})));
+        assert_ne!(
+            task["state"].as_str(),
+            Some("Failed"),
+            "the task failed before the shutdown signal: {task}"
+        );
+        observed = task["downloaded_bytes"].as_u64().unwrap_or(0);
+        if observed >= 1024 * 1024 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        observed >= 1024 * 1024,
+        "in-memory progress never passed 1 MiB (observed {observed})"
+    );
+
+    let pid = server.child.id() as libc::pid_t;
+    // SAFETY: the pid belongs to a child process this test spawned and has not
+    // reaped yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server did not exit after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "the server exited abnormally: {status}");
+
+    let repository = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+    let stored = repository.get(&TaskId::from(id)).unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Downloading);
+    assert!(
+        stored.progress.downloaded_bytes >= 1024 * 1024,
+        "persisted progress is only {} bytes after a clean shutdown",
+        stored.progress.downloaded_bytes
+    );
+    drop(repository);
+
+    stop_tx.send(()).unwrap();
+    fixture.join().unwrap();
 }
 
 #[cfg(target_os = "macos")]

@@ -381,6 +381,12 @@ impl ManagedChild {
                 .args(extra_args)
                 .arg("--data-dir")
                 .arg(data)
+                // ADR 0009: the tests write destinations directly under the
+                // TestDir root, so that root is the single allowed save dir.
+                .env(
+                    "NEXUM_ALLOWED_SAVE_DIRS",
+                    data.parent().expect("data directory has a parent"),
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1411,4 +1417,166 @@ fn managed_ftp_preview_keeps_restarted_checkpoint_paused_until_resume() {
     });
     reopened.eof();
     assert!(reopened.exit(Duration::from_secs(3)).success());
+}
+
+/// D#14: a `.nexum.part` left behind without a task row is reported on the
+/// child's stderr after the Ready frame and — report-only — left on disk.
+#[test]
+fn orphan_partials_are_reported_and_kept_at_startup() {
+    let dir = TestDir::new();
+    // The harness allows TestDir.root as the single save directory, so the
+    // startup scan covers it; drop an ownerless partial plus its sidecar.
+    let orphan = dir.root.join(".abandoned.nexum.part");
+    fs::write(&orphan, b"orphaned partial bytes").unwrap();
+    fs::write(dir.root.join(".abandoned.nexum.part.json"), b"{}").unwrap();
+
+    let mut server = ManagedChild::spawn(&dir.data);
+    server.frame(&startup(TOKEN));
+    server.ready();
+
+    // The scan runs on its own thread after the serving point, so poll stderr
+    // with a deadline instead of assuming it finished with Ready.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let diagnostics = loop {
+        let snapshot = String::from_utf8_lossy(&server.stderr.snapshot()).into_owned();
+        if snapshot.contains("orphan partial scan") {
+            break snapshot;
+        }
+        if let Some(status) = server.child.try_wait().unwrap() {
+            panic!("managed server exited before the orphan scan reported: {status}, {snapshot}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the orphan scan did not report within its deadline, stderr: {snapshot}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        diagnostics.contains("orphan partial scan: 1 resumable partial file(s)"),
+        "unexpected diagnostics: {diagnostics}"
+    );
+    assert!(diagnostics.contains(".abandoned.nexum.part"));
+    assert!(diagnostics.contains("sidecar"));
+
+    // Report-only: both files remain with their original contents.
+    assert_eq!(fs::read(&orphan).unwrap(), b"orphaned partial bytes");
+    assert!(dir.root.join(".abandoned.nexum.part.json").exists());
+
+    server.frame(&json!({"type": "shutdown", "control_version": 1}));
+    assert!(server.exit(Duration::from_secs(2)).success());
+}
+
+/// D#14: a partial whose task row exists — a download paused when the server
+/// stopped — is matched by full path and stays silent, and its files survive
+/// the startup. With the orphan test above this pins both sides of the
+/// ownership match end-to-end; the scan prints only when it has a finding or
+/// a read error, so silence here is the expected output.
+#[test]
+fn an_owned_partial_at_startup_is_not_reported() {
+    use nexum_core::nexum_domain::{Destination, DownloadSource};
+    use nexum_core::nexum_storage::{SqliteRepository, StoredTask, TaskRepository};
+    use nexum_core::nexum_task::{DownloadTask, TaskState};
+
+    let dir = TestDir::new();
+    fs::create_dir_all(&dir.data).unwrap();
+    // The walk and the stored destination must agree on the canonical temp
+    // root (macOS resolves /var through a symlink), and the confinement
+    // resolver canonicalizes the allowed directory the same way, so seed and
+    // write under the canonical root.
+    let root = fs::canonicalize(&dir.root).unwrap();
+    let destination = root.join("owned.bin");
+    {
+        // Paused is inert at recovery: dispatch only picks queued tasks, so
+        // nothing touches the partial while the scan runs.
+        let mut repository = SqliteRepository::open(dir.data.join("nexum.sqlite")).unwrap();
+        let mut task = DownloadTask::new(
+            "owned",
+            DownloadSource::new("https://example.invalid/owned"),
+            Destination::new(destination.to_string_lossy().into_owned()),
+        );
+        task.state = TaskState::Paused;
+        repository.insert(StoredTask::from(task)).unwrap();
+    }
+    let partial = root.join(".owned.bin.nexum.part");
+    fs::write(&partial, b"paused partial bytes").unwrap();
+    fs::write(root.join(".owned.bin.nexum.part.json"), b"{}").unwrap();
+
+    let mut server = ManagedChild::spawn(&dir.data);
+    server.frame(&startup(TOKEN));
+    server.ready();
+    // Give the background scan room to run before checking stderr.
+    thread::sleep(Duration::from_millis(250));
+    let diagnostics = String::from_utf8_lossy(&server.stderr.snapshot()).into_owned();
+    assert!(
+        !diagnostics.contains("orphan partial scan"),
+        "an owned partial produced orphan diagnostics: {diagnostics}"
+    );
+    assert!(!diagnostics.contains("orphaned partial"));
+    // Report-only: the paused download's files are untouched.
+    assert_eq!(fs::read(&partial).unwrap(), b"paused partial bytes");
+    assert!(root.join(".owned.bin.nexum.part.json").exists());
+    server.frame(&json!({"type": "shutdown", "control_version": 1}));
+    assert!(server.exit(Duration::from_secs(2)).success());
+}
+
+/// D#13 evidence gate: the managed Ready probe has a fixed 6s startup budget
+/// (Desktop STARTUP_TIMEOUT). Recovery is row-driven and synchronous before
+/// Ready, so seed many terminal-state rows directly and measure Ready; an
+/// adaptive deadline is only warranted if this budget is actually exceeded.
+#[test]
+fn managed_ready_stays_within_budget_with_many_recovered_tasks() {
+    use nexum_core::nexum_domain::{Destination, DownloadSource};
+    use nexum_core::nexum_storage::{SqliteRepository, StoredTask, TaskRepository};
+    use nexum_core::nexum_task::{DownloadTask, TaskState};
+
+    let dir = TestDir::new();
+    fs::create_dir_all(&dir.data).unwrap();
+    {
+        // Terminal-state rows: recovery reads and restores each one but
+        // dispatches nothing, so the measurement isolates startup work.
+        let mut repository = SqliteRepository::open(dir.data.join("nexum.sqlite")).unwrap();
+        for index in 0..200 {
+            let state = if index % 2 == 0 {
+                TaskState::Completed
+            } else {
+                TaskState::Failed
+            };
+            let mut task = DownloadTask::new(
+                format!("seeded-{index}"),
+                DownloadSource::new("https://example.invalid/seeded"),
+                Destination::new(
+                    dir.root
+                        .join(format!("seeded-{index}.bin"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            task.state = state;
+            repository.insert(StoredTask::from(task)).unwrap();
+        }
+    }
+
+    // The Desktop budget (STARTUP_TIMEOUT) starts before process creation,
+    // so measure the same window: spawn through Ready frame.
+    let started = Instant::now();
+    let mut server = ManagedChild::spawn(&dir.data);
+    server.frame(&startup(TOKEN));
+    server.ready();
+    let elapsed = started.elapsed();
+    // Timing evidence for the D#13 adaptive-deadline evaluation
+    // (MOTRIX_REVIEW item 13).
+    eprintln!("managed Ready with 200 recovered task rows took {elapsed:?}");
+    // ready() panics at its own 6s deadline, so a 6s assert here could only
+    // fire in a sub-millisecond window; assert the headroom budget this test
+    // can actually fail on — the measured baseline is well under 1s, while
+    // the real Desktop budget stays 6s.
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "managed Ready with 200 recovered task rows regressed past its headroom budget: {elapsed:?}"
+    );
+    // The seeded rows survived recovery untouched.
+    let tasks = server.call("task.list", None);
+    assert_eq!(tasks.as_array().unwrap().len(), 200);
+    server.frame(&json!({"type": "shutdown", "control_version": 1}));
+    assert!(server.exit(Duration::from_secs(2)).success());
 }
