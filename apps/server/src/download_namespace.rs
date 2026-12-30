@@ -1012,6 +1012,7 @@ mod tests {
             reconcile_completion: reconcile_http_transfer,
             _data_dir_lock: lock_data_dir(&data).unwrap(),
             data_dir: data,
+            confinement: DownloadConfinement::for_test(Some(vec![root.0.clone()]), None),
             events: EventHub::default(),
             authentication: AuthenticationConfig {
                 required: false,

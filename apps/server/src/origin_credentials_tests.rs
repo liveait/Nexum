@@ -136,6 +136,11 @@ impl Fixture {
             completed_cleanup: opened.completed_cleanup,
             _data_dir_lock: lock_data_dir(&root).unwrap(),
             data_dir: root.clone(),
+            // Test destinations may live in a sibling of the fixture root.
+            confinement: crate::download_confinement::DownloadConfinement::for_test(
+                Some(vec![root.parent().unwrap().to_owned()]),
+                None,
+            ),
             active_http: HashMap::new(),
             stopped_http: HashMap::new(),
             reconcile_completion: reconcile_http_transfer,

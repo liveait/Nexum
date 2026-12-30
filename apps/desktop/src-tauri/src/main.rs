@@ -191,17 +191,57 @@ fn save_settings(
         .expect("download creation mutex poisoned");
     let previous_mode = state.settings().mode;
     let next_mode = settings.mode;
+    // ADR 0009 decision 6: clearing the custom directory ("use system
+    // Downloads") still configures the managed Server explicitly with the
+    // platform folder, matching the first-run spawn path instead of leaving
+    // the Server unconfigured. Both sides normalize so an unchanged setting
+    // does not restart the Server.
+    let platform_directory = || {
+        app.path()
+            .download_dir()
+            .ok()
+            .map(|directory| directory.to_string_lossy().into_owned())
+    };
+    let previous_directory = state
+        .settings()
+        .download_directory
+        .clone()
+        .or_else(platform_directory);
+    let next_directory = settings
+        .download_directory
+        .clone()
+        .or_else(platform_directory);
     persist_user_settings(
         &state.settings,
         settings,
         env!("CARGO_PKG_VERSION"),
         |next| write_settings(&app, next),
     )?;
+    // ADR 0009 decision 6: a changed download directory restarts the managed
+    // Server with the new injection. The update is queued before any mode
+    // switch so the supervisor applies it first (ordered command channel).
+    let directory_changed = previous_directory != next_directory;
+    let reconfigure = || -> Result<(), String> {
+        if directory_changed {
+            state
+                .managed
+                .update_download_directory(next_directory.as_deref().map(PathBuf::from))?;
+        }
+        Ok(())
+    };
     if previous_mode != next_mode {
         match next_mode {
-            ServerMode::Managed => state.managed.enable()?,
-            ServerMode::External => state.managed.disable()?,
+            ServerMode::Managed => {
+                reconfigure()?;
+                state.managed.enable()?
+            }
+            ServerMode::External => {
+                state.managed.disable()?;
+                reconfigure()?;
+            }
         }
+    } else {
+        reconfigure()?;
     }
     Ok(())
 }
@@ -650,10 +690,19 @@ fn main() {
             } else {
                 app.path().resource_dir()?.join("nexum-server")
             };
+            // ADR 0009 decision 6: the App resolves the download directory
+            // (settings, else the platform Downloads folder) and the Server
+            // enforces it through the injected confinement configuration.
+            let download_directory = settings
+                .download_directory
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| app.path().download_dir().ok());
             let managed = ManagedServer::new(
                 binary,
                 env!("NEXUM_SERVER_SHA256").to_owned(),
                 server_data_dir,
+                download_directory,
             );
             if settings.mode == ServerMode::Managed {
                 // Supervisor failures remain visible in Settings rather than

@@ -111,6 +111,7 @@ fn ftp_password_cli_crosses_verified_tls_with_isolated_provider() {
         start
             .args(["--exact", CHILD_NAME, "--nocapture"])
             .env(CHILD_ROOT, &root)
+            .env("NEXUM_ALLOWED_SAVE_DIRS", &root)
             .env_remove("NEXUM_FTP_TRANSPORT_TEST_PORT")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

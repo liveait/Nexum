@@ -181,6 +181,9 @@ fn native_bootstrap_parent_fixture() {
         binary: std::env::var_os(SERVER_BINARY).map(PathBuf::from).unwrap(),
         expected_digest: std::env::var(SERVER_DIGEST).unwrap(),
         data_dir: root.clone(),
+        // Unconfigured confinement only warns at Server startup; these launch
+        // tests exercise the process bootstrap, not directory policy.
+        download_directory: None,
     };
     let barrier = Arc::new(Barrier::new(2));
     let helper_barrier = Arc::clone(&barrier);
@@ -230,6 +233,7 @@ fn abnormal_parent_exit_closes_bootstrap_while_native_helper_stays_alive() {
             expected_digest: binary_digest(&binary).unwrap(),
             binary,
             data_dir: fixture.0.clone(),
+            download_directory: None,
         }
     } else {
         fixture.config()

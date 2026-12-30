@@ -26,6 +26,7 @@ The recorded decisions are:
 - [0006：由 macOS App 托管本地 Server / App-Managed Local Server for macOS](0006-managed-macos-server.md)
 - [0007：HTTP 文件发布与任务完成对账 / Reconcile HTTP File Publication and Task Completion](0007-http-completion-reconciliation.md)
 - [0008：长期传输契约 / Long-Running Transfer Contract](0008-long-running-transfer-contract.md)
+- [0009：下载目录收口与服务器受管默认目录 / Download Directory Confinement and Server-Managed Default Directory](0009-download-directory-confinement.md)
 
 ADR 0002 取代 ADR 0001 中“重试派发保持手动”的临时决策。后续决策使用递增的编号文件名；下列文件名仅示意编号方式，不代表现有记录：
 

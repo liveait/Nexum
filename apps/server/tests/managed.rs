@@ -381,6 +381,12 @@ impl ManagedChild {
                 .args(extra_args)
                 .arg("--data-dir")
                 .arg(data)
+                // ADR 0009: the tests write destinations directly under the
+                // TestDir root, so that root is the single allowed save dir.
+                .env(
+                    "NEXUM_ALLOWED_SAVE_DIRS",
+                    data.parent().expect("data directory has a parent"),
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

@@ -200,7 +200,7 @@ fn install_pending(
     origin: &OriginRecord,
     queue: bool,
 ) -> Result<(), RpcErrorObject> {
-    let (binding, data) = {
+    let (binding, data, confinement) = {
         let s = state.lock_state();
         if typed_origin(&s, id)?.as_ref() != Some(origin) || s.ftp.network.entries.contains_key(id)
         {
@@ -222,8 +222,19 @@ fn install_pending(
         (
             s.core.ftp_binding_for_origin(origin).map_err(|_| busy())?,
             s.data_dir.clone(),
+            s.confinement.clone(),
         )
     };
+    // ADR 0009 decision 7: FTP output paths share the HTTP confinement; a
+    // recovered install (install_recovered) stays exempt.
+    if let Err(rejection) =
+        crate::resolve_download_path(&binding.destination, &data, false, Some(&confinement))
+    {
+        eprintln!("FTP destination rejected: {rejection}");
+        return Err(RpcErrorObject::invalid_params(
+            "FTP destination requires an existing safe directory inside the allowed save directories",
+        ));
+    }
     let directory = ftp::open_download_parent(&binding, &data).map_err(|_| {
         RpcErrorObject::invalid_params(
             "FTP destination requires an existing safe directory outside server data",
@@ -321,6 +332,22 @@ fn claim(s: &mut ServerState, id: &TaskId, resume: bool) -> Result<Option<Launch
         && (!resume || *owner.joined.0.lock().unwrap() != Some(Settlement::Paused))
     {
         return Err(busy());
+    }
+    // ADR 0009 decisions 5/7: every fresh FTP claim — dispatch or user resume —
+    // re-checks confinement, mirroring HTTP; the passive recovery paths
+    // (install_recovered, publication) stay exempt.
+    if let Some(destination) = s
+        .core
+        .tasks
+        .get(id)
+        .map(|task| task.destination.as_str().to_owned())
+        && let Err(rejection) =
+            crate::resolve_download_path(&destination, &s.data_dir, false, Some(&s.confinement))
+    {
+        eprintln!("FTP destination rejected: {rejection}");
+        return Err(RpcErrorObject::invalid_params(
+            "FTP destination requires an existing safe directory inside the allowed save directories",
+        ));
     }
     let token = entry.reservation.clone();
     let expected = entry.expected.clone();

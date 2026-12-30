@@ -219,6 +219,11 @@ pub(super) fn run_with_origins(
     if should_stop(&controls, control_version)? {
         return Ok(());
     }
+    // Fail fast on an invalid allow list before touching the data directory
+    // (ADR 0009 decision 1); Desktop injects the resolved directories through
+    // NEXUM_ALLOWED_SAVE_DIRS / NEXUM_DOWNLOAD_DIR.
+    let confinement = crate::download_confinement::DownloadConfinement::resolve(&config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
     let opened = configured_core(&config)?;
@@ -236,6 +241,7 @@ pub(super) fn run_with_origins(
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
+        confinement,
         active_http: HashMap::new(),
         stopped_http: HashMap::new(),
         reconcile_completion,

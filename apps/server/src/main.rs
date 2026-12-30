@@ -1,5 +1,6 @@
 //! Nexum TCP server with configuration support.
 
+mod download_confinement;
 mod download_namespace;
 mod ftp_attempt;
 mod ftp_recovery;
@@ -14,6 +15,10 @@ mod torrent_inspection;
 #[path = "../tests/support/ftp_producer.rs"]
 mod ftp_producer;
 
+use download_confinement::{
+    BARE_FILE_NAME_MAX_BYTES, DestinationRejection, DownloadConfinement, allocate_unique_name,
+    parse_bare_file_name, reserved_paths,
+};
 use download_namespace::{
     DownloadNamespace, FtpProtectionSnapshot, HttpNamespaceLease, HttpNamespaceProbe,
     LegacyHttpMutation, NamespaceConflict,
@@ -153,6 +158,8 @@ struct ServerState {
     // Workers retain the lock along with the database until process termination.
     _data_dir_lock: File,
     data_dir: PathBuf,
+    /// Resolved once at startup (ADR 0009); shared by every dispatch path.
+    confinement: DownloadConfinement,
     active_http: HashMap<TaskId, HttpTransfer>,
     // A stopped worker retains its original cleanup binding until removal
     // commits. Its scheduler slot is settled independently on rejection.
@@ -489,6 +496,10 @@ pub struct ServerConfig {
     pub port: u16,
     pub max_connections: usize,
     pub data_dir: PathBuf,
+    /// Server-side allowed save directories (ADR 0009); `None` is unconfigured.
+    pub allowed_save_dirs: Option<Vec<PathBuf>>,
+    /// Managed default download directory; `None` falls back to the platform default.
+    pub download_dir: Option<PathBuf>,
     pub require_auth: bool,
     pub auth_scheme: Option<String>,
     pub auth_token: Option<String>,
@@ -507,6 +518,8 @@ impl std::fmt::Debug for ServerConfig {
             .field("port", &self.port)
             .field("max_connections", &self.max_connections)
             .field("data_dir", &self.data_dir)
+            .field("allowed_save_dirs", &self.allowed_save_dirs)
+            .field("download_dir", &self.download_dir)
             .field("require_auth", &self.require_auth)
             .field("auth_scheme", &self.auth_scheme)
             .field("rate_limit", &self.rate_limit)
@@ -529,6 +542,8 @@ impl Default for ServerConfig {
             port: 39100,
             max_connections: 100,
             data_dir: PathBuf::from("./data"),
+            allowed_save_dirs: None,
+            download_dir: None,
             require_auth: false,
             auth_scheme: None,
             auth_token: None,
@@ -612,6 +627,8 @@ impl ServerConfig {
         let mut rate_limit_rps = None;
         let mut rate_limit_burst = None;
         let mut bandwidth_policy = None;
+        let mut allowed_save_dirs = None;
+        let mut download_dir = None;
         let mut ftp_transfer_preview = false;
         let mut tracker_settings = [None; 3];
         let mut tls_cert_path = None;
@@ -644,6 +661,18 @@ impl ServerConfig {
                     }
                     "data_dir" => {
                         data_dir = Some(PathBuf::from(value.trim()));
+                    }
+                    // A present key wins over the environment; an empty value
+                    // is the explicit "closed" list (ADR 0009).
+                    "allowed_save_dirs" => {
+                        allowed_save_dirs =
+                            Some(download_confinement::split_path_list(value.trim()));
+                    }
+                    "download_dir" => {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            download_dir = Some(PathBuf::from(value));
+                        }
                     }
                     "require_auth" => {
                         require_auth = Some(value.trim().parse::<bool>().unwrap_or(false));
@@ -711,6 +740,8 @@ impl ServerConfig {
             port: port.unwrap_or(Self::default().port),
             max_connections: max_connections.unwrap_or(Self::default().max_connections),
             data_dir: data_dir.unwrap_or(Self::default().data_dir),
+            allowed_save_dirs,
+            download_dir,
             require_auth: require_auth.unwrap_or(Self::default().require_auth),
             auth_scheme,
             auth_token,
@@ -1008,21 +1039,24 @@ fn normalize_http_destination_without_creation(
     destination: &str,
     data_dir: &Path,
 ) -> io::Result<PathBuf> {
-    resolve_download_path(destination, data_dir, false)
+    // Receipt observation and cleanup never re-check confinement (ADR 0009
+    // decision 5): recovery and post-claim bookkeeping must keep working after
+    // the allow-list tightens across restarts.
+    resolve_download_path(destination, data_dir, false, None).map_err(io::Error::other)
 }
 fn resolve_download_path(
     destination: &str,
     data_dir: &Path,
     allow_missing: bool,
-) -> io::Result<PathBuf> {
+    confinement: Option<&DownloadConfinement>,
+) -> Result<PathBuf, DestinationRejection> {
     let destination = Path::new(destination);
     let Some(Component::Normal(name)) = destination.components().next_back() else {
-        return Err(io::Error::other("download destination must name a file"));
+        return Err(DestinationRejection::NotAFileName);
     };
-    let absolute = std::path::absolute(destination)?;
-    let mut parent = absolute
-        .parent()
-        .ok_or_else(|| io::Error::other("download destination has no parent"))?;
+    let absolute =
+        std::path::absolute(destination).map_err(DestinationRejection::ParentUnresolvable)?;
+    let mut parent = absolute.parent().ok_or(DestinationRejection::NoParent)?;
     let mut missing = Vec::new();
     let mut path = loop {
         match std::fs::canonicalize(parent) {
@@ -1031,15 +1065,17 @@ fn resolve_download_path(
                 // Reject a dangling symlink or an ambiguous traversal; creating
                 // directories must not reinterpret the path after admission.
                 if std::fs::symlink_metadata(parent).is_ok() {
-                    return Err(e);
+                    return Err(DestinationRejection::ParentUnresolvable(e));
                 }
                 let Some(Component::Normal(component)) = parent.components().next_back() else {
-                    return Err(e);
+                    return Err(DestinationRejection::ParentUnresolvable(e));
                 };
                 missing.push(component);
-                parent = parent.parent().ok_or(e)?;
+                parent = parent
+                    .parent()
+                    .ok_or(DestinationRejection::ParentUnresolvable(e))?;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(DestinationRejection::ParentUnresolvable(e)),
         }
     };
     for component in missing.into_iter().rev() {
@@ -1047,14 +1083,17 @@ fn resolve_download_path(
     }
     path.push(name);
     if path.starts_with(data_dir) {
-        return Err(io::Error::other(
-            "download destination cannot be inside the server data directory",
-        ));
+        return Err(DestinationRejection::InsideDataDir);
+    }
+    // Defense in depth (ADR 0009 decision 2): a fresh claim re-checks the
+    // allow-list even though task.create already validated the destination.
+    if let Some(confinement) = confinement
+        && !confinement.allows(&path)
+    {
+        return Err(DestinationRejection::OutsideAllowedDirs);
     }
     if path.to_str().is_none() {
-        return Err(io::Error::other(
-            "download destination path must be valid UTF-8",
-        ));
+        return Err(DestinationRejection::NonUtf8);
     }
     Ok(path)
 }
@@ -1172,7 +1211,7 @@ fn claim_http_selected(
     let mut skipped = HashSet::new();
     let mut blocked = None;
     loop {
-        let (id, task, protocol, data, pending, snapshot, mutation) = {
+        let (id, task, protocol, data, confinement, pending, snapshot, mutation) = {
             let mut locked = state.lock_state();
             let Some(id) = locked
                 .core
@@ -1226,6 +1265,7 @@ fn claim_http_selected(
                 task,
                 protocol,
                 locked.data_dir.clone(),
+                locked.confinement.clone(),
                 locked.pending_completions.contains(&id),
                 locked.namespace.protection_snapshot(),
                 mutation,
@@ -1269,8 +1309,15 @@ fn claim_http_selected(
                     "HTTP completion receipt lookup: {error}"
                 )));
             }
-            let path = resolve_download_path(task.destination.as_str(), &data, !recovery_only)
-                .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
+            // A fresh claim re-checks confinement; receipt-only recovery never
+            // re-validates (ADR 0009 decision 5).
+            let path = resolve_download_path(
+                task.destination.as_str(),
+                &data,
+                !recovery_only,
+                (!recovery_only).then_some(&confinement),
+            )
+            .map_err(|e| NamespaceConflict::Unavailable(e.to_string()))?;
             if !recovery_only && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
                 return Err(NamespaceConflict::Unavailable(
                     "download destination cannot be a symbolic link".into(),
@@ -1799,7 +1846,9 @@ fn remove_legacy_http_with_cleanup(
         let paths = if let Some(active) = &active {
             Some((active.destination_path.clone(), active.partial_path.clone()))
         } else {
-            match resolve_download_path(task.destination.as_str(), &data, true) {
+            // Stopping must keep working after the allow-list tightens: no
+            // confinement re-check here (ADR 0009 decision 5).
+            match resolve_download_path(task.destination.as_str(), &data, true, None) {
                 Ok(path) => {
                     let partial = resumable_partial_path(&path);
                     Some((path, partial))
@@ -1934,6 +1983,115 @@ fn settle_stopped_http(
     Ok(true)
 }
 
+/// Maps a destination rejection onto a static `invalid_params` error. The
+/// rejection detail (which may name paths) only goes to the diagnostic log;
+/// the RPC response never reflects the submitted value.
+fn create_destination_rejection(rejection: DestinationRejection) -> RpcErrorObject {
+    eprintln!("task.create destination rejected: {rejection}");
+    let message = match rejection {
+        DestinationRejection::ParentUnresolvable(_) => {
+            "task.create destination parent could not be resolved"
+        }
+        DestinationRejection::NotAFileName | DestinationRejection::NoParent => {
+            "task.create destination must name a file"
+        }
+        DestinationRejection::InsideDataDir => {
+            "task.create destination cannot be inside the server data directory"
+        }
+        DestinationRejection::OutsideAllowedDirs => {
+            "task.create destination is outside the allowed save directories"
+        }
+        DestinationRejection::NonUtf8 => "task.create destination path must be valid UTF-8",
+    };
+    RpcErrorObject::invalid_params(message)
+}
+
+/// Applies ADR 0009 to a legacy `task.create` before any persistence: a bare
+/// file name resolves inside the managed default download directory with
+/// collision-free ` (n)` naming, and a path destination must pass the same
+/// checks a fresh claim enforces. The rewritten request carries the resolved
+/// absolute path in `TaskView.destination`; path destinations are stored as
+/// submitted. Rejections are static errors; the submitted value is never
+/// reflected in an RPC response.
+fn confine_legacy_create(
+    state: &Arc<Mutex<ServerState>>,
+    request: &RpcRequest,
+) -> Result<RpcRequest, RpcErrorObject> {
+    let params = request.params.clone().unwrap_or(serde_json::Value::Null);
+    let destination = params
+        .get("destination")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RpcErrorObject::invalid_params("missing destination"))?;
+    let (confinement, data_dir, destinations) = {
+        let locked = state.lock_state();
+        (
+            locked.confinement.clone(),
+            locked.data_dir.clone(),
+            locked
+                .core
+                .tasks
+                .list()
+                .map(|task| task.destination.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let reserved = reserved_paths(&destinations);
+    let resolved = if let Some(file_name) = parse_bare_file_name(destination) {
+        if file_name.len() > BARE_FILE_NAME_MAX_BYTES {
+            return Err(RpcErrorObject::invalid_params(
+                "task.create destination file name must be within 255 bytes",
+            ));
+        }
+        let default_dir = confinement.default_dir().ok_or_else(|| {
+            RpcErrorObject::invalid_params(
+                "managed default download directory is unavailable; configure download_dir or NEXUM_DOWNLOAD_DIR",
+            )
+        })?;
+        // ADR 0009 decisions 2/5: the data-directory exclusion applies to bare
+        // names too; a managed default inside the data directory is a
+        // misconfiguration and its destinations are never persisted.
+        if default_dir.starts_with(&data_dir) {
+            return Err(create_destination_rejection(
+                DestinationRejection::InsideDataDir,
+            ));
+        }
+        if !confinement.allows(default_dir) {
+            return Err(RpcErrorObject::invalid_params(
+                "managed default download directory is outside the allowed save directories; include it in allowed_save_dirs or NEXUM_ALLOWED_SAVE_DIRS",
+            ));
+        }
+        let candidate =
+            allocate_unique_name(default_dir, file_name, &reserved).ok_or_else(|| {
+                RpcErrorObject::invalid_params(
+                    "could not allocate a free file name in the managed default download directory",
+                )
+            })?;
+        if candidate.to_str().is_none() {
+            return Err(RpcErrorObject::invalid_params(
+                "task.create destination path must be valid UTF-8",
+            ));
+        }
+        candidate
+    } else {
+        resolve_download_path(destination, &data_dir, true, Some(&confinement))
+            .map_err(create_destination_rejection)?;
+        // Absolute destinations are stored exactly as submitted.
+        return Ok(request.clone());
+    };
+    let mut rewritten = request.clone();
+    let mut rewritten_params = rewritten.params.take().unwrap_or(serde_json::Value::Null);
+    rewritten_params["destination"] =
+        serde_json::Value::String(resolved.to_string_lossy().into_owned());
+    rewritten.params = Some(rewritten_params);
+    Ok(rewritten)
+}
+
+/// Serializes `task.create` end to end (ADR 0009): bare-name allocation
+/// reserves against the persisted task list, so concurrent creates arriving
+/// on different connections must not interleave allocation and persistence
+/// or they would reserve the same name.
+static TASK_CREATE_LOCK: Mutex<()> = Mutex::new(());
+
 // Orphan receipt cleanup, including the gap after deleting the old database
 // row, belongs to exactly one create/remove operation for this ID.
 fn create_legacy_task(
@@ -1941,6 +2099,21 @@ fn create_legacy_task(
     request: &RpcRequest,
     id: TaskId,
 ) -> Option<RpcResponse> {
+    // ADR 0009 collision-free naming: hold the lock across validation,
+    // allocation, and persistence; a panic elsewhere must not wedge creation.
+    let _create_guard = TASK_CREATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // ADR 0009: confinement applies before receipt probing or persistence, so
+    // an over-broad destination is refused and never stored.
+    let confined;
+    let request = match confine_legacy_create(state, request) {
+        Ok(resolved) => {
+            confined = resolved;
+            &confined
+        }
+        Err(error) => return reply_error(request, error),
+    };
     let (mutation, data, snapshot) = {
         let mut locked = state.lock_state();
         let mutation = match begin_legacy_http_mutation(&mut locked, &id) {
@@ -3012,6 +3185,10 @@ fn parse_cli_args(args: &[String]) -> Result<(ServerConfig, PathBuf, bool, bool)
         if cli_rate_limit_rps.is_none() && cli_rate_limit_burst.is_none() {
             config.rate_limit = file_config.rate_limit;
         }
+        // Confinement has no CLI flag; the file entry always wins over the
+        // environment (ADR 0009).
+        config.allowed_save_dirs = file_config.allowed_save_dirs;
+        config.download_dir = file_config.download_dir;
     }
     if cli_rate_limit_rps.is_some() || cli_rate_limit_burst.is_some() {
         config.rate_limit = configured_rate_limit(cli_rate_limit_rps, cli_rate_limit_burst)?;
@@ -3344,6 +3521,10 @@ fn run_standalone_with_origins(
             "magnet_udp_tracker_preview requires Server authentication and TLS",
         ));
     }
+    // Fail fast on an invalid allow list before touching the data directory
+    // (ADR 0009 decision 1); the startup diagnostics may name paths.
+    let confinement = DownloadConfinement::resolve(&config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
     let data_dir_lock = lock_data_dir(&config.data_dir)?;
     let opened = configured_core(&config)?;
@@ -3363,6 +3544,7 @@ fn run_standalone_with_origins(
         completed_cleanup: opened.completed_cleanup,
         _data_dir_lock: data_dir_lock,
         data_dir: std::fs::canonicalize(&config.data_dir)?,
+        confinement,
         active_http: HashMap::new(),
         stopped_http: HashMap::new(),
         reconcile_completion: reconcile_http_transfer,
