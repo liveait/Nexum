@@ -2428,6 +2428,7 @@ dependencies = [
  "base64 0.22.1",
  "core-foundation",
  "getrandom 0.3.4",
+ "libc",
  "nexum-core",
  "nexum-protocol",
  "rcgen",

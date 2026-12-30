@@ -873,6 +873,10 @@ mod tests {
         fn remove(&mut self, id: &TaskId) -> Result<Option<StoredTask>, StorageError> {
             self.inner.remove(id)
         }
+
+        fn flush(&mut self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
     }
 
     #[test]
@@ -990,6 +994,10 @@ mod tests {
             } else {
                 self.inner.remove(id)
             }
+        }
+
+        fn flush(&mut self) -> Result<(), StorageError> {
+            self.inner.flush()
         }
     }
 

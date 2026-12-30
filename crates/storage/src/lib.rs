@@ -71,6 +71,10 @@ pub trait TaskRepository {
     fn list(&self) -> Result<Vec<StoredTask>, StorageError>;
     fn update(&mut self, task: StoredTask) -> Result<(), StorageError>;
     fn remove(&mut self, id: &TaskId) -> Result<Option<StoredTask>, StorageError>;
+    /// Makes committed state durable before a shutdown relies on recovery.
+    /// Implementations that commit with synchronized writes treat this as a
+    /// checkpoint barrier; the in-memory repository has nothing to flush.
+    fn flush(&mut self) -> Result<(), StorageError>;
 }
 
 #[derive(Default, Debug)]
@@ -111,6 +115,10 @@ impl TaskRepository for InMemoryRepository {
 
     fn remove(&mut self, id: &TaskId) -> Result<Option<StoredTask>, StorageError> {
         Ok(self.tasks.remove(id))
+    }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        Ok(())
     }
 }
 
@@ -181,6 +189,13 @@ impl SqliteRepository {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, StorageError> {
         let connection =
             rusqlite::Connection::open(path).map_err(|e| StorageError::Other(e.to_string()))?;
+        // Bound lock waits on this connection handle (D#12): task writes and
+        // origin operations retry inside SQLite for up to 250 ms — the same
+        // budget the origin migration has always used — instead of failing at
+        // once while another handle holds the write lock.
+        connection
+            .busy_timeout(std::time::Duration::from_millis(250))
+            .map_err(|e| StorageError::Other(e.to_string()))?;
         let mut repository = Self { connection };
         repository.initialize()?;
         Ok(repository)
@@ -443,12 +458,35 @@ impl TaskRepository for SqliteRepository {
     fn remove(&mut self, id: &TaskId) -> Result<Option<StoredTask>, StorageError> {
         self.remove_with_origin(id, None)
     }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        // Commits use the rollback journal with synchronous FULL, so every
+        // committed write is already on disk; the checkpoint keeps this a real
+        // durability barrier if the database ever moves to WAL, where commits
+        // land in the -wal file until checkpointed. Mapped like the other
+        // task operations: the origin error mapper would mislabel this as an
+        // origin-database failure.
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod sqlite_tests {
     use super::*;
     use nexum_domain::{Destination, DownloadSource};
+
+    // Removes the temp database even when an assertion panics, so a failing
+    // run does not leave files in the system temp directory.
+    struct TempDatabase(std::path::PathBuf);
+
+    impl Drop for TempDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     fn task(id: &str) -> StoredTask {
         DownloadTask::new(
@@ -481,6 +519,71 @@ mod sqlite_tests {
             Some(task.clone())
         );
         assert_eq!(repo.remove(&TaskId::from("task-1")).unwrap(), Some(task));
+    }
+
+    /// Reopen-consistency smoke test: with the rollback journal and
+    /// synchronous FULL, committed writes are durable without flush, so this
+    /// cannot fail on the journal settings alone. It pins the flush call path
+    /// and the checkpoint barrier that becomes load-bearing if the database
+    /// ever moves to WAL.
+    #[test]
+    fn flush_makes_updates_durable_for_a_reopened_database() {
+        let path = std::env::temp_dir().join(format!(
+            "nexum-storage-flush-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _database = TempDatabase(path.clone());
+        {
+            let mut repository = SqliteRepository::open(&path).unwrap();
+            let mut task = task("task-1");
+            repository.insert(task.clone()).unwrap();
+            task.progress = Progress::new(2048, Some(4096));
+            repository.update(task).unwrap();
+            repository.flush().unwrap();
+        }
+        let repository = SqliteRepository::open(&path).unwrap();
+        let stored = repository.get(&TaskId::from("task-1")).unwrap().unwrap();
+        assert_eq!(stored.progress.downloaded_bytes, 2048);
+        assert_eq!(stored.progress.total_bytes, Some(4096));
+    }
+
+    #[test]
+    fn task_writes_wait_out_the_busy_timeout_instead_of_failing() {
+        let path = std::env::temp_dir().join(format!(
+            "nexum-storage-busy-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _database = TempDatabase(path.clone());
+        let mut repository = SqliteRepository::open(&path).unwrap();
+        repository.insert(task("task-1")).unwrap();
+        // A second handle holds the write lock, as an external writer would.
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let mut blocked = task("task-1");
+        blocked.progress = Progress::new(4096, Some(8192));
+        let started = std::time::Instant::now();
+        let error = repository.update(blocked).unwrap_err();
+        let elapsed = started.elapsed();
+        // The 250 ms busy timeout must expire before the write is rejected;
+        // without it SQLite fails at once and the assertion below catches it.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "update failed without waiting out the busy timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "update waited far too long: {elapsed:?}"
+        );
+        assert!(error.to_string().contains("locked"), "{error}");
+        holder.execute_batch("ROLLBACK;").unwrap();
     }
 
     #[test]

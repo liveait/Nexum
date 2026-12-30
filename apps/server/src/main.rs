@@ -9,6 +9,7 @@ mod origin_credentials;
 #[cfg(test)]
 mod recovery_readiness_tests;
 mod request_framing;
+mod shutdown;
 mod torrent_inspection;
 
 #[cfg(all(test, target_os = "macos"))]
@@ -37,8 +38,8 @@ use nexum_core::{
     },
     nexum_resolver::ResolveKind,
     nexum_scheduler::{BandwidthPolicyKind, SchedulerConfig},
-    nexum_storage::SqliteRepository,
     nexum_storage::StoredTask,
+    nexum_storage::{SqliteRepository, TaskRepository},
     nexum_task::TaskState,
 };
 use nexum_protocol::{
@@ -2460,12 +2461,18 @@ fn dispatch_inspection_request(
 
 const EVENT_PUMP_INTERVAL: Duration = Duration::from_millis(50);
 const EVENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+// Short enough that the poll adds no perceptible latency to the serialized
+// RPC connections the CLI, the extension and the tests open one per request.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn spawn_event_pump(state: Arc<Mutex<ServerState>>) {
     let result = std::thread::Builder::new()
         .name("nexum-events".to_owned())
         .spawn(move || {
             loop {
+                if shutdown::received() {
+                    break;
+                }
                 std::thread::sleep(EVENT_PUMP_INTERVAL);
                 let mut locked = state.lock_state();
                 collect_core_events(&mut locked);
@@ -2474,6 +2481,42 @@ fn spawn_event_pump(state: Arc<Mutex<ServerState>>) {
     if let Err(error) = result {
         eprintln!("could not start event pump: {error}");
     }
+}
+
+/// Persists the latest sampled progress of every actively downloading HTTP
+/// worker and makes committed state durable. This is the shutdown hook body
+/// (D#12): HTTP workers sample progress into memory between commits, so their
+/// in-memory value can be newer than the database; FTP workers commit at
+/// their own throttle points and leave no fresher sample here. Mirrors the
+/// managed stop policy — nothing is cancelled or joined; the workers stop with
+/// the process and their persisted partials are recovered on restart.
+fn persist_pending_progress(state: &Arc<Mutex<ServerState>>) {
+    let mut locked = state.lock_state();
+    // Snapshot first: the repository writes below need &mut core while the
+    // map iteration holds an immutable borrow of the state.
+    let pending: Vec<(TaskId, nexum_core::nexum_domain::Progress)> = locked
+        .active_http
+        .iter()
+        // Only a downloading worker's sample is newer than its last commit:
+        // pausing commits the fresher session progress and then freezes the
+        // in-memory value (same policy as the worker poll loop), so writing a
+        // paused task's sample would move the database backwards.
+        .filter(|(id, _)| {
+            locked.core.tasks.get(id).map(|task| task.state) == Some(TaskState::Downloading)
+        })
+        .map(|(id, transfer)| {
+            let progress = transfer
+                .fallback_progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (id.clone(), progress)
+        })
+        .collect();
+    for (id, progress) in pending {
+        let _ = locked.core.update_progress(&id, progress);
+    }
+    let _ = locked.core.repository.flush();
 }
 
 fn write_json_line(stream: &mut SharedStream, encoded: &str) -> io::Result<()> {
@@ -3483,6 +3526,10 @@ fn managed_mode_requested(args: &[String]) -> bool {
 }
 
 fn main() -> io::Result<()> {
+    // Block termination signals on the main thread before anything else: every
+    // thread spawned afterwards inherits the mask, and the watcher consumes
+    // SIGTERM/SIGINT by running the registered shutdown hook (D#12).
+    shutdown::block_and_spawn_watcher();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if managed_mode_requested(&args) {
         return managed::run(&args);
@@ -3558,6 +3605,8 @@ fn run_standalone_with_origins(
     }));
     #[cfg(all(test, target_os = "macos"))]
     ftp_recovery::tests::configure_bootstrap(&state);
+    let hook_state = Arc::clone(&state);
+    shutdown::register_shutdown_hook(move || persist_pending_progress(&hook_state));
     let address = format!("127.0.0.1:{}", config.port);
     let listener = TcpListener::bind(&address)?;
     let connection_limiter = ConnectionLimiter::new(config.max_connections);
@@ -3572,9 +3621,23 @@ fn run_standalone_with_origins(
     origin_credentials::spawn_recovery(&state);
     kick_transfer_dispatch(&state);
 
-    for connection in listener.incoming() {
-        match connection {
-            Ok(stream) => {
+    // Non-blocking accept so the shutdown flag is polled regularly instead of
+    // waiting for the next connection (mirrors the managed loop). Accepted
+    // streams return to blocking mode; macOS inherits the listener's mode.
+    listener.set_nonblocking(true)?;
+    loop {
+        if shutdown::received() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // A failure here would tear down the whole server for one
+                // connection; match the pre-wave posture of dropping it.
+                if let Err(error) = stream.set_nonblocking(false) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    eprintln!("could not prepare incoming connection: {error}");
+                    continue;
+                }
                 let Some(permit) = connection_limiter.try_acquire() else {
                     let _ = stream.shutdown(Shutdown::Both);
                     eprintln!("connection limit reached; closing incoming connection");
@@ -3602,6 +3665,10 @@ fn run_standalone_with_origins(
                     }
                 });
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => eprintln!("accept error: {error}"),
         }
     }
@@ -4180,5 +4247,105 @@ mod tests {
         )]);
         assert_eq!(hub.subscriber_count(), 1);
         assert_eq!(second.recv().unwrap().params.sequence, 2);
+    }
+
+    #[test]
+    fn the_shutdown_hook_commits_fresh_samples_but_not_paused_ones() {
+        // The hook body (D#12): an actively downloading worker's in-memory
+        // sample can be newer than the database, while a paused task's sample
+        // is frozen older than the progress its pause committed. The hook must
+        // commit the former and leave the latter untouched. The integration
+        // test only proves the process exits cleanly; this pins what the hook
+        // actually writes.
+        use nexum_core::nexum_domain::{Destination, DownloadSource, Progress};
+        use nexum_core::nexum_task::DownloadTask;
+        use recovery_readiness_tests::{RecoveryFixture, state_for};
+
+        const MIB: u64 = 1024 * 1024;
+        let fixture = RecoveryFixture::new();
+        let opened = open_core(&fixture.data, BandwidthPolicyKind::Unlimited).unwrap();
+        let mut state = state_for(&fixture, opened);
+
+        // Seed both tasks after recovery so the database rows and the
+        // in-memory states are exactly what this test sets: committed 1 MiB /
+        // Downloading and 3 MiB / Paused.
+        let mut active = DownloadTask::new(
+            "hook-active",
+            DownloadSource::new(&fixture.source),
+            Destination::new(fixture.destination.to_string_lossy()),
+        );
+        active.state = TaskState::Downloading;
+        active.progress = Progress::new(MIB, Some(64 * MIB));
+        state
+            .core
+            .repository
+            .insert(StoredTask::from(active.clone()))
+            .unwrap();
+        state.core.tasks.restore(active).unwrap();
+
+        let mut paused = DownloadTask::new(
+            "hook-paused",
+            DownloadSource::new(&fixture.source),
+            Destination::new(fixture.destination.to_string_lossy()),
+        );
+        paused.state = TaskState::Paused;
+        paused.progress = Progress::new(3 * MIB, Some(64 * MIB));
+        state
+            .core
+            .repository
+            .insert(StoredTask::from(paused.clone()))
+            .unwrap();
+        state.core.tasks.restore(paused).unwrap();
+
+        // In-memory samples: the downloading worker sampled ahead of its last
+        // commit (5 MiB > 1 MiB); the paused worker's sample is stale
+        // (2 MiB < the 3 MiB its pause committed).
+        let seed_transfer = |id: &str, fallback: Progress| HttpTransfer {
+            id: TaskId::from(id),
+            source: fixture.source.clone(),
+            destination: fixture.destination.to_string_lossy().into_owned(),
+            destination_path: fixture.destination.clone(),
+            partial_path: resumable_partial_path(&fixture.destination),
+            completion_context: CompletionContext::new("hook", &fixture.data),
+            control: HttpTransferControl::new(),
+            completion: Arc::new(HttpWorkerCompletion::default()),
+            fallback_progress: Arc::new(Mutex::new(fallback)),
+            pause_resume: Arc::new(Mutex::new(0)),
+            remove_requested: Arc::new(AtomicBool::new(false)),
+            recovery_only: false,
+            session_factory: None,
+        };
+        state.active_http.insert(
+            TaskId::from("hook-active"),
+            seed_transfer("hook-active", Progress::new(5 * MIB, Some(64 * MIB))),
+        );
+        state.active_http.insert(
+            TaskId::from("hook-paused"),
+            seed_transfer("hook-paused", Progress::new(2 * MIB, Some(64 * MIB))),
+        );
+
+        persist_pending_progress(&Arc::new(Mutex::new(state)));
+
+        // Read back through a second connection: the values must have reached
+        // the database, not just the in-memory task service.
+        let repository = SqliteRepository::open(fixture.data.join(DATABASE_FILE)).unwrap();
+        let active_stored = repository
+            .get(&TaskId::from("hook-active"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            active_stored.progress.downloaded_bytes,
+            5 * MIB,
+            "the downloading task's newer sample must reach the database"
+        );
+        let paused_stored = repository
+            .get(&TaskId::from("hook-paused"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            paused_stored.progress.downloaded_bytes,
+            3 * MIB,
+            "a paused task's frozen sample must not move the database backwards"
+        );
     }
 }

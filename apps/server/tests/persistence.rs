@@ -5597,6 +5597,119 @@ fn bare_create_refuses_a_file_name_over_255_bytes() {
     server.stop();
 }
 
+/// D#12: SIGTERM must not die by the signal default. The serving loops exit
+/// through the normal return path with a success status, and the database
+/// keeps the Downloading row — with its committed progress — that restart
+/// recovery consumes. What the persistence hook itself writes (the fresh
+/// in-memory sample of a downloading task, and the frozen sample of a paused
+/// one left alone) is pinned by the unit test
+/// `the_shutdown_hook_commits_fresh_samples_but_not_paused_ones`; a worker's
+/// own throttled commits already satisfy the assertions below on their own.
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_cleanly_and_persisted_state_stays_recoverable() {
+    let _test_guard = server_test_guard();
+    let dir = TestDir::new();
+    let id = "shutdown-progress";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = format!("http://{}", listener.local_addr().unwrap());
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // macOS can inherit O_NONBLOCK from the listening socket.
+        stream.set_nonblocking(false).unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        // The paced body keeps the engine actively reading until the signal
+        // arrives; a stalled stream would fail the task through the
+        // inactivity timeout before the test could terminate the server.
+        let total: usize = 64 * 1024 * 1024;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        let chunk = vec![0xABu8; 64 * 1024];
+        let mut sent = 0;
+        while sent < total {
+            if stop_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+                break;
+            }
+            if stream.write_all(&chunk).is_err() || stream.flush().is_err() {
+                break;
+            }
+            sent += chunk.len();
+        }
+    });
+    let mut server = ServerProcess::start(dir.path());
+    server.call(
+        "task.create",
+        Some(json!({
+            "id": id,
+            "source": source,
+            "destination": dir.output_path("shutdown.bin").to_string_lossy(),
+        })),
+    );
+    server.call("task.queue", Some(json!({"id": id})));
+
+    // The first progress sample persists immediately and later samples are
+    // throttled to 1MiB/250ms; wait until in-memory progress passes the first
+    // threshold, proving the worker is live and has committed at least once.
+    let mut observed = 0;
+    for _ in 0..200 {
+        let task = server.call("task.get", Some(json!({"id": id})));
+        assert_ne!(
+            task["state"].as_str(),
+            Some("Failed"),
+            "the task failed before the shutdown signal: {task}"
+        );
+        observed = task["downloaded_bytes"].as_u64().unwrap_or(0);
+        if observed >= 1024 * 1024 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        observed >= 1024 * 1024,
+        "in-memory progress never passed 1 MiB (observed {observed})"
+    );
+
+    let pid = server.child.id() as libc::pid_t;
+    // SAFETY: the pid belongs to a child process this test spawned and has not
+    // reaped yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server did not exit after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "the server exited abnormally: {status}");
+
+    let repository = SqliteRepository::open(dir.path().join("nexum.sqlite")).unwrap();
+    let stored = repository.get(&TaskId::from(id)).unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Downloading);
+    assert!(
+        stored.progress.downloaded_bytes >= 1024 * 1024,
+        "persisted progress is only {} bytes after a clean shutdown",
+        stored.progress.downloaded_bytes
+    );
+    drop(repository);
+
+    stop_tx.send(()).unwrap();
+    fixture.join().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[path = "support/ftp_attempt_controls.rs"]
 mod ftp_attempt_controls;
