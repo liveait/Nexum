@@ -145,6 +145,8 @@ fn parse_extended_filename(value: &str) -> Option<String> {
 
 fn safe_file_name(name: &str) -> Option<String> {
     if name.trim().is_empty()
+        || name.trim() != name
+        || nexum_protocol::has_bidi_override(name)
         || matches!(name, "." | "..")
         || name
             .chars()
@@ -153,4 +155,38 @@ fn safe_file_name(name: &str) -> Option<String> {
         return None;
     }
     Some(name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_file_name;
+
+    #[test]
+    fn safe_file_name_rejects_padded_and_unsafe_names() {
+        assert_eq!(
+            safe_file_name("file.bin"),
+            Some("file.bin".to_owned()),
+            "plain names stay valid"
+        );
+        assert_eq!(
+            safe_file_name("file.bin "),
+            None,
+            "trailing padding is rejected"
+        );
+        assert_eq!(
+            safe_file_name(" file.bin"),
+            None,
+            "leading padding is rejected"
+        );
+        assert_eq!(safe_file_name(""), None);
+        assert_eq!(safe_file_name("   "), None);
+        assert_eq!(safe_file_name(".."), None);
+        assert_eq!(safe_file_name("a/b"), None);
+        assert_eq!(safe_file_name("a\u{7}b"), None);
+        assert_eq!(
+            safe_file_name("re\u{202B}port.pdf"),
+            None,
+            "bidi overrides are rejected"
+        );
+    }
 }

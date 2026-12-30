@@ -277,6 +277,28 @@ fn legacy_http_source(source: &str) -> bool {
     )
 }
 
+/// Size caps for legacy creation inputs, aligned with the typed transfer v1 parser.
+const LEGACY_TASK_ID_MAX_BYTES: usize = 256;
+const LEGACY_DESTINATION_MAX_BYTES: usize = 32 * 1024;
+
+/// Same semantics as the transfer parser's safety check: non-empty and free
+/// of control characters. Whitespace inside sources stays untouched because
+/// resolver trimming behavior is deliberately preserved.
+fn legacy_text_is_safe(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
+}
+
+/// Rejects the bidirectional formatting family that can reorder or isolate
+/// text inside a filename: LRE/RLE/PDF/LRO/RLO (U+202A-U+202E) and the
+/// isolate controls FSI/LRI/RLI/PDI (U+2066-U+2069). Any of them can make
+/// the rendered name differ from the stored name, so a narrow U+202E-only
+/// blocklist would be bypassable.
+pub fn has_bidi_override(value: &str) -> bool {
+    value
+        .chars()
+        .any(|character| matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
 fn legacy_create_parameters(params: &Value) -> Result<(&str, &str, &str), RpcErrorObject> {
     let id = params
         .get("id")
@@ -290,6 +312,33 @@ fn legacy_create_parameters(params: &Value) -> Result<(&str, &str, &str), RpcErr
         .get("destination")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcErrorObject::invalid_params("missing destination"))?;
+    if id.len() > LEGACY_TASK_ID_MAX_BYTES || !legacy_text_is_safe(id) || has_bidi_override(id) {
+        return Err(RpcErrorObject::invalid_params(
+            "task.create id must be within 256 bytes and free of control characters or bidi overrides",
+        ));
+    }
+    if !legacy_text_is_safe(source) {
+        return Err(RpcErrorObject::invalid_params(
+            "task.create source must be non-empty and free of control characters",
+        ));
+    }
+    if destination.len() > LEGACY_DESTINATION_MAX_BYTES
+        || !legacy_text_is_safe(destination)
+        || has_bidi_override(destination)
+    {
+        return Err(RpcErrorObject::invalid_params(
+            "task.create destination must be non-empty, within 32768 bytes, and free of control characters or bidi overrides",
+        ));
+    }
+    let file_name = destination
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(destination);
+    if file_name.trim() != file_name {
+        return Err(RpcErrorObject::invalid_params(
+            "task.create destination file name must not carry leading or trailing whitespace",
+        ));
+    }
     if !legacy_http_source(source) {
         return Err(RpcErrorObject::invalid_params(
             "task.create supports HTTP/HTTPS only. Other sources require a supported typed transfer entry.",

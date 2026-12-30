@@ -56,7 +56,7 @@ test("suggests a decoded URL path basename without treating a query as a filenam
 });
 
 test("rejects paths and control characters in editable filenames", () => {
-  for (const name of ["", "  ", ".", "..", "../secret", "dir/file", "dir\\file", "bad\nname", "bad\u0000name"]) {
+  for (const name of ["", "  ", ".", "..", "../secret", "dir/file", "dir\\file", "bad\nname", "bad\u0000name", "padded name ", " padded", "re\u202bport.zip"]) {
     assert.equal(isValidFileName(name), false, name);
   }
   assert.equal(isValidFileName("My report 2026.zip"), true);

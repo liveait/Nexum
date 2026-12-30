@@ -180,6 +180,46 @@ fn legacy_create_redirects_ftp_input_to_the_typed_command_before_connecting() {
 }
 
 #[test]
+fn legacy_create_rejects_control_characters_and_padded_names_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    // Closed port: validation must fail before any connection attempt.
+    drop(listener);
+    for (source, destination, guidance, sentinel) in [
+        (
+            "http://example.invalid/\u{1}SOURCE_SENTINEL",
+            "download.bin",
+            "control characters",
+            "SOURCE_SENTINEL",
+        ),
+        (
+            "http://example.invalid/file",
+            "download TRAILING_SENTINEL ",
+            "whitespace",
+            "TRAILING_SENTINEL",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nexum-cli"))
+            .args([
+                "--server",
+                &address,
+                "task",
+                "create",
+                "example",
+                source,
+                destination,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(guidance), "{stderr}");
+        assert!(!stderr.contains(sentinel));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn actual_cli_explains_unsupported_ftps_and_legacy_absolute_paths_without_reflection() {
     for (url, guidance) in [
         ("ftps://example.com/FTPS_SENTINEL", "FTPS is unavailable"),

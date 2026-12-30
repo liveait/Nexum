@@ -2334,6 +2334,44 @@ fn is_http_request_line(line: &str) -> bool {
             .is_some_and(|version| version.starts_with("HTTP/"))
 }
 
+/// RFC 9110 token characters; a header name must consist entirely of these.
+fn is_http_header_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(
+                    character,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '.'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '|'
+                        | '~'
+                )
+        })
+}
+
+/// Header values must decode as UTF-8 (so lone surrogates cannot occur) and
+/// must not contain C0/C1 control characters other than horizontal tab, nor
+/// the Unicode line separators U+2028/U+2029. Deliberately more permissive
+/// than the strict RFC 9110 VCHAR/obs-text ranges in both directions: values
+/// are never reflected back, except for the charset-checked CORS origin.
+fn is_http_header_value(value: &str) -> bool {
+    !value.chars().any(|character| {
+        (character.is_control() && character != '\t')
+            || character == '\u{2028}'
+            || character == '\u{2029}'
+    })
+}
+
 fn write_http_response(
     stream: &mut SharedStream,
     status: &str,
@@ -2506,6 +2544,26 @@ fn read_http_request(
                 "malformed HTTP header",
             ));
         };
+        // read_bounded_line keeps the line terminator; validate the bare value.
+        let value = value
+            .strip_suffix("\r\n")
+            .or_else(|| value.strip_suffix('\n'))
+            .unwrap_or(value);
+        // Lenient about surrounding whitespace: each connection handles
+        // exactly one request and there is no downstream proxy, so obs-fold
+        // smuggling through this leniency has no recipient.
+        if !is_http_header_token(name.trim()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP header name",
+            ));
+        }
+        if !is_http_header_value(value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP header value",
+            ));
+        }
         if name.trim().eq_ignore_ascii_case("content-length") {
             let length = value.trim().parse::<usize>().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP content length")

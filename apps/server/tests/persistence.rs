@@ -3107,6 +3107,110 @@ fn rpc_ingress_rejects_unterminated_oversize_http_headers() {
 }
 
 #[test]
+fn rpc_ingress_rejects_malformed_header_names_and_values_without_reflection() {
+    let _test_guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut server = ServerProcess::start(dir.path());
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"server.version"}"#;
+    // U+2028 encodes as e2 80 a8; byte literals cannot hold the escape.
+    let cases: [(Vec<u8>, &str, &str); 6] = [
+        (
+            b"X Bad: NAME_SPACE_SECRET\r\n".to_vec(),
+            "invalid HTTP header name",
+            "NAME_SPACE_SECRET",
+        ),
+        (
+            b"X\x01Bad: NAME_CTRL_SECRET\r\n".to_vec(),
+            "invalid HTTP header name",
+            "NAME_CTRL_SECRET",
+        ),
+        (
+            b": EMPTY_NAME_SECRET\r\n".to_vec(),
+            "invalid HTTP header name",
+            "EMPTY_NAME_SECRET",
+        ),
+        (
+            b"X-Bad: va\x02LUE_SENTINEL\r\n".to_vec(),
+            "invalid HTTP header value",
+            "VALUE_SENTINEL",
+        ),
+        (
+            b"X-Sep: line\xe2\x80\xa8SEP_SENTINEL\r\n".to_vec(),
+            "invalid HTTP header value",
+            "SEP_SENTINEL",
+        ),
+        // The actual CRLF-injection vector: a bare CR embedded mid-value.
+        (
+            b"X-Cr: a\rINJECT_SECRETb\r\n".to_vec(),
+            "invalid HTTP header value",
+            "INJECT_SECRET",
+        ),
+    ];
+    for (header, expected, marker) in cases {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        request.extend_from_slice(
+            b"POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n",
+        );
+        request.extend_from_slice(&header);
+        request.extend_from_slice(b"Content-Type: application/json\r\n");
+        write!(request, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        request.extend_from_slice(body);
+        stream.write_all(&request).unwrap();
+        let mut encoded = String::new();
+        stream.read_to_string(&mut encoded).unwrap();
+        let (headers, response_body) = encoded.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers.lines().next(),
+            Some("HTTP/1.1 400 Bad Request"),
+            "{headers}"
+        );
+        assert!(headers.len() + response_body.len() < 512);
+        assert!(response_body.contains(expected), "{response_body}");
+        assert!(!encoded.contains(marker), "rejection reflected input");
+    }
+    // Non-ASCII, empty, and tab-containing values stay valid and dispatch.
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let request = format!(
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Note: \u{4e2d}\u{6587}\r\nX-Empty:\r\nX-Tab: a\tb\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut encoded = String::new();
+    stream.read_to_string(&mut encoded).unwrap();
+    let (headers, response_body) = encoded.split_once("\r\n\r\n").unwrap();
+    assert_eq!(headers.lines().next(), Some("HTTP/1.1 200 OK"), "{headers}");
+    assert_eq!(
+        serde_json::from_str::<Value>(response_body).unwrap()["result"],
+        json!("1")
+    );
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
+fn server_pre_dispatch_gate_rejects_unsafe_task_create_before_storage_work() {
+    let _test_guard = server_test_guard();
+    let dir = TestDir::new();
+    let mut server = ServerProcess::start(dir.path());
+    let response = server.request(
+        "task.create",
+        Some(json!({"id":"gate","source":"http://example.invalid/file","destination":"out\u{7}GATE_SECRET"})),
+    );
+    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert!(!response.to_string().contains("GATE_SECRET"));
+    assert_eq!(server.call("task.list", None), json!([]));
+    server.stop();
+}
+
+#[test]
 fn rpc_ingress_preserves_eof_frames_and_counts_utf8_bytes() {
     let _test_guard = server_test_guard();
     let dir = TestDir::new();
