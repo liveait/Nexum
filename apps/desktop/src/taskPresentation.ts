@@ -10,6 +10,14 @@ function lastPathSegment(path: string): string | null {
   return segment && segment !== "." && segment !== ".." ? segment : null;
 }
 
+// The backend sets `file_missing` only for Completed tasks of a local
+// Server (see the task_list annotation in src-tauri). The UI re-checks the
+// state defensively so a stale or malformed snapshot never badges an
+// active row.
+export function showsFileMissing(task: { state: string; file_missing?: boolean }): boolean {
+  return task.state === "Completed" && task.file_missing === true;
+}
+
 export function taskDisplayName(task: TaskLocation): string | null {
   const destinationName = lastPathSegment(task.destination);
   if (destinationName) return destinationName;

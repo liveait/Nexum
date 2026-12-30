@@ -8,7 +8,7 @@ import { isMessageKey, resolveLocale, translate, TranslationProvider, useTransla
 import { isConnectionReady, type ConnectionMode, type ManagedConnectionStatus } from "./connectionState";
 import { addDownload, addFtpDownload, invokeTaskCommand, type CreatedDownload, type TaskCommand } from "./taskCommands";
 import { valueForContext, type ContextValue, type TaskContext } from "./taskContext";
-import { taskDisplayName } from "./taskPresentation";
+import { showsFileMissing, taskDisplayName } from "./taskPresentation";
 import { openProjectLink, readAboutVersion, type AboutVersion, type ProjectLink } from "./aboutContent";
 import { EMPTY_UPGRADE_NOTICE, UpgradeNoticeController, type UpgradeNoticeState } from "./upgradeNotice";
 import { FirstRunNoticeController } from "./firstRunNotice";
@@ -34,6 +34,7 @@ interface TaskItem {
   speed_bytes_per_second: number;
   eta_seconds: number | null;
   error: string | null;
+  file_missing?: boolean;
 }
 
 const EMPTY_TASKS: TaskItem[] = [];
@@ -1382,11 +1383,13 @@ function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume
   const progress = taskProgress(task);
   const name = taskDisplayName(task) ?? t("Download");
   const detail = transferDetail(task, t);
+  const fileMissing = showsFileMissing(task);
   const selectionLabel = (progress === null
     ? t("Select {name}, {state}, progress unknown", { name, state: taskStateLabel(task.state, t) })
     : t("Select {name}, {state}, {percent} percent complete", { name, state: taskStateLabel(task.state, t), percent: Math.round(progress) }))
     + (detail ? `, ${detail}` : "")
-    + (task.error ? t(", error: {error}", { error: task.error }) : "");
+    + (task.error ? t(", error: {error}", { error: task.error }) : "")
+    + (fileMissing ? t(", file missing") : "");
   const handleSelectionKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.closest(".task-list")?.querySelectorAll<HTMLButtonElement>(".task-row-main") ?? []);
@@ -1399,7 +1402,7 @@ function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume
   };
   return <article className={`task-row ${selected ? "selected" : ""}`} data-task-id={task.id}>
     <button type="button" className="task-row-main" onClick={onSelect} onKeyDown={handleSelectionKeyDown} aria-pressed={selected} aria-label={selectionLabel}>
-      <span className="task-row-heading"><strong>{name}</strong><span className={`state-badge state-${task.state.toLowerCase()}`}>{taskStateLabel(task.state, t)}</span></span><span className="task-source" title={task.source}>{task.source}</span><span className="progress-track" aria-hidden="true"><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></span>
+      <span className="task-row-heading"><strong>{name}</strong><span className="task-row-badges"><span className={`state-badge state-${task.state.toLowerCase()}`}>{taskStateLabel(task.state, t)}</span>{fileMissing && <span className="state-badge state-file-missing">{t("File missing")}</span>}</span></span><span className="task-source" title={task.source}>{task.source}</span><span className="progress-track" aria-hidden="true"><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></span>
     </button>
     <div className="task-row-footer">
       <div className="task-row-meta"><span>{formatBytes(task.downloaded_bytes)} / {formatBytesMaybe(task.total_bytes, t)}{detail ? ` · ${detail}` : ""}</span><span className="task-destination" title={task.destination}>{task.destination}</span></div>
