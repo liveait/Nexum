@@ -24,9 +24,9 @@
 
 ## 当前状态 / Status
 
-首个 macOS 版本须支持 HTTP(S)、FTP、BT 种子和磁力链接，尚无正式安装包。FTP／BT 实现及端到端验收、原生可访问性、全新用户／升级，以及分发签名、公证和安装验收仍待完成。
+首个 macOS 版本须支持 HTTP(S)、FTP、BT 种子和磁力链接，尚无正式安装包。普通 FTP 下载已在 macOS Server/CLI 上实现（单文件下载、认证与前缀恢复）；FTPS、BT／磁力实现及端到端验收、原生可访问性、全新用户／升级，以及分发签名、公证和安装验收仍待完成。
 
-The first macOS release requires HTTP(S), FTP, torrent files and magnet links, with no official installer yet. FTP/BT implementation and end-to-end acceptance, native accessibility, clean-user/upgrade, distribution signing, notarization and installation acceptance remain open.
+The first macOS release requires HTTP(S), FTP, torrent files and magnet links, with no official installer yet. Plain FTP downloads are implemented on macOS Server/CLI (single-file downloads, authentication and prefix recovery); FTPS, BT/magnet implementation and end-to-end acceptance, native accessibility, clean-user/upgrade, distribution signing, notarization and installation acceptance remain open.
 
 - HTTP / HTTPS 单连接下载，支持进度、暂停／恢复和限速。<br>
   Single-connection HTTP / HTTPS downloads with progress, pause/resume and bandwidth limits.
@@ -34,10 +34,12 @@ The first macOS release requires HTTP(S), FTP, torrent files and magnet links, w
   Tasks and progress persist in SQLite. Interrupted partial downloads resume across restarts after source/Range validation, or restart from zero if resume checks fail.
 - Desktop 默认管理本地下载服务，也可连接指定服务；CLI 使用独立启动的 Server。<br>
   Desktop manages a local download service by default or connects to a specified service; the CLI uses a separately started Server.
+- macOS Server/CLI 支持普通 FTP 单文件下载（认证与前缀恢复）；FTPS 尚不支持。<br>
+  macOS Server/CLI supports plain FTP single-file downloads (authentication and prefix recovery); FTPS is not yet supported.
 
-M4 多连接、FTP / FTPS、BT / 磁力下载尚未启用。当前能力与后续验收范围见[开发计划](docs/DEVELOPMENT_PLAN.md)。
+M4 多连接、FTPS、BT／磁力下载尚未启用。当前能力与后续验收范围见[开发计划](docs/DEVELOPMENT_PLAN.md)。
 
-M4 multi-connection, FTP / FTPS and BT / magnet downloads remain unavailable. See the [Development Plan](docs/DEVELOPMENT_PLAN.md) for capabilities and remaining acceptance work.
+M4 multi-connection, FTPS and BT/magnet downloads remain unavailable. See the [Development Plan](docs/DEVELOPMENT_PLAN.md) for capabilities and remaining acceptance work.
 
 <a id="run-the-local-task-flow"></a>
 <a id="运行本地任务流程"></a>
@@ -45,9 +47,9 @@ M4 multi-connection, FTP / FTPS and BT / magnet downloads remain unavailable. Se
 
 ## 快速开始 / Quick start
 
-需要 Rust stable / Cargo、Node.js（CI 使用 22）、pnpm 11.25.0 及 Tauri 2 平台依赖，详见[环境准备](docs/DEVELOPMENT.md#environment)。以下命令从仓库根目录开始。
+需要 Rust stable / Cargo、Node.js（CI 使用 22）、pnpm 11.25.0 及 Tauri 2 平台依赖，详见[环境准备](docs/DEVELOPMENT.md#environment)。若尚未安装 pnpm，可运行 `corepack enable && corepack prepare pnpm@11.25.0 --activate`（Node.js 16.9+ 内置 Corepack）或 `npm install -g pnpm@11.25.0`。以下命令从仓库根目录开始。
 
-Requires Rust stable / Cargo, Node.js (CI uses 22), pnpm 11.25.0 and Tauri 2 platform dependencies; see [Environment](docs/DEVELOPMENT.md#environment). Start these commands at the repository root.
+Requires Rust stable / Cargo, Node.js (CI uses 22), pnpm 11.25.0 and Tauri 2 platform dependencies; see [Environment](docs/DEVELOPMENT.md#environment). If pnpm is not yet installed, run `corepack enable && corepack prepare pnpm@11.25.0 --activate` (Corepack is bundled with Node.js 16.9+) or `npm install -g pnpm@11.25.0`. Start these commands at the repository root.
 
 ### Desktop
 
