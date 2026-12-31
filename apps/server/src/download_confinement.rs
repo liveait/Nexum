@@ -165,6 +165,33 @@ impl DownloadConfinement {
     pub fn default_dir(&self) -> Option<&Path> {
         self.default_dir.as_deref()
     }
+
+    /// Roots covered by the startup orphan partial scan: the allow list when
+    /// one is configured, otherwise the managed default directory. An
+    /// explicitly empty allow list yields no roots — downloads outside the
+    /// data directory are disabled, so there is nothing to scan.
+    ///
+    /// Exact duplicates are collapsed, and a root nested inside another is
+    /// dropped: walking both would report every orphan below the nested one
+    /// twice and consume the shared entry budget twice as fast. Roots are
+    /// canonicalized existing directories, so component-wise `starts_with`
+    /// decides containment correctly.
+    pub fn scan_roots(&self) -> Vec<PathBuf> {
+        let configured: Vec<PathBuf> = match &self.allowed {
+            Some(dirs) => dirs.clone(),
+            None => self.default_dir.iter().cloned().collect(),
+        };
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in &configured {
+            let covered_by_another = configured
+                .iter()
+                .any(|other| *root != *other && root.starts_with(other));
+            if !covered_by_another && !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        roots
+    }
 }
 
 #[cfg(test)]
@@ -589,5 +616,74 @@ mod tests {
             DestinationRejection::InsideDataDir.to_string(),
             "download destination cannot be inside the server data directory"
         );
+    }
+
+    #[test]
+    fn scan_roots_follow_the_policy_states() {
+        let first = temp_dir("roots-one");
+        let second = temp_dir("roots-two");
+        let default = temp_dir("roots-default");
+        // for_test canonicalizes like the startup resolver, so compare
+        // against canonicalized expectations.
+        let canonical = |path: &std::path::Path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+
+        let allowed =
+            DownloadConfinement::for_test(Some(vec![first.clone(), second.clone()]), None);
+        assert_eq!(
+            allowed.scan_roots(),
+            vec![canonical(&first), canonical(&second)]
+        );
+
+        let fallback = DownloadConfinement::for_test(None, Some(default.clone()));
+        assert_eq!(fallback.scan_roots(), vec![canonical(&default)]);
+
+        let closed = DownloadConfinement::for_test(Some(Vec::new()), Some(default.clone()));
+        assert!(closed.scan_roots().is_empty());
+
+        let unconfigured = DownloadConfinement::for_test(None, None);
+        assert!(unconfigured.scan_roots().is_empty());
+
+        std::fs::remove_dir_all(&first).unwrap();
+        std::fs::remove_dir_all(&second).unwrap();
+        std::fs::remove_dir_all(&default).unwrap();
+    }
+
+    #[test]
+    fn scan_roots_collapse_duplicates_and_nested_roots() {
+        let base = temp_dir("roots-base");
+        // The nested directory must exist: for_test canonicalizes, and the
+        // containment check needs canonical forms on both sides.
+        let nested = base.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let canonical_base = std::fs::canonicalize(&base).unwrap();
+
+        // Child first, then parent, then an exact duplicate of the parent:
+        // only the outermost root survives, regardless of list order.
+        let confinement = DownloadConfinement::for_test(
+            Some(vec![
+                nested.clone(),
+                canonical_base.clone(),
+                canonical_base.clone(),
+            ]),
+            None,
+        );
+        assert_eq!(confinement.scan_roots(), vec![canonical_base.clone()]);
+
+        // Independent roots are both kept.
+        let other = temp_dir("roots-other");
+        let canonical_other = std::fs::canonicalize(&other).unwrap();
+        let independent = DownloadConfinement::for_test(
+            Some(vec![canonical_base.clone(), canonical_other.clone()]),
+            None,
+        );
+        assert_eq!(
+            independent.scan_roots(),
+            vec![canonical_base, canonical_other]
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
     }
 }

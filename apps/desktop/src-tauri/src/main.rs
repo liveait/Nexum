@@ -1,6 +1,8 @@
 // Prevents additional console window on Windows in debug mode.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod dock_progress;
 mod download_metadata;
 mod download_target;
 
@@ -38,6 +40,10 @@ struct DesktopSettings {
     /// Backend-owned version recorded on first save or explicit upgrade acknowledgement.
     #[serde(default)]
     last_seen_version: Option<String>,
+    /// Show aggregate download progress on the Dock icon.
+    /// macOS only; other platforms ignore it. Default off.
+    #[serde(default)]
+    dock_progress: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -60,6 +66,7 @@ impl Default for DesktopSettings {
             language: DesktopLanguage::System,
             download_directory: None,
             last_seen_version: None,
+            dock_progress: false,
         }
     }
 }
@@ -81,10 +88,16 @@ impl DesktopRuntime {
     }
 
     fn route(&self) -> Result<RpcRoute, String> {
-        let settings = self.settings();
+        self.route_with(&self.settings())
+    }
+
+    /// Routes built from a settings snapshot the caller already holds, so a
+    /// command cannot observe one mode in its own reads and route with
+    /// another after a concurrent mode switch.
+    fn route_with(&self, settings: &DesktopSettings) -> Result<RpcRoute, String> {
         match settings.mode {
             ServerMode::Managed => self.managed.route(),
-            ServerMode::External => Ok(RpcRoute::external(settings.server)),
+            ServerMode::External => Ok(RpcRoute::external(settings.server.clone())),
         }
     }
 
@@ -170,6 +183,19 @@ fn write_settings_at(path: &Path, settings: &DesktopSettings) -> Result<(), Stri
 fn load_settings(state: tauri::State<'_, Arc<DesktopRuntime>>) -> DesktopSettings {
     state.settings()
 }
+
+/// Sets or clears the Dock-icon download progress ring. `None` clears.
+/// The AppKit dock-tile APIs are main-thread only, so
+/// the work is hopped there; on other platforms this is a no-op.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn set_dock_progress(app: AppHandle, progress: Option<f64>) {
+    let _ = app.run_on_main_thread(move || dock_progress::set(progress));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn set_dock_progress(_app: AppHandle, _progress: Option<f64>) {}
 
 #[tauri::command]
 fn save_settings(
@@ -386,7 +412,50 @@ fn server_version(state: tauri::State<'_, Arc<DesktopRuntime>>) -> Result<String
 
 #[tauri::command]
 fn task_list(state: tauri::State<'_, Arc<DesktopRuntime>>) -> Result<Value, String> {
-    state.route()?.call("task.list", None, 5000)
+    let settings = state.settings();
+    // A remote Server's destinations name paths on that machine, so only a
+    // local Server (managed mode, or an external one on loopback) can have
+    // its completed outputs checked here — the same local test task_create
+    // uses to decide whether a download directory resolves on this machine.
+    // An SSH tunnel presenting a remote Server as loopback would have its
+    // remote paths stat'ed locally; task_create already makes that trade.
+    let local = settings.mode == ServerMode::Managed || is_local_server(&settings.server);
+    let tasks = state.route_with(&settings)?.call("task.list", None, 5000)?;
+    Ok(if local {
+        annotate_file_missing(tasks)
+    } else {
+        tasks
+    })
+}
+
+/// Marks tasks whose output file can no longer be found with `file_missing`,
+/// following the Motrix #2582 convention: mark only — never delete or rewrite
+/// a record — and treat stat failures other than absence, such as permission
+/// errors, as not missing.
+fn annotate_file_missing(tasks: Value) -> Value {
+    let Value::Array(items) = tasks else {
+        return tasks;
+    };
+    Value::Array(
+        items
+            .into_iter()
+            .map(|task| {
+                let mut task = task;
+                let missing = task.get("state").and_then(Value::as_str) == Some("Completed")
+                    && task
+                        .get("destination")
+                        .and_then(Value::as_str)
+                        .is_some_and(|destination| {
+                            std::fs::metadata(destination)
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        });
+                if missing {
+                    task["file_missing"] = json!(true);
+                }
+                task
+            })
+            .collect(),
+    )
 }
 
 #[tauri::command]
@@ -748,6 +817,7 @@ fn main() {
             get_upgrade_info,
             acknowledge_upgrade,
             open_project_link,
+            set_dock_progress,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Nexum desktop");
@@ -1176,5 +1246,85 @@ mod tests {
         ] {
             assert!(!is_local_server(server));
         }
+    }
+
+    #[test]
+    fn file_missing_marks_only_completed_tasks_whose_output_is_absent() {
+        let directory = SettingsDirectory::new();
+        let present = directory.0.join("present.bin");
+        std::fs::write(&present, b"data").unwrap();
+        let absent = directory.0.join("absent.bin");
+        let tasks = json!([
+            {"id":"done-missing","state":"Completed","destination":absent},
+            {"id":"done-present","state":"Completed","destination":present},
+            {"id":"active-missing","state":"Downloading","destination":absent},
+            {"id":"no-fields"},
+        ]);
+        let annotated = annotate_file_missing(tasks);
+        let items = annotated.as_array().unwrap();
+        assert_eq!(items[0]["file_missing"], json!(true));
+        assert!(items[1].get("file_missing").is_none());
+        assert!(items[2].get("file_missing").is_none());
+        assert!(items[3].get("file_missing").is_none());
+        // Mark-only: the flagged item keeps every original field unchanged.
+        assert_eq!(items[0]["id"], json!("done-missing"));
+        assert_eq!(items[0]["state"], json!("Completed"));
+        assert_eq!(items[0]["destination"], json!(absent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_missing_does_not_mark_permission_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = SettingsDirectory::new();
+        let guarded = directory.0.join("guarded");
+        std::fs::create_dir(&guarded).unwrap();
+        std::fs::write(guarded.join("hidden.bin"), b"data").unwrap();
+        // stat needs search permission on the parent directory, so a
+        // non-searchable parent yields PermissionDenied even though the file
+        // is present. Running as root bypasses the mode, and the assertion
+        // holds either way: anything other than absence is not "missing".
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let tasks = json!([
+            {"id":"blocked","state":"Completed","destination":guarded.join("hidden.bin")},
+        ]);
+        let annotated = annotate_file_missing(tasks);
+        let unmarked = annotated.as_array().unwrap()[0]
+            .get("file_missing")
+            .is_none();
+        // Restore the mode before asserting: a panic in between would leave a
+        // 0o000 directory that Drop's remove_dir_all can no longer descend
+        // into, leaking it under /tmp.
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unmarked);
+    }
+
+    #[test]
+    fn file_missing_passes_through_non_array_results() {
+        let error = json!({"code":-32000,"message":"server is busy"});
+        assert_eq!(annotate_file_missing(error.clone()), error);
+        assert_eq!(annotate_file_missing(Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn file_missing_ignores_malformed_items_without_panicking() {
+        let directory = SettingsDirectory::new();
+        let absent = directory.0.join("absent.bin");
+        let tasks = json!([
+            42,
+            "x",
+            null,
+            {"id":"no-destination","state":"Completed"},
+            {"id":"numeric-destination","state":"Completed","destination":42},
+            {"id":"done","state":"Completed","destination":absent},
+        ]);
+        let annotated = annotate_file_missing(tasks);
+        let items = annotated.as_array().unwrap();
+        assert_eq!(items[0], json!(42));
+        assert_eq!(items[1], json!("x"));
+        assert_eq!(items[2], Value::Null);
+        assert!(items[3].get("file_missing").is_none());
+        assert!(items[4].get("file_missing").is_none());
+        assert_eq!(items[5]["file_missing"], json!(true));
     }
 }

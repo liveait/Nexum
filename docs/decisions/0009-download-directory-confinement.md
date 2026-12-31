@@ -6,7 +6,7 @@
 - 状态:设计已接受(五个待评审问题均按推荐方案解决);已随 Wave 2 实现,待独立审查与提交<br>
   Status: Accepted design (all open questions resolved per the recommended options); implemented with Wave 2, pending independent review and commit
 - 日期 / Date: 2026-12-30
-- 关联 / Related: [MOTRIX_REVIEW C#10](../MOTRIX_REVIEW.md)、[DEVELOPMENT_PLAN M1/M7](../DEVELOPMENT_PLAN.md)、[ADR 0006](0006-managed-macos-server.md)、[ADR 0007](0007-http-completion-reconciliation.md)、Wave 1 提交 `c5a896a`(文件名/头校验)
+- 关联 / Related: [DEVELOPMENT_PLAN M1/M7](../DEVELOPMENT_PLAN.md)、[ADR 0006](0006-managed-macos-server.md)、[ADR 0007](0007-http-completion-reconciliation.md)、Wave 1 提交 `c5a896a`(文件名/头校验)
 
 <a id="context"></a>
 <a id="背景"></a>
@@ -25,9 +25,9 @@ The Server's only destination constraints today are: the final component must be
 
 The three consumers differ: Desktop follows ADR 0006 §7 (platform Downloads default, user-selectable, per-task absolute paths, client-side write probe and collision allocation, no Server-side directory constraint); the browser extension hardcodes `/tmp/nexum-<id>` as a purely client-side convention that the Server does not enforce — [M7](../DEVELOPMENT_PLAN.md) already states the extension must not construct arbitrary server-side file paths and lists "destination selection or a server-managed default directory" as M7 work; the CLI passes user-owned absolute paths, likewise unconstrained.
 
-Motrix 2.6.1/2.7.1 提供了成熟口径([MOTRIX_REVIEW C#10](../MOTRIX_REVIEW.md)):未配置允许目录时警告并把下载收口到默认保存目录;显式空列表全关;配对路径只接受单文件名并在启动前校验。产品尚未发布,无存量任务迁移负担(M1 已确认)。
+Motrix 2.6.1/2.7.1 提供了成熟口径:未配置允许目录时警告并把下载收口到默认保存目录;显式空列表全关;配对路径只接受单文件名并在启动前校验。产品尚未发布,无存量任务迁移负担(M1 已确认)。
 
-Motrix 2.6.1/2.7.1 offers a proven pattern ([MOTRIX_REVIEW C#10](../MOTRIX_REVIEW.md)): when no allowed directory is configured, warn and confine downloads to the default save directory; an explicit empty list closes everything; paired paths accept only a single validated filename. The product is unreleased, so there is no legacy-task migration burden (M1 confirms this).
+Motrix 2.6.1/2.7.1 offers a proven pattern: when no allowed directory is configured, warn and confine downloads to the default save directory; an explicit empty list closes everything; paired paths accept only a single validated filename. The product is unreleased, so there is no legacy-task migration burden (M1 confirms this).
 
 <a id="decision"></a>
 <a id="决策"></a>

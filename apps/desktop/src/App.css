@@ -520,6 +520,12 @@ input::placeholder {
   white-space: nowrap;
 }
 
+.task-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .state-badge,
 .status-pill,
 .planned-badge {
@@ -560,6 +566,12 @@ input::placeholder {
   border-color: rgba(79, 209, 138, 0.25);
   color: #95efb9;
   background: rgba(32, 129, 81, 0.18);
+}
+
+.state-file-missing {
+  border-color: rgba(255, 158, 88, 0.28);
+  color: #ffb27e;
+  background: rgba(176, 88, 24, 0.2);
 }
 
 .state-failed,
@@ -727,6 +739,25 @@ input::placeholder {
   color: #f2f2fc;
   font-size: 19px;
   letter-spacing: -0.02em;
+}
+
+/* Scoped under .settings-card so this row wins over the shared
+   `.settings-card label` / `.settings-card input` rules (display: grid,
+   width: 100%, min-height: 38px) on specificity — the same reason the batch
+   dialog scopes `.modal .add-numbering-toggle`. */
+.settings-card .settings-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  cursor: pointer;
+}
+
+.settings-card .settings-check input {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .inspector-progress {
@@ -1461,6 +1492,63 @@ input::placeholder {
   color: var(--text);
 }
 
+.modal .add-numbering-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.modal .add-numbering-toggle input {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.batch-lines-heading {
+  margin: 16px 0 0;
+  color: #aeb7cb;
+  font-size: 12px;
+}
+
+.batch-lines {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.batch-line {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) minmax(150px, 230px);
+  gap: 3px 10px;
+  align-items: center;
+}
+
+.batch-line-index {
+  color: var(--muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+.batch-line-url {
+  overflow: hidden;
+  color: var(--text-soft);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-line-status {
+  grid-column: 2 / -1;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.batch-line-status.ok { color: #9ef0bd; }
+.batch-line-status.failed { color: #ff9fb0; }
+
 .modal-header {
   justify-content: space-between;
   gap: 18px;
@@ -1782,6 +1870,12 @@ input::placeholder {
     background: #e5f4eb;
   }
 
+  .state-file-missing {
+    border-color: rgba(176, 88, 24, 0.25);
+    color: #8a4a1c;
+    background: #fdeee2;
+  }
+
   .state-failed,
   .status-pill.error {
     border-color: rgba(189, 59, 84, 0.25);
@@ -1904,8 +1998,11 @@ input::placeholder {
 
   .credential-guidance { color: #795009; }
   .credential-feedback.error,
-  .form-error { color: #9a2941; }
-  .credential-feedback.success { color: #12643f; }
+  .form-error,
+  .batch-line-status.failed { color: #9a2941; }
+  .credential-feedback.success,
+  .batch-line-status.ok { color: #12643f; }
+  .batch-lines-heading { color: var(--text-soft); }
 
   .modal-backdrop { background: rgba(37, 42, 65, 0.34); }
   .modal {

@@ -42,8 +42,8 @@ Record the task in a PR, Issue, plan, or current task message; do not create dup
 - 多个工具并行实现时使用不同分支/worktree。对同一文件的修改由一个实现者汇总；其他工具提供分析或补丁。<br>
   Parallel implementers use separate branches/worktrees. One implementer integrates changes to a shared file; others provide analysis or patches.
 
-- 开始前读取仓库 `AGENTS.md`、本指南、[开发指南](docs/DEVELOPMENT.md)及相关计划/ADR。明确基线 SHA，保留已有未提交和已暂存工作。<br>
-  Read repository `AGENTS.md`, this guide, the [Development Guide](docs/DEVELOPMENT.md), and relevant plans/ADRs before starting. Identify the baseline SHA and preserve existing unstaged and staged work.
+- 开始前读取本指南、[开发指南](docs/DEVELOPMENT.md)及相关计划/ADR。明确基线 SHA，保留已有未提交和已暂存工作。<br>
+  Read this guide, the [Development Guide](docs/DEVELOPMENT.md), and relevant plans/ADRs before starting. Identify the baseline SHA and preserve existing unstaged and staged work.
 
 - 审查后如代码继续变化，重新检查受影响部分并更新审查 SHA；相关测试与 CI 也需覆盖新 head。其他分支上的修复不能作为当前 PR 的验证结果。<br>
   If code changes after review, review the affected parts again and update the reviewed SHA. Relevant tests and CI must cover the new head. A fix on another branch is not evidence for this PR.
@@ -172,9 +172,9 @@ These checks reduce surprises after merging but cannot guarantee identical behav
 
 Preserve needed apps, screenshots, and reports before cleanup. After archiving a managed worktree, verify its archive record, directory, and `git worktree list`; a queued/success response alone is not proof. Do not switch branches, reset, or pull over a checkout being used by another tool or containing uncommitted changes; synchronize it when idle.
 
-仓库 `AGENTS.md` 和 PR 模板是协作规则，不能技术性阻止所有工具违反流程。建议在 GitHub 配置 `main` 的 PR 合并规则和当前 `Rust`、`Desktop macOS` required checks；个人维护无需额外的人工批准人数。分支保护与 required checks 需在 GitHub 另行配置，本文档不表示它们已启用，必需检查自身也必须保留完整测试覆盖。
+PR 模板是协作规则，不能技术性阻止所有工具违反流程。建议在 GitHub 配置 `main` 的 PR 合并规则和当前 `Rust`、`Desktop macOS` required checks；个人维护无需额外的人工批准人数。分支保护与 required checks 需在 GitHub 另行配置，本文档不表示它们已启用，必需检查自身也必须保留完整测试覆盖。
 
-Repository `AGENTS.md` and the PR template are collaboration rules, not technical enforcement for every tool. Recommended GitHub settings require PRs and the current `Rust` and `Desktop macOS` status checks for `main`; individual maintenance does not need an additional human approval count. Configure branch protection and required checks separately in GitHub. This document does not claim they are enabled, and required checks themselves must retain full test coverage.
+The PR template is a collaboration rule, not technical enforcement for every tool. Recommended GitHub settings require PRs and the current `Rust` and `Desktop macOS` status checks for `main`; individual maintenance does not need an additional human approval count. Configure branch protection and required checks separately in GitHub. This document does not claim they are enabled, and required checks themselves must retain full test coverage.
 
 <a id="handoff-record"></a>
 <a id="交接信息"></a>

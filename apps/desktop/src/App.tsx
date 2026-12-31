@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { downloadDir, join } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ftpCreateValidationError, hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, suggestedFileName, type DownloadProtocol, type FtpAuthenticationMode, type FtpPathMode } from "./downloadDraft";
+import { batchFileNames, ftpCreateValidationError, hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, parseSourceLines, suggestedFileName, type DownloadProtocol, type FtpAuthenticationMode, type FtpPathMode } from "./downloadDraft";
 import { isMessageKey, resolveLocale, translate, TranslationProvider, useTranslation, type LanguagePreference, type Locale, type MessageKey, type Translate } from "./i18n";
 import { isConnectionReady, type ConnectionMode, type ManagedConnectionStatus } from "./connectionState";
-import { addDownload, addFtpDownload, invokeTaskCommand, type CreatedDownload, type TaskCommand } from "./taskCommands";
+import { addDownload, addDownloads, addFtpDownload, invokeTaskCommand, type CreatedDownload, type TaskCommand } from "./taskCommands";
 import { valueForContext, type ContextValue, type TaskContext } from "./taskContext";
-import { taskDisplayName } from "./taskPresentation";
+import { showsFileMissing, taskDisplayName } from "./taskPresentation";
+import { aggregateDockProgress } from "./dockProgress";
 import { openProjectLink, readAboutVersion, type AboutVersion, type ProjectLink } from "./aboutContent";
 import { EMPTY_UPGRADE_NOTICE, UpgradeNoticeController, type UpgradeNoticeState } from "./upgradeNotice";
 import { FirstRunNoticeController } from "./firstRunNotice";
@@ -24,6 +25,13 @@ type TaskState =
   | "Failed"
   | "Retrying";
 
+/** Per-source-line outcome of a batch add attempt, keyed by raw line index. */
+interface BatchLineProgress {
+  queued: boolean;
+  error?: string;
+  id?: string;
+}
+
 interface TaskItem {
   id: string;
   source: string;
@@ -34,6 +42,7 @@ interface TaskItem {
   speed_bytes_per_second: number;
   eta_seconds: number | null;
   error: string | null;
+  file_missing?: boolean;
 }
 
 const EMPTY_TASKS: TaskItem[] = [];
@@ -45,6 +54,7 @@ interface DesktopSettings {
   server: string;
   refresh_interval_secs: number;
   language: LanguagePreference;
+  dock_progress: boolean;
 }
 
 type Section = "dashboard" | "downloads" | "trackers" | "plugins" | "notifications" | "settings";
@@ -316,8 +326,10 @@ export default function App() {
   const [defaultDirectoryPicking, setDefaultDirectoryPicking] = useState(false);
   const [serverDraft, setServerDraft] = useState(DEFAULT_SERVER);
   const [refreshSeconds, setRefreshSeconds] = useState(5);
-  const savedSettings = useRef({ mode: "managed" as ConnectionMode, server: DEFAULT_SERVER, refresh_interval_secs: 5, download_directory: null as string | null });
+  const savedSettings = useRef({ mode: "managed" as ConnectionMode, server: DEFAULT_SERVER, refresh_interval_secs: 5, download_directory: null as string | null, dock_progress: false });
   const [language, setLanguage] = useState<LanguagePreference>("system");
+  const [dockProgress, setDockProgress] = useState(false);
+  const lastDockPercent = useRef<number | null>(null);
   const savedLanguage = useRef<LanguagePreference>("system");
   const [settingsBusy, setSettingsBusy] = useState(false);
   const canConnect = !settingsBusy && isConnectionReady(mode, connectionStatus);
@@ -348,6 +360,12 @@ export default function App() {
   const [newSource, setNewSource] = useState("");
   const [newDirectory, setNewDirectory] = useState("");
   const [newFileName, setNewFileName] = useState("");
+  const [fileNameOverrides, setFileNameOverrides] = useState<Record<string, string>>({});
+  const [batchNumbering, setBatchNumbering] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<Record<number, BatchLineProgress>>({});
+  // Created tasks per raw line index survive retry submits so a failed queue
+  // step re-queues its own task instead of creating a duplicate.
+  const batchCreated = useRef<Record<string, CreatedDownload>>({});
   const [ftpPreviewAvailable, setFtpPreviewAvailable] = useState(false);
   const [ftpAuthentication, setFtpAuthentication] = useState<FtpAuthenticationMode>("anonymous");
   const [ftpPathMode, setFtpPathMode] = useState<FtpPathMode>("login_relative");
@@ -370,6 +388,14 @@ export default function App() {
   const upgradeInfo = upgradeNotice.info;
   const localServer = mode === "managed" || isLocalServerAddress(externalServer);
   const remoteFinalPath = localServer ? null : serverDestination(newDirectory, newFileName);
+  const sourceLines = parseSourceLines(newSource);
+  const batchMode = sourceProtocol === "http" && sourceLines.length > 1;
+  const batchNames = batchFileNames(sourceLines, fileNameOverrides, batchNumbering);
+  const batchNameByIndex = new Map(sourceLines.map((line, position) => [line.index, batchNames[position]]));
+  // Lock only once a task actually exists (created or queued): a shifted line index can
+  // misroute retry submits only while batchCreated holds IDs. A batch whose every create
+  // failed protects nothing, so the source and folder stay editable to fix the cause.
+  const batchLocked = sourceLines.some((line) => batchProgress[line.index]?.queued) || Object.keys(batchCreated.current).length > 0;
   const destinationPreview = createdDownload?.destination ?? (localServer ? finalPath : remoteFinalPath);
   const addDialogRef = useRef<HTMLElement>(null);
   const addSourceRef = useRef<HTMLTextAreaElement>(null);
@@ -482,7 +508,8 @@ export default function App() {
     setDownloadDirectoryDraft(settings.download_directory);
     setServerDraft(address);
     setRefreshSeconds(settings.refresh_interval_secs);
-    savedSettings.current = { mode: settings.mode, server: address, refresh_interval_secs: settings.refresh_interval_secs, download_directory: settings.download_directory };
+    setDockProgress(settings.dock_progress);
+    savedSettings.current = { mode: settings.mode, server: address, refresh_interval_secs: settings.refresh_interval_secs, download_directory: settings.download_directory, dock_progress: settings.dock_progress };
     savedLanguage.current = settings.language;
     setLanguage(settings.language);
   };
@@ -513,6 +540,18 @@ export default function App() {
     void controller.load();
     return () => { controller.dispose(); firstRunController.current = null; };
   }, [settingsReady]);
+
+  // Dock-icon progress ring: mirrors the
+  // aggregate of active downloads and is only sent when the rounded value
+  // changes, so idle refresh ticks stay quiet.
+  const dockPercent = aggregateDockProgress(dockProgress, tasks);
+  useEffect(() => {
+    if (!settingsReady) return;
+    if (lastDockPercent.current === dockPercent) return;
+    lastDockPercent.current = dockPercent;
+    void invoke("set_dock_progress", { progress: dockPercent === null ? null : dockPercent / 100 })
+      .catch(() => { /* The Dock ring is best-effort; never break the app over it. */ });
+  }, [dockPercent, settingsReady]);
 
   useEffect(() => {
     if (!settingsReady) return undefined;
@@ -773,11 +812,13 @@ export default function App() {
   }, [localServer, newDirectory, newFileName]);
 
   useEffect(() => {
-    if (!showAdd || sourceProtocol !== "http" || fileNameEdited || !isHttpSource(newSource)) return undefined;
+    // The probe only makes sense for one line; batch names come from the lines themselves.
+    const probeSource = sourceLines.length === 1 ? sourceLines[0].url : null;
+    if (!showAdd || sourceProtocol !== "http" || fileNameEdited || !probeSource || !isHttpSource(probeSource)) return undefined;
     const version = nameProbeVersion.current;
     let active = true;
     const timer = window.setTimeout(() => {
-      void invoke<string | null>("suggest_download_filename", { source: newSource.trim() })
+      void invoke<string | null>("suggest_download_filename", { source: probeSource })
         .then((name) => {
           if (active && version === nameProbeVersion.current && name && isValidFileName(name)) {
             setNewFileName(name);
@@ -795,8 +836,11 @@ export default function App() {
     nameProbeVersion.current += 1;
     setNewSource(source);
     if (!fileNameEdited) {
-      setNewFileName(suggestedFileName(source, sourceProtocol));
-      setNameProbePending(sourceProtocol === "http" && isHttpSource(source));
+      // A paste ending in a newline is still one link; batch names come from the panel instead.
+      const lines = parseSourceLines(source);
+      const single = lines.length === 1 ? lines[0].url : source;
+      setNewFileName(suggestedFileName(single, sourceProtocol));
+      setNameProbePending(sourceProtocol === "http" && isHttpSource(single));
     }
   };
 
@@ -827,6 +871,10 @@ export default function App() {
     setNewFileName("");
     setFileNameEdited(false);
     setNameProbePending(false);
+    setFileNameOverrides({});
+    setBatchNumbering(false);
+    setBatchProgress({});
+    batchCreated.current = {};
     setFinalPath("");
     setFtpPreviewAvailable(false);
     setFtpAuthentication("anonymous");
@@ -940,7 +988,7 @@ export default function App() {
     setCredentialRevision((current) => current + 1);
     setConnectionStatus(null);
     try {
-      const next = { mode: modeDraft, server: nextServer || DEFAULT_SERVER, refresh_interval_secs: refreshSeconds, download_directory: downloadDirectoryDraft };
+      const next = { mode: modeDraft, server: nextServer || DEFAULT_SERVER, refresh_interval_secs: refreshSeconds, download_directory: downloadDirectoryDraft, dock_progress: savedSettings.current.dock_progress };
       await invoke("save_settings", { settings: { ...next, language: savedLanguage.current } });
       acceptSettings(await invoke<DesktopSettings>("load_settings"));
       setConnectionStatus(await invoke<ManagedConnectionStatus>("connection_status", {}));
@@ -969,6 +1017,25 @@ export default function App() {
       savedLanguage.current = next;
     } catch (caught) {
       setLanguage(previous);
+      pushNotification({ raw: errorMessage(caught, t) }, "error");
+    } finally {
+      settingsSaveInFlight.current = false;
+      setSettingsBusy(false);
+    }
+  };
+
+  // The Dock ring is an immediate-save preference, like the language choice.
+  const changeDockProgress = async (next: boolean): Promise<void> => {
+    if (next === dockProgress || settingsSaveInFlight.current || !settingsReady) return;
+    const previous = savedSettings.current.dock_progress;
+    settingsSaveInFlight.current = true;
+    setSettingsBusy(true);
+    setDockProgress(next);
+    try {
+      await invoke("save_settings", { settings: { ...savedSettings.current, dock_progress: next, language: savedLanguage.current } });
+      savedSettings.current.dock_progress = next;
+    } catch (caught) {
+      setDockProgress(previous);
       pushNotification({ raw: errorMessage(caught, t) }, "error");
     } finally {
       settingsSaveInFlight.current = false;
@@ -1044,15 +1111,37 @@ export default function App() {
     if (!attempt || attempt.inFlight || attempt.context !== snapshotContext.current || nameProbePending || !canConnect) return;
     const isCurrent = () => addAttempt.current === attempt && snapshotContext.current === attempt.context;
     const ftp = sourceProtocol === "ftp";
-    if (hasHardLineBreak(newSource)) {
+    const batch = batchMode;
+    // HTTP accepts multi-line sources (one task per line); FTP stays single-URL.
+    if (ftp && hasHardLineBreak(newSource)) {
       setAddError(t("Enter one URL without line breaks."));
       return;
     }
-    if (ftp ? !isFtpSource(newSource) : !isHttpSource(newSource)) {
-      setAddError(t(ftp ? "Enter a valid credential-free FTP URL." : "Enter an HTTP or HTTPS URL."));
+    if (ftp && !isFtpSource(newSource)) {
+      setAddError(t("Enter a valid credential-free FTP URL."));
       return;
     }
-    if (!isValidFileName(newFileName)) {
+    if (!ftp) {
+      if (sourceLines.length === 0 || (!batch && !isHttpSource(sourceLines[0].url))) {
+        setAddError(t("Enter an HTTP or HTTPS URL."));
+        return;
+      }
+      if (batch) {
+        for (const [position, line] of sourceLines.entries()) {
+          if (!isHttpSource(line.url)) {
+            setAddError(t("Line {number} is not a valid HTTP or HTTPS URL.", { number: position + 1 }));
+            return;
+          }
+        }
+      }
+      for (const [position, line] of sourceLines.entries()) {
+        if (!isValidFileName(batchNameByIndex.get(line.index) ?? "")) {
+          setAddError(t("Line {number} needs a valid file name.", { number: position + 1 }));
+          return;
+        }
+      }
+    }
+    if (!batch && !isValidFileName(newFileName)) {
       setAddError(t("Enter a valid file name without slashes or control characters."));
       return;
     }
@@ -1080,6 +1169,45 @@ export default function App() {
     setAddLoading(true);
     setAddError("");
     try {
+      if (batch) {
+        // Already-queued lines are skipped; their created tasks stay in batchCreated so a
+        // queue-failure retry never duplicates a task.
+        const pendingLines = sourceLines.filter((line) => !batchProgress[line.index]?.queued);
+        const results = await addDownloads(invoke, pendingLines.map((line) => ({
+          key: String(line.index),
+          source: line.url,
+          filename: batchNameByIndex.get(line.index) ?? "",
+          directory: newDirectory.trim(),
+        })), {
+          isCurrent,
+          created: batchCreated.current,
+          onCreated: (key, created) => { batchCreated.current[key] = created; },
+        });
+        if (!isCurrent()) return;
+        const nextProgress: Record<number, BatchLineProgress> = { ...batchProgress };
+        for (const result of results) {
+          nextProgress[Number(result.key)] = result.queued
+            ? { queued: true, id: result.created?.id }
+            : { queued: false, error: errorMessage(result.error, t) };
+        }
+        setBatchProgress(nextProgress);
+        const queuedCount = sourceLines.filter((line) => nextProgress[line.index]?.queued).length;
+        if (queuedCount === sourceLines.length) {
+          nameProbeVersion.current += 1;
+          addAttempt.current = null;
+          setCreatedDownload(null);
+          setNewSource(""); setNewFileName(""); setFileNameEdited(false); setNameProbePending(false);
+          setFileNameOverrides({}); setBatchNumbering(false); setBatchProgress({}); batchCreated.current = {};
+          setShowAdd(false);
+          selectSection("downloads");
+          pushNotification(localMessage("{count} tasks added and queued", { count: sourceLines.length }), "success");
+          await refreshTasks();
+          return;
+        }
+        setAddError(t("Added {queued} of {total} tasks. Retry, or queue the created tasks from the list and re-add the failed lines.", { queued: queuedCount, total: sourceLines.length }));
+        await refreshTasks();
+        return;
+      }
       const result = ftp
         ? await addFtpDownload(invoke, {
           sourceUrl: newSource.trim(),
@@ -1231,7 +1359,7 @@ export default function App() {
         {section === "trackers" && <UnavailableView icon="trackers" title={t("Trackers")} description={t("Tracker discovery and health checks will appear here when the BitTorrent engine is connected.")} />}
         {section === "plugins" && <UnavailableView icon="plugins" title={t("Plugins")} description={t("The plugin manager is currently a runtime foundation. Executable providers and a plugin catalog are planned.")} />}
         {section === "notifications" && <NotificationsView notifications={notifications} locale={effectiveLocale} server={server} tasks={tasks} onDownloads={() => selectSection("downloads")} onOpenTask={openNotificationTask} onClear={(id) => setNotifications((current) => current.filter((item) => item.id !== id))} onClearAll={() => setNotifications([])} />}
-        {section === "settings" && <SettingsView category={settingsCategory} mode={mode} modeDraft={modeDraft} server={externalServer} serverDraft={serverDraft} settingsReady={settingsReady} settingsBusy={settingsBusy} connection={connection} refreshSeconds={refreshSeconds} language={language} downloadDirectoryDraft={downloadDirectoryDraft} defaultDirectoryPicking={defaultDirectoryPicking} onCategory={setSettingsCategory} onModeChange={setModeDraft} onServerChange={setServerDraft} onRefreshSecondsChange={setRefreshSeconds} onLanguageChange={(next) => void changeLanguage(next)} onDownloadDirectoryChange={setDownloadDirectoryDraft} onChooseDefaultDirectory={() => void chooseDefaultDirectory()} onApply={() => void applyServer()} onCredentialChanged={() => setCredentialRevision((current) => current + 1)} />}
+        {section === "settings" && <SettingsView category={settingsCategory} mode={mode} modeDraft={modeDraft} server={externalServer} serverDraft={serverDraft} settingsReady={settingsReady} settingsBusy={settingsBusy} connection={connection} refreshSeconds={refreshSeconds} language={language} dockProgress={dockProgress} downloadDirectoryDraft={downloadDirectoryDraft} defaultDirectoryPicking={defaultDirectoryPicking} onCategory={setSettingsCategory} onModeChange={setModeDraft} onServerChange={setServerDraft} onRefreshSecondsChange={setRefreshSeconds} onLanguageChange={(next) => void changeLanguage(next)} onDockProgressChange={(next) => void changeDockProgress(next)} onDownloadDirectoryChange={setDownloadDirectoryDraft} onChooseDefaultDirectory={() => void chooseDefaultDirectory()} onApply={() => void applyServer()} onCredentialChanged={() => setCredentialRevision((current) => current + 1)} />}
       </section>
 
       <div className="sr-only" role="alert">{renderStatus(error, t)}</div>
@@ -1244,13 +1372,13 @@ export default function App() {
             {mode === "managed" && !canConnect && <ManagedServerStatus status={connectionStatus} busy={retryingServer} onRetry={() => void retryManagedServer()} />}
             <form onSubmit={createAndQueue}>
               <div className="add-protocol-control" role="group" aria-label={t("Source protocol")}>
-                <button type="button" className={sourceProtocol === "http" ? "selected" : ""} aria-pressed={sourceProtocol === "http"} disabled={addLoading || Boolean(createdDownload)} onClick={() => changeSourceProtocol("http")}>{t("HTTP/HTTPS")}</button>
-                <button type="button" className={sourceProtocol === "ftp" ? "selected" : ""} aria-pressed={sourceProtocol === "ftp"} disabled={addLoading || Boolean(createdDownload) || !ftpPreviewAvailable} title={!ftpPreviewAvailable ? t("FTP preview is unavailable on this Server.") : undefined} onClick={() => changeSourceProtocol("ftp")}>{t("FTP")}</button>
+                <button type="button" className={sourceProtocol === "http" ? "selected" : ""} aria-pressed={sourceProtocol === "http"} disabled={addLoading || Boolean(createdDownload) || batchLocked} onClick={() => changeSourceProtocol("http")}>{t("HTTP/HTTPS")}</button>
+                <button type="button" className={sourceProtocol === "ftp" ? "selected" : ""} aria-pressed={sourceProtocol === "ftp"} disabled={addLoading || Boolean(createdDownload) || batchLocked || !ftpPreviewAvailable} title={!ftpPreviewAvailable ? t("FTP preview is unavailable on this Server.") : undefined} onClick={() => changeSourceProtocol("ftp")}>{t("FTP")}</button>
               </div>
               {sourceProtocol === "ftp" && <p className="add-field-help" role="status">{t("FTP preview")}</p>}
               <label htmlFor="add-source">{t("Source URL")}</label>
-              <textarea id="add-source" ref={addSourceRef} className="source-url-input" value={newSource} onChange={(event) => changeSource(event.target.value)} placeholder={sourceProtocol === "ftp" ? "ftp://example.com/pub/file.zip" : "https://example.com/file.zip"} rows={3} wrap="soft" aria-describedby="add-source-help" disabled={addLoading || Boolean(createdDownload)} required />
-              <p id="add-source-help" className="add-field-help">{t(sourceProtocol === "ftp" ? "Enter one FTP URL without userinfo, query or fragment." : "Long URLs wrap automatically. Enter one URL per download.")}</p>
+              <textarea id="add-source" ref={addSourceRef} className="source-url-input" value={newSource} onChange={(event) => changeSource(event.target.value)} placeholder={sourceProtocol === "ftp" ? "ftp://example.com/pub/file.zip" : "https://example.com/file.zip"} rows={3} wrap="soft" aria-describedby="add-source-help" disabled={addLoading || Boolean(createdDownload) || batchLocked} required />
+              <p id="add-source-help" className="add-field-help">{t(sourceProtocol === "ftp" ? "Enter one FTP URL without userinfo, query or fragment." : "Long URLs wrap automatically. One URL per line — each line becomes its own task.")}</p>
               {sourceProtocol === "ftp" && <>
                 <label htmlFor="ftp-path-mode">{t("FTP path mode")}</label>
                 <select id="ftp-path-mode" value={ftpPathMode} onChange={(event) => setFtpPathMode(event.target.value as FtpPathMode)} disabled={addLoading || Boolean(createdDownload)}>
@@ -1271,21 +1399,41 @@ export default function App() {
                   {mode !== "managed" && !isTlsServerAddress(externalServer) && <p className="form-error" role="alert">{t("FTP passwords require a verified TLS Server connection.")}</p>}
                 </>}
               </>}
-              <label htmlFor="add-file-name">{t("File name")}</label>
-              <input id="add-file-name" value={newFileName} onChange={(event) => { nameProbeVersion.current += 1; setNewFileName(event.target.value); setFileNameEdited(true); setNameProbePending(false); }} aria-describedby="add-name-help" aria-invalid={newFileName.length > 0 && !isValidFileName(newFileName)} placeholder={t("Enter a file name")} disabled={addLoading || Boolean(createdDownload)} required />
-              <p id="add-name-help" className="add-field-help" aria-live="polite">{t(nameProbePending ? "Checking file name from the response… You can edit it now." : "Suggested from the URL or response; you can edit it before adding the download.")}</p>
+              {!batchMode && <>
+                <label htmlFor="add-file-name">{t("File name")}</label>
+                <input id="add-file-name" value={newFileName} onChange={(event) => { nameProbeVersion.current += 1; setNewFileName(event.target.value); setFileNameEdited(true); setNameProbePending(false); }} aria-describedby="add-name-help" aria-invalid={newFileName.length > 0 && !isValidFileName(newFileName)} placeholder={t("Enter a file name")} disabled={addLoading || Boolean(createdDownload)} required />
+                <p id="add-name-help" className="add-field-help" aria-live="polite">{t(nameProbePending ? "Checking file name from the response… You can edit it now." : "Suggested from the URL or response; you can edit it before adding the download.")}</p>
+              </>}
+              {batchMode && <>
+                <label className="add-numbering-toggle"><input type="checkbox" checked={batchNumbering} onChange={(event) => setBatchNumbering(event.target.checked)} disabled={addLoading || batchLocked} />{t("Name by sequence (file-1, file-2, …)")}</label>
+                <p className="batch-lines-heading">{t("Links and file names")}</p>
+                <div className="batch-lines">
+                  {sourceLines.map((line, position) => {
+                    const progress = batchProgress[line.index];
+                    const name = batchNameByIndex.get(line.index) ?? "";
+                    return (
+                      <div key={line.index} className="batch-line">
+                        <span className="batch-line-index" aria-hidden="true">{position + 1}</span>
+                        <span className="batch-line-url" title={line.url}>{line.url}</span>
+                        <input value={name} onChange={(event) => setFileNameOverrides((current) => ({ ...current, [line.url]: event.target.value }))} aria-label={t("File name for line {number}", { number: position + 1 })} aria-invalid={name.length > 0 && !isValidFileName(name)} placeholder={t("Enter a file name")} disabled={addLoading || batchLocked} />
+                        {progress && <span className={progress.queued ? "batch-line-status ok" : "batch-line-status failed"} role="status">{progress.queued ? t("Added") : progress.error}</span>}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>}
               <label htmlFor="add-directory">{t(localServer ? "Save folder" : "Save folder on Server")}</label>
               {localServer ? (
-                <div className="input-with-action"><input id="add-directory" value={newDirectory} readOnly title={newDirectory} placeholder={t("Choose a download folder")} aria-describedby="add-directory-help add-final-path" /><button ref={destinationButtonRef} type="button" className="button chooser-button" onClick={() => void chooseDestination()} disabled={addLoading || destinationPicking || Boolean(createdDownload)}>{destinationPicking ? t("Choosing…") : t("Choose…")}</button></div>
+                <div className="input-with-action"><input id="add-directory" value={newDirectory} readOnly title={newDirectory} placeholder={t("Choose a download folder")} aria-describedby="add-directory-help add-final-path" /><button ref={destinationButtonRef} type="button" className="button chooser-button" onClick={() => void chooseDestination()} disabled={addLoading || destinationPicking || Boolean(createdDownload) || batchLocked}>{destinationPicking ? t("Choosing…") : t("Choose…")}</button></div>
               ) : (
-                <input id="add-directory" className="server-directory-input" value={newDirectory} onChange={(event) => setNewDirectory(event.target.value)} placeholder={t("Enter an absolute folder path on the Server host.")} aria-describedby="add-directory-help add-final-path" aria-invalid={Boolean(newDirectory.trim()) && !isAbsoluteServerFolder(newDirectory)} autoComplete="off" spellCheck={false} disabled={addLoading || Boolean(createdDownload)} required />
+                <input id="add-directory" className="server-directory-input" value={newDirectory} onChange={(event) => setNewDirectory(event.target.value)} placeholder={t("Enter an absolute folder path on the Server host.")} aria-describedby="add-directory-help add-final-path" aria-invalid={Boolean(newDirectory.trim()) && !isAbsoluteServerFolder(newDirectory)} autoComplete="off" spellCheck={false} disabled={addLoading || Boolean(createdDownload) || batchLocked} required />
               )}
               <p id="add-directory-help" className="add-field-help">{localServer ? t(downloadDirectory ? "Uses your default download folder." : "Defaults to this Mac's Downloads folder.") : t("The Server at {server} writes downloads to this folder on its own filesystem.", { server })}</p>
               <p className="add-field-help">{t("If a name is already in use, Nexum adds a number to keep existing files safe.")}</p>
-              <p id="add-final-path" className="add-final-path">{t("Destination")}: <output>{destinationPreview || t(localServer ? "Choose a folder and file name" : "Enter a Server folder and file name")}</output></p>
+              <p id="add-final-path" className="add-final-path">{t("Destination")}: <output>{batchMode ? t("{count} tasks to the folder above", { count: sourceLines.length }) : destinationPreview || t(localServer ? "Choose a folder and file name" : "Enter a Server folder and file name")}</output></p>
               {addError && <p className="form-error" role="alert">{addError}</p>}
               {createdDownload && <p className="add-field-help">{t("This download is already created. Retry queueing, or close this window and queue it from Downloads.")}</p>}
-              <div className="modal-actions"><button type="button" className="button" onClick={closeAdd} disabled={addLoading || destinationPicking}>{t("Cancel")}</button><button type="submit" className="button primary" disabled={!canConnect || addLoading || destinationPicking || ftpCreateError !== null || nameProbePending || !newSource.trim() || !newDirectory || !newFileName}>{addLoading ? t(createdDownload ? "Queueing…" : "Adding…") : createdDownload ? t("Retry queueing") : nameProbePending ? t("Checking name…") : t("Add and Queue")}</button></div>
+              <div className="modal-actions"><button type="button" className="button" onClick={closeAdd} disabled={addLoading || destinationPicking}>{t("Cancel")}</button><button type="submit" className="button primary" disabled={!canConnect || addLoading || destinationPicking || ftpCreateError !== null || !newSource.trim() || !newDirectory || (batchMode ? false : nameProbePending || !newFileName)}>{addLoading ? t(createdDownload ? "Queueing…" : "Adding…") : batchMode ? (batchLocked ? t("Retry adding") : t("Add {count} tasks", { count: sourceLines.length })) : createdDownload ? t("Retry queueing") : nameProbePending ? t("Checking name…") : t("Add and Queue")}</button></div>
             </form>
           </section>
         </div>
@@ -1382,11 +1530,13 @@ function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume
   const progress = taskProgress(task);
   const name = taskDisplayName(task) ?? t("Download");
   const detail = transferDetail(task, t);
+  const fileMissing = showsFileMissing(task);
   const selectionLabel = (progress === null
     ? t("Select {name}, {state}, progress unknown", { name, state: taskStateLabel(task.state, t) })
     : t("Select {name}, {state}, {percent} percent complete", { name, state: taskStateLabel(task.state, t), percent: Math.round(progress) }))
     + (detail ? `, ${detail}` : "")
-    + (task.error ? t(", error: {error}", { error: task.error }) : "");
+    + (task.error ? t(", error: {error}", { error: task.error }) : "")
+    + (fileMissing ? t(", file missing") : "");
   const handleSelectionKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.closest(".task-list")?.querySelectorAll<HTMLButtonElement>(".task-row-main") ?? []);
@@ -1399,7 +1549,7 @@ function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume
   };
   return <article className={`task-row ${selected ? "selected" : ""}`} data-task-id={task.id}>
     <button type="button" className="task-row-main" onClick={onSelect} onKeyDown={handleSelectionKeyDown} aria-pressed={selected} aria-label={selectionLabel}>
-      <span className="task-row-heading"><strong>{name}</strong><span className={`state-badge state-${task.state.toLowerCase()}`}>{taskStateLabel(task.state, t)}</span></span><span className="task-source" title={task.source}>{task.source}</span><span className="progress-track" aria-hidden="true"><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></span>
+      <span className="task-row-heading"><strong>{name}</strong><span className="task-row-badges"><span className={`state-badge state-${task.state.toLowerCase()}`}>{taskStateLabel(task.state, t)}</span>{fileMissing && <span className="state-badge state-file-missing">{t("File missing")}</span>}</span></span><span className="task-source" title={task.source}>{task.source}</span><span className="progress-track" aria-hidden="true"><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></span>
     </button>
     <div className="task-row-footer">
       <div className="task-row-meta"><span>{formatBytes(task.downloaded_bytes)} / {formatBytesMaybe(task.total_bytes, t)}{detail ? ` · ${detail}` : ""}</span><span className="task-destination" title={task.destination}>{task.destination}</span></div>
@@ -1472,7 +1622,7 @@ function NotificationsView({ notifications, locale, server, tasks, onDownloads, 
   </div>;
 }
 
-function SettingsView({ category, mode, modeDraft, server, serverDraft, settingsReady, settingsBusy, connection, refreshSeconds, language, downloadDirectoryDraft, defaultDirectoryPicking, onCategory, onModeChange, onServerChange, onRefreshSecondsChange, onLanguageChange, onDownloadDirectoryChange, onChooseDefaultDirectory, onApply, onCredentialChanged }: {
+function SettingsView({ category, mode, modeDraft, server, serverDraft, settingsReady, settingsBusy, connection, refreshSeconds, language, dockProgress, downloadDirectoryDraft, defaultDirectoryPicking, onCategory, onModeChange, onServerChange, onRefreshSecondsChange, onLanguageChange, onDockProgressChange, onDownloadDirectoryChange, onChooseDefaultDirectory, onApply, onCredentialChanged }: {
   category: SettingsCategory;
   mode: ConnectionMode;
   modeDraft: ConnectionMode;
@@ -1483,6 +1633,7 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
   connection: ConnectionState;
   refreshSeconds: number;
   language: LanguagePreference;
+  dockProgress: boolean;
   downloadDirectoryDraft: string | null;
   defaultDirectoryPicking: boolean;
   onCategory: (category: SettingsCategory) => void;
@@ -1492,6 +1643,7 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
   onServerChange: (value: string) => void;
   onRefreshSecondsChange: (value: number) => void;
   onLanguageChange: (value: LanguagePreference) => void;
+  onDockProgressChange: (value: boolean) => void;
   onApply: () => void;
   onCredentialChanged: () => void;
 }) {
@@ -1522,6 +1674,12 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
           <p className="field-help">{t("Connect to a specified download service, including one running separately on this Mac. Switching modes keeps each service's downloads.")}</p>
         </>}
         <button className="button primary" onClick={onApply} disabled={settingsBusy || !settingsReady}>{t("Save settings")}</button>
+      </div>
+      <div className="settings-card">
+        <span className="eyebrow">{t("Dock")}</span><h2>{t("Dock progress indicator")}</h2>
+        <label className="settings-check"><input type="checkbox" checked={dockProgress} onChange={(event) => onDockProgressChange(event.target.checked)} disabled={settingsBusy || !settingsReady} />{t("Show download progress on the Dock icon")}</label>
+        <p className="field-help">{t("The ring mirrors the combined progress of active downloads and clears when they finish; downloads keep running after you close the window. macOS only.")}</p>
+        <p className="field-help">{t("Dock progress changes are saved immediately.")}</p>
       </div>
       {mode === "external" && modeDraft === "external" && <CredentialSettings key={server} server={server} serverDraft={serverDraft} settingsReady={settingsReady && !settingsBusy} onCredentialChanged={onCredentialChanged} />}
     </SettingsDetail>;

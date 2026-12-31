@@ -5706,7 +5706,11 @@ fn sigterm_exits_cleanly_and_persisted_state_stays_recoverable() {
     );
     drop(repository);
 
-    stop_tx.send(()).unwrap();
+    // A SendError here means the fixture thread already exited on its own:
+    // the server's death closed the connection, its next paced write failed,
+    // and the thread left the loop — so there is nothing left to stop. The
+    // join below still asserts the thread exited without panicking.
+    let _ = stop_tx.send(());
     fixture.join().unwrap();
 }
 
