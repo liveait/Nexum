@@ -1,6 +1,8 @@
 // Prevents additional console window on Windows in debug mode.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod dock_progress;
 mod download_metadata;
 mod download_target;
 
@@ -38,6 +40,10 @@ struct DesktopSettings {
     /// Backend-owned version recorded on first save or explicit upgrade acknowledgement.
     #[serde(default)]
     last_seen_version: Option<String>,
+    /// MOTRIX_REVIEW item 15: show aggregate download progress on the Dock icon.
+    /// macOS only; other platforms ignore it. Default off.
+    #[serde(default)]
+    dock_progress: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -60,6 +66,7 @@ impl Default for DesktopSettings {
             language: DesktopLanguage::System,
             download_directory: None,
             last_seen_version: None,
+            dock_progress: false,
         }
     }
 }
@@ -176,6 +183,19 @@ fn write_settings_at(path: &Path, settings: &DesktopSettings) -> Result<(), Stri
 fn load_settings(state: tauri::State<'_, Arc<DesktopRuntime>>) -> DesktopSettings {
     state.settings()
 }
+
+/// Sets or clears the Dock-icon download progress ring (Wave 7, MOTRIX_REVIEW
+/// item 15). `None` clears. The AppKit dock-tile APIs are main-thread only, so
+/// the work is hopped there; on other platforms this is a no-op.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn set_dock_progress(app: AppHandle, progress: Option<f64>) {
+    let _ = app.run_on_main_thread(move || dock_progress::set(progress));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn set_dock_progress(_app: AppHandle, _progress: Option<f64>) {}
 
 #[tauri::command]
 fn save_settings(
@@ -797,6 +817,7 @@ fn main() {
             get_upgrade_info,
             acknowledge_upgrade,
             open_project_link,
+            set_dock_progress,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Nexum desktop");

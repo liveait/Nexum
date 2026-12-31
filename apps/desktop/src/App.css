@@ -741,6 +741,21 @@ input::placeholder {
   letter-spacing: -0.02em;
 }
 
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  cursor: pointer;
+}
+
+.settings-check input {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .inspector-progress {
   margin: 24px 0;
 }
