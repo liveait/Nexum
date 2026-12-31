@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import { verifyIcnsContainer, verifyIconContainer } from "./verify-icon-container.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const sourcePath = "assets/brand/icon-graphite-v1.png";
+const sourcePath = "assets/brand/icon-stream-v2.png";
 const source = join(root, sourcePath);
-const markSourcePath = "assets/brand/nexum-mark.png";
+const markSourcePath = "assets/brand/nexum-mark-v2.png";
 const markSource = join(root, markSourcePath);
 const desktop = join(root, "apps/desktop");
 const icons = join(desktop, "src-tauri/icons");

@@ -1,15 +1,15 @@
 {
-  "source": "assets/brand/icon-graphite-v1.png",
-  "source_sha256": "6dd6608d8b9bd67fbca249470e235dcee1b495344e69f8828508f12300f07e4f",
+  "source": "assets/brand/icon-stream-v2.png",
+  "source_sha256": "320fed88b03a22323ff108546b14bd0f49780c019ae2510f636023b54cad1216",
   "source_dimensions": [
-    1254,
-    1254
+    1024,
+    1024
   ],
-  "mark_source": "assets/brand/nexum-mark.png",
-  "mark_source_sha256": "9678c621f4a7a232db7875ccf5be87be0c48413e40e5ad6d9591582455e95c1e",
+  "mark_source": "assets/brand/nexum-mark-v2.png",
+  "mark_source_sha256": "cb12b719e98e5f5cce1b1be53807b43af59320a789cefc33922ce29928c4d707",
   "mark_source_dimensions": [
-    1254,
-    1254
+    1024,
+    1024
   ],
   "tauri_cli": "tauri-cli 2.11.5",
   "generation_command": "node scripts/generate-brand-icons.mjs",
@@ -34,15 +34,15 @@
     1024
   ],
   "outputs": {
-    "apps/desktop/src-tauri/icons/apple-touch-icon.png": "5b33083cbadc10807f52ea1bfaabc124f8dd8d1fc8eaf06ffdce14a18ad64faa",
-    "apps/desktop/src-tauri/icons/brand-mark.png": "a252849a588feadbfb9803db5f224c163069f78158732d68addcf0fcc4c0a0a8",
-    "apps/desktop/src-tauri/icons/icon-1024.png": "f0ff2ffa09fae7e834d7356f9ea1049b9b0a9b5d519ce1dfed9bdc7e811aff82",
-    "apps/desktop/src-tauri/icons/icon.icns": "3bfcc0b57b729fa13935b3c1816c36e73c96de5a11097828f58950980f8eef08",
-    "apps/desktop/src-tauri/icons/icon.ico": "4dfac00520fa9e57613af74f383832ab9445d7023f1527213a92739c3d6f022e",
-    "apps/desktop/src-tauri/icons/icon.png": "f33afb54aa0984f55df8b76cd5b65950671984fef021f8d605fe399a410ef5a0",
-    "apps/extension/icons/nexum-128.png": "f33afb54aa0984f55df8b76cd5b65950671984fef021f8d605fe399a410ef5a0",
-    "apps/extension/icons/nexum-16.png": "564eba8cd8c35168d144b19f6b0c0280f77a9bb596447917f0c2525bf237e17c",
-    "apps/extension/icons/nexum-32.png": "26951537d79e60d8f04e8f567d61440e431404fc08e960f18a6cc220b5691232",
-    "apps/extension/icons/nexum-48.png": "af4910dfae010d44565787dfa5639e94e6845b5cf521bb23f51fadd4b7c0c9f0"
+    "apps/desktop/src-tauri/icons/apple-touch-icon.png": "eaa478324e5fef1d8454400aab4a09d5fe0225d539c7d11fe03969445b6e2d59",
+    "apps/desktop/src-tauri/icons/brand-mark.png": "b62a37486085b7030b1b17555b5c3956d6f7461c77a597385846cbf7152f9923",
+    "apps/desktop/src-tauri/icons/icon-1024.png": "852e17de494194a5cfb0c5eedc97337bf83488a98a2de298becee4dad81202e9",
+    "apps/desktop/src-tauri/icons/icon.icns": "4727d21972d5c3dc5439ec0cf4d8f57666326a87865c76e8c1f7fe6a6956d916",
+    "apps/desktop/src-tauri/icons/icon.ico": "fee34283334dd1cb77e2b02c6451674dc164dbade46fdc18a4fa8ab6f47110e6",
+    "apps/desktop/src-tauri/icons/icon.png": "1c4014d2f812751e0b6e7a83dd46cb6f4bc5fe08490a2ef249bcb42d532102bd",
+    "apps/extension/icons/nexum-128.png": "1c4014d2f812751e0b6e7a83dd46cb6f4bc5fe08490a2ef249bcb42d532102bd",
+    "apps/extension/icons/nexum-16.png": "2476e5c3ab3f3870f1b6717c597410e33e2fdd4e743953ad340d745277650b5b",
+    "apps/extension/icons/nexum-32.png": "2ee11ec93873b4511bf7df94587315b9fcbd11f2cbd7a765f44dc66b7fbd5b10",
+    "apps/extension/icons/nexum-48.png": "4508ec7e2d1d165a4c4654a9a80c7912e858550a1fd7cbfc2a9e605a8cb449db"
   }
 }
