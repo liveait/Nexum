@@ -1296,20 +1296,58 @@ fn standalone_cli_falls_back_to_fourth_tracker_peer_and_never_attempts_fifth() {
     third_peer_worker.join().unwrap();
     fourth_peer_worker.join().unwrap();
     let events = events_rx.try_iter().collect::<Vec<_>>();
+    // The Server attempts tracker peers one at a time: each fetch owns its
+    // socket until it returns, so the client closes peer i before connecting
+    // to peer i+1. The fixtures emit Accepted/Closed from their own threads,
+    // though, and a Closed(i) emission only happens once that thread observes
+    // the EOF — under load it can lag behind Accepted(i+1), which fires the
+    // moment the next connect lands. Cross-thread emission order is not
+    // causally tied to client progress, so assert the guaranteed properties
+    // instead of the raw interleaving: attempts happen strictly in order (a
+    // fixture emits Accepted(i) before its handshake reply, which the client
+    // must complete before connecting onward), each peer closes exactly once
+    // (workers are joined before collection), and each close follows its own
+    // accept (same-thread program order). The fifth-peer protections are
+    // asserted below.
+    let accepted = events
+        .iter()
+        .filter_map(|event| match event {
+            PeerEvent::Accepted(index) => Some(*index),
+            PeerEvent::Closed(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let mut closed = events
+        .iter()
+        .filter_map(|event| match event {
+            PeerEvent::Accepted(_) => None,
+            PeerEvent::Closed(index) => Some(*index),
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        events,
-        vec![
-            PeerEvent::Accepted(1),
-            PeerEvent::Closed(1),
-            PeerEvent::Accepted(2),
-            PeerEvent::Closed(2),
-            PeerEvent::Accepted(3),
-            PeerEvent::Closed(3),
-            PeerEvent::Accepted(4),
-            PeerEvent::Closed(4),
-        ],
-        "Tracker peers must be attempted and closed sequentially, with at most four attempts"
+        accepted,
+        vec![1, 2, 3, 4],
+        "Tracker peers must be attempted in order, with at most four attempts"
     );
+    closed.sort_unstable();
+    assert_eq!(
+        closed,
+        vec![1, 2, 3, 4],
+        "Every attempted tracker peer must be closed exactly once"
+    );
+    for index in 1..=4 {
+        let accepted_at = events
+            .iter()
+            .position(|event| *event == PeerEvent::Accepted(index))
+            .expect("Accepted event asserted above");
+        let closed_at = events
+            .iter()
+            .position(|event| *event == PeerEvent::Closed(index))
+            .expect("Closed event asserted above");
+        assert!(
+            accepted_at < closed_at,
+            "peer {index} must close only after its accept"
+        );
+    }
     assert!(
         events
             .iter()
