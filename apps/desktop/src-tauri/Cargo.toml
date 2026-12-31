@@ -29,6 +29,31 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.7", default-features = false }
 security-framework-sys = { version = "2.17", default-features = false }
+# Dock-icon download progress (Wave 7). These resolve to the versions tauri and
+# muda already pin in the workspace lockfile, so no new crates are introduced.
+# Default features stay off (as muda consumes them) to keep the transitive set
+# minimal — app-kit's `default` pulls in all of AppKit, and core-graphics'
+# `default` pulls objc2-metal.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSGeometry",
+    "std",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSControl",
+    "NSDockTile",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageView",
+    "NSResponder",
+    "NSView",
+    "objc2-core-graphics",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "CGContext",
+] }
 
 [lib]
 name = "desktop_lib"

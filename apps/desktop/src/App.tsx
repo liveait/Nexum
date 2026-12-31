@@ -9,6 +9,7 @@ import { isConnectionReady, type ConnectionMode, type ManagedConnectionStatus } 
 import { addDownload, addDownloads, addFtpDownload, invokeTaskCommand, type CreatedDownload, type TaskCommand } from "./taskCommands";
 import { valueForContext, type ContextValue, type TaskContext } from "./taskContext";
 import { showsFileMissing, taskDisplayName } from "./taskPresentation";
+import { aggregateDockProgress } from "./dockProgress";
 import { openProjectLink, readAboutVersion, type AboutVersion, type ProjectLink } from "./aboutContent";
 import { EMPTY_UPGRADE_NOTICE, UpgradeNoticeController, type UpgradeNoticeState } from "./upgradeNotice";
 import { FirstRunNoticeController } from "./firstRunNotice";
@@ -53,6 +54,7 @@ interface DesktopSettings {
   server: string;
   refresh_interval_secs: number;
   language: LanguagePreference;
+  dock_progress: boolean;
 }
 
 type Section = "dashboard" | "downloads" | "trackers" | "plugins" | "notifications" | "settings";
@@ -324,8 +326,10 @@ export default function App() {
   const [defaultDirectoryPicking, setDefaultDirectoryPicking] = useState(false);
   const [serverDraft, setServerDraft] = useState(DEFAULT_SERVER);
   const [refreshSeconds, setRefreshSeconds] = useState(5);
-  const savedSettings = useRef({ mode: "managed" as ConnectionMode, server: DEFAULT_SERVER, refresh_interval_secs: 5, download_directory: null as string | null });
+  const savedSettings = useRef({ mode: "managed" as ConnectionMode, server: DEFAULT_SERVER, refresh_interval_secs: 5, download_directory: null as string | null, dock_progress: false });
   const [language, setLanguage] = useState<LanguagePreference>("system");
+  const [dockProgress, setDockProgress] = useState(false);
+  const lastDockPercent = useRef<number | null>(null);
   const savedLanguage = useRef<LanguagePreference>("system");
   const [settingsBusy, setSettingsBusy] = useState(false);
   const canConnect = !settingsBusy && isConnectionReady(mode, connectionStatus);
@@ -504,7 +508,8 @@ export default function App() {
     setDownloadDirectoryDraft(settings.download_directory);
     setServerDraft(address);
     setRefreshSeconds(settings.refresh_interval_secs);
-    savedSettings.current = { mode: settings.mode, server: address, refresh_interval_secs: settings.refresh_interval_secs, download_directory: settings.download_directory };
+    setDockProgress(settings.dock_progress);
+    savedSettings.current = { mode: settings.mode, server: address, refresh_interval_secs: settings.refresh_interval_secs, download_directory: settings.download_directory, dock_progress: settings.dock_progress };
     savedLanguage.current = settings.language;
     setLanguage(settings.language);
   };
@@ -535,6 +540,18 @@ export default function App() {
     void controller.load();
     return () => { controller.dispose(); firstRunController.current = null; };
   }, [settingsReady]);
+
+  // Dock-icon progress ring (Wave 7, MOTRIX_REVIEW item 15): mirrors the
+  // aggregate of active downloads and is only sent when the rounded value
+  // changes, so idle refresh ticks stay quiet.
+  const dockPercent = aggregateDockProgress(dockProgress, tasks);
+  useEffect(() => {
+    if (!settingsReady) return;
+    if (lastDockPercent.current === dockPercent) return;
+    lastDockPercent.current = dockPercent;
+    void invoke("set_dock_progress", { progress: dockPercent === null ? null : dockPercent / 100 })
+      .catch(() => { /* The Dock ring is best-effort; never break the app over it. */ });
+  }, [dockPercent, settingsReady]);
 
   useEffect(() => {
     if (!settingsReady) return undefined;
@@ -971,7 +988,7 @@ export default function App() {
     setCredentialRevision((current) => current + 1);
     setConnectionStatus(null);
     try {
-      const next = { mode: modeDraft, server: nextServer || DEFAULT_SERVER, refresh_interval_secs: refreshSeconds, download_directory: downloadDirectoryDraft };
+      const next = { mode: modeDraft, server: nextServer || DEFAULT_SERVER, refresh_interval_secs: refreshSeconds, download_directory: downloadDirectoryDraft, dock_progress: savedSettings.current.dock_progress };
       await invoke("save_settings", { settings: { ...next, language: savedLanguage.current } });
       acceptSettings(await invoke<DesktopSettings>("load_settings"));
       setConnectionStatus(await invoke<ManagedConnectionStatus>("connection_status", {}));
@@ -1000,6 +1017,25 @@ export default function App() {
       savedLanguage.current = next;
     } catch (caught) {
       setLanguage(previous);
+      pushNotification({ raw: errorMessage(caught, t) }, "error");
+    } finally {
+      settingsSaveInFlight.current = false;
+      setSettingsBusy(false);
+    }
+  };
+
+  // The Dock ring is an immediate-save preference, like the language choice.
+  const changeDockProgress = async (next: boolean): Promise<void> => {
+    if (next === dockProgress || settingsSaveInFlight.current || !settingsReady) return;
+    const previous = savedSettings.current.dock_progress;
+    settingsSaveInFlight.current = true;
+    setSettingsBusy(true);
+    setDockProgress(next);
+    try {
+      await invoke("save_settings", { settings: { ...savedSettings.current, dock_progress: next, language: savedLanguage.current } });
+      savedSettings.current.dock_progress = next;
+    } catch (caught) {
+      setDockProgress(previous);
       pushNotification({ raw: errorMessage(caught, t) }, "error");
     } finally {
       settingsSaveInFlight.current = false;
@@ -1323,7 +1359,7 @@ export default function App() {
         {section === "trackers" && <UnavailableView icon="trackers" title={t("Trackers")} description={t("Tracker discovery and health checks will appear here when the BitTorrent engine is connected.")} />}
         {section === "plugins" && <UnavailableView icon="plugins" title={t("Plugins")} description={t("The plugin manager is currently a runtime foundation. Executable providers and a plugin catalog are planned.")} />}
         {section === "notifications" && <NotificationsView notifications={notifications} locale={effectiveLocale} server={server} tasks={tasks} onDownloads={() => selectSection("downloads")} onOpenTask={openNotificationTask} onClear={(id) => setNotifications((current) => current.filter((item) => item.id !== id))} onClearAll={() => setNotifications([])} />}
-        {section === "settings" && <SettingsView category={settingsCategory} mode={mode} modeDraft={modeDraft} server={externalServer} serverDraft={serverDraft} settingsReady={settingsReady} settingsBusy={settingsBusy} connection={connection} refreshSeconds={refreshSeconds} language={language} downloadDirectoryDraft={downloadDirectoryDraft} defaultDirectoryPicking={defaultDirectoryPicking} onCategory={setSettingsCategory} onModeChange={setModeDraft} onServerChange={setServerDraft} onRefreshSecondsChange={setRefreshSeconds} onLanguageChange={(next) => void changeLanguage(next)} onDownloadDirectoryChange={setDownloadDirectoryDraft} onChooseDefaultDirectory={() => void chooseDefaultDirectory()} onApply={() => void applyServer()} onCredentialChanged={() => setCredentialRevision((current) => current + 1)} />}
+        {section === "settings" && <SettingsView category={settingsCategory} mode={mode} modeDraft={modeDraft} server={externalServer} serverDraft={serverDraft} settingsReady={settingsReady} settingsBusy={settingsBusy} connection={connection} refreshSeconds={refreshSeconds} language={language} dockProgress={dockProgress} downloadDirectoryDraft={downloadDirectoryDraft} defaultDirectoryPicking={defaultDirectoryPicking} onCategory={setSettingsCategory} onModeChange={setModeDraft} onServerChange={setServerDraft} onRefreshSecondsChange={setRefreshSeconds} onLanguageChange={(next) => void changeLanguage(next)} onDockProgressChange={(next) => void changeDockProgress(next)} onDownloadDirectoryChange={setDownloadDirectoryDraft} onChooseDefaultDirectory={() => void chooseDefaultDirectory()} onApply={() => void applyServer()} onCredentialChanged={() => setCredentialRevision((current) => current + 1)} />}
       </section>
 
       <div className="sr-only" role="alert">{renderStatus(error, t)}</div>
@@ -1586,7 +1622,7 @@ function NotificationsView({ notifications, locale, server, tasks, onDownloads, 
   </div>;
 }
 
-function SettingsView({ category, mode, modeDraft, server, serverDraft, settingsReady, settingsBusy, connection, refreshSeconds, language, downloadDirectoryDraft, defaultDirectoryPicking, onCategory, onModeChange, onServerChange, onRefreshSecondsChange, onLanguageChange, onDownloadDirectoryChange, onChooseDefaultDirectory, onApply, onCredentialChanged }: {
+function SettingsView({ category, mode, modeDraft, server, serverDraft, settingsReady, settingsBusy, connection, refreshSeconds, language, dockProgress, downloadDirectoryDraft, defaultDirectoryPicking, onCategory, onModeChange, onServerChange, onRefreshSecondsChange, onLanguageChange, onDockProgressChange, onDownloadDirectoryChange, onChooseDefaultDirectory, onApply, onCredentialChanged }: {
   category: SettingsCategory;
   mode: ConnectionMode;
   modeDraft: ConnectionMode;
@@ -1597,6 +1633,7 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
   connection: ConnectionState;
   refreshSeconds: number;
   language: LanguagePreference;
+  dockProgress: boolean;
   downloadDirectoryDraft: string | null;
   defaultDirectoryPicking: boolean;
   onCategory: (category: SettingsCategory) => void;
@@ -1606,6 +1643,7 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
   onServerChange: (value: string) => void;
   onRefreshSecondsChange: (value: number) => void;
   onLanguageChange: (value: LanguagePreference) => void;
+  onDockProgressChange: (value: boolean) => void;
   onApply: () => void;
   onCredentialChanged: () => void;
 }) {
@@ -1636,6 +1674,11 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
           <p className="field-help">{t("Connect to a specified download service, including one running separately on this Mac. Switching modes keeps each service's downloads.")}</p>
         </>}
         <button className="button primary" onClick={onApply} disabled={settingsBusy || !settingsReady}>{t("Save settings")}</button>
+      </div>
+      <div className="settings-card">
+        <span className="eyebrow">{t("Dock")}</span><h2>{t("Dock progress indicator")}</h2>
+        <label className="settings-check"><input type="checkbox" checked={dockProgress} onChange={(event) => onDockProgressChange(event.target.checked)} disabled={settingsBusy || !settingsReady} />{t("Show download progress on the Dock icon")}</label>
+        <p className="field-help">{t("The ring mirrors the combined progress of active downloads and clears when they finish; downloads keep running after you close the window. macOS only.")}</p>
       </div>
       {mode === "external" && modeDraft === "external" && <CredentialSettings key={server} server={server} serverDraft={serverDraft} settingsReady={settingsReady && !settingsBusy} onCredentialChanged={onCredentialChanged} />}
     </SettingsDetail>;
