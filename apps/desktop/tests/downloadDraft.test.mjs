@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, suggestedFileName } from "../src/downloadDraft.ts";
+import { batchFileNames, hasHardLineBreak, isFtpSource, isHttpSource, isValidFileName, numberedFileName, parseSourceLines, suggestedFileName } from "../src/downloadDraft.ts";
 import * as draft from "../src/downloadDraft.ts";
 
 test("FTP queue retries bypass create-only capability and credential checks", () => {
@@ -73,4 +73,38 @@ test("URL textarea hard line breaks are rejected", () => {
   assert.equal(isHttpSource("https:example.com/a.zip"), false);
   assert.equal(isHttpSource("https:///example.com/a.zip"), false);
   assert.equal(isHttpSource("https://example.com/a.zip\nhttps://example.com/b.zip"), false);
+});
+
+test("parseSourceLines keeps raw line indices so per-line edits stay attached", () => {
+  assert.deepEqual(parseSourceLines("https://a.example/one.zip\n\n  https://b.example/two.zip  \r\nhttps://c.example/\n"), [
+    { index: 0, url: "https://a.example/one.zip" },
+    { index: 2, url: "https://b.example/two.zip" },
+    { index: 3, url: "https://c.example/" },
+  ]);
+  assert.deepEqual(parseSourceLines(""), []);
+  assert.deepEqual(parseSourceLines("  \n\t\n"), []);
+});
+
+test("numberedFileName inserts the position before the extension and covers stem-less names", () => {
+  assert.equal(numberedFileName("cat.jpg", 1), "cat-1.jpg");
+  assert.equal(numberedFileName("report.tar.gz", 12), "report.tar-12.gz");
+  assert.equal(numberedFileName("archive", 3), "archive-3");
+  assert.equal(numberedFileName("", 2), "download-2");
+  // A leading dot starts a hidden file's name; a trailing dot is not an extension.
+  assert.equal(numberedFileName(".gitignore", 1), ".gitignore-1");
+  assert.equal(numberedFileName("trailing.", 4), "trailing.-4");
+  for (const [name, position] of [["cat.jpg", 1], ["report.tar.gz", 12], ["archive", 3], ["", 2], [".gitignore", 1]]) {
+    assert.equal(isValidFileName(numberedFileName(name, position)), true);
+  }
+});
+
+test("batchFileNames keeps overrides winning over numbering and numbers in link order", () => {
+  const lines = parseSourceLines("https://a.example/cat.jpg\nhttps://b.example/dog.jpg\nhttps://c.example/no-ext\n\nhttps://e.example/");
+  assert.deepEqual(batchFileNames(lines, {}, false), ["cat.jpg", "dog.jpg", "no-ext", ""]);
+  assert.deepEqual(batchFileNames(lines, {}, true), ["cat-1.jpg", "dog-2.jpg", "no-ext-3", "download-4"]);
+  // Overrides key on the raw line index (line 4 here is index 4) and survive numbering.
+  assert.deepEqual(batchFileNames(lines, { 4: "last.zip" }, true), ["cat-1.jpg", "dog-2.jpg", "no-ext-3", "last.zip"]);
+  assert.deepEqual(batchFileNames(lines, { 0: "My Photo.png" }, false), ["My Photo.png", "dog.jpg", "no-ext", ""]);
+  // An empty override falls back to the suggestion instead of blanking the name.
+  assert.equal(batchFileNames(lines, { 0: "" }, true)[0], "cat-1.jpg");
 });

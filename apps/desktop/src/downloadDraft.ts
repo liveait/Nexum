@@ -89,3 +89,51 @@ export function isValidFileName(name: string): boolean {
 export function hasHardLineBreak(source: string): boolean {
   return /[\r\n]/.test(source);
 }
+
+export interface SourceLine {
+  /** Raw textarea line index (0-based, blank lines included) so per-line filename edits stay attached to their line. */
+  index: number;
+  /** Trimmed, non-empty URL text. */
+  url: string;
+}
+
+/** Splits the source textarea into non-empty trimmed lines, keeping raw line indices. */
+export function parseSourceLines(source: string): SourceLine[] {
+  return source
+    .split(/\r?\n/)
+    .map((url, index) => ({ index, url: url.trim() }))
+    .filter((line) => line.url.length > 0);
+}
+
+function splitFileNameStem(name: string): { stem: string; extension: string } {
+  const dot = name.lastIndexOf(".");
+  // A leading dot starts a hidden file's name, a trailing dot is not an extension.
+  if (dot <= 0 || dot === name.length - 1) return { stem: name, extension: "" };
+  return { stem: name.slice(0, dot), extension: name.slice(dot) };
+}
+
+/** Sequential name for a link: its own suggested stem (or "download") with the 1-based position before the extension. */
+export function numberedFileName(name: string, position: number): string {
+  const { stem, extension } = splitFileNameStem(name);
+  return `${stem || "download"}-${position}${extension}`;
+}
+
+/**
+ * Effective filename per parsed line. An explicit per-line override always wins
+ * (it survives numbering and partial failures); with numbering on, lines
+ * without an override get `{stem}-{position}`; otherwise the URL suggestion,
+ * which may be empty and then needs manual input.
+ */
+export function batchFileNames(
+  lines: SourceLine[],
+  overrides: Record<number, string>,
+  numbering: boolean,
+  protocol: DownloadProtocol = "http",
+): string[] {
+  return lines.map((line, position) => {
+    const override = overrides[line.index];
+    if (override !== undefined && override.length > 0) return override;
+    const suggested = suggestedFileName(line.url, protocol);
+    return numbering ? numberedFileName(suggested || "download", position + 1) : suggested;
+  });
+}

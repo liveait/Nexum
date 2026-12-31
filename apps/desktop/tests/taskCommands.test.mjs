@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addDownload, addFtpDownload, invokeTaskCommand } from "../src/taskCommands.ts";
+import { addDownload, addDownloads, addFtpDownload, invokeTaskCommand } from "../src/taskCommands.ts";
 import { taskDisplayName } from "../src/taskPresentation.ts";
 
 test("adding a download lets the backend choose its ID and destination before queueing", async () => {
@@ -166,4 +166,95 @@ test("download titles use destination filename, then source filename or host", (
   assert.equal(taskDisplayName({ destination: "", source: "https://example.com/%E6%8A%A5%E5%91%8A.zip" }), "报告.zip");
   assert.equal(taskDisplayName({ destination: "", source: "https://example.com/" }), "example.com");
   assert.equal(taskDisplayName({ destination: "/", source: "magnet:?xt=abc" }), null);
+});
+
+test("batch add creates and queues every line in order with its own ID", async () => {
+  const calls = [];
+  let creates = 0;
+  const invoke = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "task_create") { creates += 1; return { id: `batch-id-${creates}`, destination: `/tmp/${args.filename}` }; }
+    return true;
+  };
+  const seen = [];
+  const results = await addDownloads(invoke, [
+    { key: "0", source: "https://example.com/a.zip", filename: "a.zip", directory: "/tmp" },
+    { key: "4", source: "https://example.com/b.zip", filename: "b.zip", directory: "/tmp" },
+  ], { onCreated: (key, created) => { seen.push([key, created.id]); } });
+  assert.deepEqual(results.map((r) => [r.key, r.queued, r.created?.id, r.error]), [
+    ["0", true, "batch-id-1", undefined],
+    ["4", true, "batch-id-2", undefined],
+  ]);
+  assert.deepEqual(seen, [["0", "batch-id-1"], ["4", "batch-id-2"]]);
+  assert.deepEqual(calls, [
+    { command: "task_create", args: { source: "https://example.com/a.zip", filename: "a.zip", directory: "/tmp" } },
+    { command: "task_queue", args: { taskId: "batch-id-1" } },
+    { command: "task_create", args: { source: "https://example.com/b.zip", filename: "b.zip", directory: "/tmp" } },
+    { command: "task_queue", args: { taskId: "batch-id-2" } },
+  ]);
+});
+
+test("a batch line whose create fails is reported without blocking the other lines", async () => {
+  const calls = [];
+  const failure = new Error("disk on fire");
+  const results = await addDownloads(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "task_create" && args.filename === "bad.zip") throw failure;
+    if (command === "task_create") return { id: `ok-${args.filename}`, destination: `/tmp/${args.filename}` };
+    return true;
+  }, [
+    { key: "0", source: "https://example.com/a.zip", filename: "a.zip", directory: "/tmp" },
+    { key: "1", source: "https://example.com/bad.zip", filename: "bad.zip", directory: "/tmp" },
+    { key: "2", source: "https://example.com/c.zip", filename: "c.zip", directory: "/tmp" },
+  ]);
+  assert.deepEqual(results.map((r) => [r.key, r.queued]), [["0", true], ["1", false], ["2", true]]);
+  assert.equal(results[1].error, failure);
+  assert.equal(results[1].created, null);
+  assert.equal(calls[1].args.taskId, "ok-a.zip");
+  assert.equal(calls[4].args.taskId, "ok-c.zip");
+  assert.deepEqual(calls.map(({ command }) => command), ["task_create", "task_queue", "task_create", "task_create", "task_queue"]);
+});
+
+test("a batch retry requeues created lines from their retained IDs without recreating", async () => {
+  const calls = [];
+  let queueUnavailable = true;
+  const invoke = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "task_create") return { id: `created-${args.filename}`, destination: `/tmp/${args.filename}` };
+    if (queueUnavailable && args.taskId === "created-b.zip") throw new Error("queue unavailable");
+    return true;
+  };
+  const created = {};
+  const options = { created, onCreated: (key, value) => { created[key] = value; } };
+  const requests = [
+    { key: "0", source: "https://example.com/a.zip", filename: "a.zip", directory: "/tmp" },
+    { key: "1", source: "https://example.com/b.zip", filename: "b.zip", directory: "/tmp" },
+  ];
+  const first = await addDownloads(invoke, requests, options);
+  assert.deepEqual(first.map((r) => [r.key, r.queued]), [["0", true], ["1", false]]);
+  assert.deepEqual(created, {
+    "0": { id: "created-a.zip", destination: "/tmp/a.zip" },
+    "1": { id: "created-b.zip", destination: "/tmp/b.zip" },
+  });
+  queueUnavailable = false;
+  const retry = await addDownloads(invoke, [requests[1]], options);
+  assert.deepEqual(retry.map((r) => [r.key, r.queued]), [["1", true]]);
+  assert.equal(calls.filter(({ command }) => command === "task_create").length, 2);
+  assert.deepEqual(calls.at(-1), { command: "task_queue", args: { taskId: "created-b.zip" } });
+});
+
+test("an invalidated batch attempt stops before processing further lines", async () => {
+  const calls = [];
+  let current = true;
+  const results = await addDownloads(async (command) => {
+    calls.push(command);
+    if (command === "task_create") { current = false; return { id: "old-id", destination: "/tmp/a.zip" }; }
+    return true;
+  }, [
+    { key: "0", source: "https://example.com/a.zip", filename: "a.zip", directory: "/tmp" },
+    { key: "1", source: "https://example.com/b.zip", filename: "b.zip", directory: "/tmp" },
+  ], { isCurrent: () => current });
+  assert.deepEqual(results.map((r) => [r.key, r.queued]), [["0", false]]);
+  assert.match(results[0].error.message, /connection changed/i);
+  assert.deepEqual(calls, ["task_create"]);
 });
