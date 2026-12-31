@@ -741,7 +741,11 @@ input::placeholder {
   letter-spacing: -0.02em;
 }
 
-.settings-check {
+/* Scoped under .settings-card so this row wins over the shared
+   `.settings-card label` / `.settings-card input` rules (display: grid,
+   width: 100%, min-height: 38px) on specificity — the same reason the batch
+   dialog scopes `.modal .add-numbering-toggle`. */
+.settings-card .settings-check {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -749,7 +753,7 @@ input::placeholder {
   cursor: pointer;
 }
 
-.settings-check input {
+.settings-card .settings-check input {
   width: auto;
   min-height: 0;
   margin: 0;

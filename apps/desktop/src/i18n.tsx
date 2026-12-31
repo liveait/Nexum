@@ -15,6 +15,7 @@ const zhCN = {
   "Dock progress indicator": "Dock 进度指示",
   "Show download progress on the Dock icon": "在 Dock 图标上显示下载进度",
   "The ring mirrors the combined progress of active downloads and clears when they finish; downloads keep running after you close the window. macOS only.": "圆环反映所有活动下载的综合进度，全部完成后自动清除；关闭窗口后下载仍在继续。仅限 macOS。",
+  "Dock progress changes are saved immediately.": "Dock 进度开关会立即保存。",
   "Default download folder": "默认下载文件夹",
   "System Downloads folder": "系统下载文件夹",
   "New downloads use this folder. You can choose another folder for an individual download.": "新下载使用此文件夹。也可以为单次下载另选文件夹。",
