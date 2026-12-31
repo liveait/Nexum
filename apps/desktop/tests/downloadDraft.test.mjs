@@ -102,9 +102,9 @@ test("batchFileNames keeps overrides winning over numbering and numbers in link 
   const lines = parseSourceLines("https://a.example/cat.jpg\nhttps://b.example/dog.jpg\nhttps://c.example/no-ext\n\nhttps://e.example/");
   assert.deepEqual(batchFileNames(lines, {}, false), ["cat.jpg", "dog.jpg", "no-ext", ""]);
   assert.deepEqual(batchFileNames(lines, {}, true), ["cat-1.jpg", "dog-2.jpg", "no-ext-3", "download-4"]);
-  // Overrides key on the raw line index (line 4 here is index 4) and survive numbering.
-  assert.deepEqual(batchFileNames(lines, { 4: "last.zip" }, true), ["cat-1.jpg", "dog-2.jpg", "no-ext-3", "last.zip"]);
-  assert.deepEqual(batchFileNames(lines, { 0: "My Photo.png" }, false), ["My Photo.png", "dog.jpg", "no-ext", ""]);
+  // Overrides key on the URL (not the line position) so an edit stays on its own link, and survive numbering.
+  assert.deepEqual(batchFileNames(lines, { "https://e.example/": "last.zip" }, true), ["cat-1.jpg", "dog-2.jpg", "no-ext-3", "last.zip"]);
+  assert.deepEqual(batchFileNames(lines, { "https://a.example/cat.jpg": "My Photo.png" }, false), ["My Photo.png", "dog.jpg", "no-ext", ""]);
   // An empty override falls back to the suggestion instead of blanking the name.
-  assert.equal(batchFileNames(lines, { 0: "" }, true)[0], "cat-1.jpg");
+  assert.equal(batchFileNames(lines, { "https://a.example/cat.jpg": "" }, true)[0], "cat-1.jpg");
 });

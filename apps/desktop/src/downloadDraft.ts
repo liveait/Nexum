@@ -91,7 +91,7 @@ export function hasHardLineBreak(source: string): boolean {
 }
 
 export interface SourceLine {
-  /** Raw textarea line index (0-based, blank lines included) so per-line filename edits stay attached to their line. */
+  /** Raw textarea line index (0-based, blank lines included); keys per-line progress and created-task records so they survive retry submits. */
   index: number;
   /** Trimmed, non-empty URL text. */
   url: string;
@@ -120,20 +120,20 @@ export function numberedFileName(name: string, position: number): string {
 
 /**
  * Effective filename per parsed line. An explicit per-line override always wins
- * (it survives numbering and partial failures); with numbering on, lines
- * without an override get `{stem}-{position}`; otherwise the URL suggestion,
+ * (keyed by URL, so inserting or deleting a line never migrates the name onto a
+ * different URL; it survives numbering and partial failures); with numbering on,
+ * lines without an override get `{stem}-{position}`; otherwise the URL suggestion,
  * which may be empty and then needs manual input.
  */
 export function batchFileNames(
   lines: SourceLine[],
-  overrides: Record<number, string>,
+  overrides: Record<string, string>,
   numbering: boolean,
-  protocol: DownloadProtocol = "http",
 ): string[] {
   return lines.map((line, position) => {
-    const override = overrides[line.index];
+    const override = overrides[line.url];
     if (override !== undefined && override.length > 0) return override;
-    const suggested = suggestedFileName(line.url, protocol);
+    const suggested = suggestedFileName(line.url);
     return numbering ? numberedFileName(suggested || "download", position + 1) : suggested;
   });
 }

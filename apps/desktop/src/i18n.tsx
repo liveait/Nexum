@@ -142,7 +142,7 @@ const zhCN = {
   "Download added and queued": "下载已添加并加入队列",
   "{name} added and queued": "{name} 已添加并加入队列",
   "{count} tasks added and queued": "{count} 个任务已添加并加入队列",
-  "Added {queued} of {total} tasks. Retry, or close this window and add the failed lines again.": "已添加 {total} 个任务中的 {queued} 个。请重试，或关闭本窗口后重新添加失败的行。",
+  "Added {queued} of {total} tasks. Retry, or queue the created tasks from the list and re-add the failed lines.": "已添加 {total} 个任务中的 {queued} 个。请重试，或从列表排队已创建的任务后重新添加失败的行。",
   "Add {count} tasks": "添加 {count} 个任务",
   "Retry adding": "重试添加",
   "Added": "已添加",

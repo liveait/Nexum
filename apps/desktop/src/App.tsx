@@ -356,7 +356,7 @@ export default function App() {
   const [newSource, setNewSource] = useState("");
   const [newDirectory, setNewDirectory] = useState("");
   const [newFileName, setNewFileName] = useState("");
-  const [fileNameOverrides, setFileNameOverrides] = useState<Record<number, string>>({});
+  const [fileNameOverrides, setFileNameOverrides] = useState<Record<string, string>>({});
   const [batchNumbering, setBatchNumbering] = useState(false);
   const [batchProgress, setBatchProgress] = useState<Record<number, BatchLineProgress>>({});
   // Created tasks per raw line index survive retry submits so a failed queue
@@ -388,8 +388,10 @@ export default function App() {
   const batchMode = sourceProtocol === "http" && sourceLines.length > 1;
   const batchNames = batchFileNames(sourceLines, fileNameOverrides, batchNumbering);
   const batchNameByIndex = new Map(sourceLines.map((line, position) => [line.index, batchNames[position]]));
-  const batchLocked = Object.keys(batchProgress).length > 0;
-  const batchNamesReady = sourceLines.every((line) => isValidFileName(batchNameByIndex.get(line.index) ?? ""));
+  // Lock only once a task actually exists (created or queued): a shifted line index can
+  // misroute retry submits only while batchCreated holds IDs. A batch whose every create
+  // failed protects nothing, so the source and folder stay editable to fix the cause.
+  const batchLocked = sourceLines.some((line) => batchProgress[line.index]?.queued) || Object.keys(batchCreated.current).length > 0;
   const destinationPreview = createdDownload?.destination ?? (localServer ? finalPath : remoteFinalPath);
   const addDialogRef = useRef<HTMLElement>(null);
   const addSourceRef = useRef<HTMLTextAreaElement>(null);
@@ -1166,7 +1168,7 @@ export default function App() {
           await refreshTasks();
           return;
         }
-        setAddError(t("Added {queued} of {total} tasks. Retry, or close this window and add the failed lines again.", { queued: queuedCount, total: sourceLines.length }));
+        setAddError(t("Added {queued} of {total} tasks. Retry, or queue the created tasks from the list and re-add the failed lines.", { queued: queuedCount, total: sourceLines.length }));
         await refreshTasks();
         return;
       }
@@ -1377,7 +1379,7 @@ export default function App() {
                       <div key={line.index} className="batch-line">
                         <span className="batch-line-index" aria-hidden="true">{position + 1}</span>
                         <span className="batch-line-url" title={line.url}>{line.url}</span>
-                        <input value={name} onChange={(event) => setFileNameOverrides((current) => ({ ...current, [line.index]: event.target.value }))} aria-label={t("File name for line {number}", { number: position + 1 })} aria-invalid={name.length > 0 && !isValidFileName(name)} disabled={addLoading || batchLocked} />
+                        <input value={name} onChange={(event) => setFileNameOverrides((current) => ({ ...current, [line.url]: event.target.value }))} aria-label={t("File name for line {number}", { number: position + 1 })} aria-invalid={name.length > 0 && !isValidFileName(name)} placeholder={t("Enter a file name")} disabled={addLoading || batchLocked} />
                         {progress && <span className={progress.queued ? "batch-line-status ok" : "batch-line-status failed"} role="status">{progress.queued ? t("Added") : progress.error}</span>}
                       </div>
                     );
@@ -1395,7 +1397,7 @@ export default function App() {
               <p id="add-final-path" className="add-final-path">{t("Destination")}: <output>{batchMode ? t("{count} tasks to the folder above", { count: sourceLines.length }) : destinationPreview || t(localServer ? "Choose a folder and file name" : "Enter a Server folder and file name")}</output></p>
               {addError && <p className="form-error" role="alert">{addError}</p>}
               {createdDownload && <p className="add-field-help">{t("This download is already created. Retry queueing, or close this window and queue it from Downloads.")}</p>}
-              <div className="modal-actions"><button type="button" className="button" onClick={closeAdd} disabled={addLoading || destinationPicking}>{t("Cancel")}</button><button type="submit" className="button primary" disabled={!canConnect || addLoading || destinationPicking || ftpCreateError !== null || !newSource.trim() || !newDirectory || (batchMode ? !batchNamesReady : nameProbePending || !newFileName)}>{addLoading ? t(createdDownload ? "Queueing…" : "Adding…") : batchMode ? (batchLocked ? t("Retry adding") : t("Add {count} tasks", { count: sourceLines.length })) : createdDownload ? t("Retry queueing") : nameProbePending ? t("Checking name…") : t("Add and Queue")}</button></div>
+              <div className="modal-actions"><button type="button" className="button" onClick={closeAdd} disabled={addLoading || destinationPicking}>{t("Cancel")}</button><button type="submit" className="button primary" disabled={!canConnect || addLoading || destinationPicking || ftpCreateError !== null || !newSource.trim() || !newDirectory || (batchMode ? false : nameProbePending || !newFileName)}>{addLoading ? t(createdDownload ? "Queueing…" : "Adding…") : batchMode ? (batchLocked ? t("Retry adding") : t("Add {count} tasks", { count: sourceLines.length })) : createdDownload ? t("Retry queueing") : nameProbePending ? t("Checking name…") : t("Add and Queue")}</button></div>
             </form>
           </section>
         </div>
