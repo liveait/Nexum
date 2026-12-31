@@ -541,7 +541,7 @@ export default function App() {
     return () => { controller.dispose(); firstRunController.current = null; };
   }, [settingsReady]);
 
-  // Dock-icon progress ring (Wave 7, MOTRIX_REVIEW item 15): mirrors the
+  // Dock-icon progress ring: mirrors the
   // aggregate of active downloads and is only sent when the rounded value
   // changes, so idle refresh ticks stay quiet.
   const dockPercent = aggregateDockProgress(dockProgress, tasks);

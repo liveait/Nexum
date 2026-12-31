@@ -1563,8 +1563,7 @@ fn managed_ready_stays_within_budget_with_many_recovered_tasks() {
     server.frame(&startup(TOKEN));
     server.ready();
     let elapsed = started.elapsed();
-    // Timing evidence for the D#13 adaptive-deadline evaluation
-    // (MOTRIX_REVIEW item 13).
+    // Timing evidence for the D#13 adaptive-deadline evaluation.
     eprintln!("managed Ready with 200 recovered task rows took {elapsed:?}");
     // ready() panics at its own 6s deadline, so a 6s assert here could only
     // fire in a sub-millisecond window; assert the headroom budget this test
