@@ -51,9 +51,9 @@ See the [GitHub Pages quickstart](https://docs.github.com/en/pages/quickstart) a
 
 ## 现有品牌图标 / Existing brand icon
 
-页头和页尾使用透明底 `apps/desktop/src-tauri/icons/brand-mark.png`；favicon 使用已选石墨灰底应用图标 `icon.png`，Apple touch 使用同目录独立生成的 180px `apple-touch-icon.png`。两种用途保留同一 N 识别，源图、生成命令和哈希见[品牌资源](../../docs/BRANDING.md)。
+页头和页尾使用透明底 `apps/desktop/src-tauri/icons/brand-mark.png`；favicon 使用已选石墨灰底应用图标 `icon.png`，Apple touch 使用同目录独立生成的 180px `apple-touch-icon.png`。两种用途保留同一 N 识别。
 
-Header/footer use the transparent `brand-mark.png`; favicon uses the selected graphite App tile `icon.png`, while Apple touch uses its separately generated 180px derivative. Both variants retain the N identity. See [Branding](../../docs/BRANDING.md) for sources, generation and hashes.
+Header/footer use the transparent `brand-mark.png`; favicon uses the selected graphite App tile `icon.png`, while Apple touch uses its separately generated 180px derivative. Both variants retain the N identity.
 
 官网界面图 `assets/downloads-native.jpg` 是隔离的 Nexum Brand QA 原生 release 候选截图，源码为 `9965cd25c94fde23d3dfb775b67c4be6f63130a0`（Desktop 源码与 PR #69 的 `df2042d` 相同）。截图原字节保留，展示 24px 透明 N 侧栏和唯一的顶部新增入口；不代表最终签名分发产物。
 
