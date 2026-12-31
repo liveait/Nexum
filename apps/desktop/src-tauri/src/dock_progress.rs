@@ -78,13 +78,23 @@ pub fn set(progress: Option<f64>) {
             tile.display();
         }
         Some(value) => {
+            // Defensive: the frontend's aggregation never emits a non-finite
+            // value, and a NaN would otherwise saturate to a bogus 0% ring.
+            if !value.is_finite() {
+                return;
+            }
             let percent = (value.clamp(0.0, 1.0) * 10_000.0).round() as u32;
             PROGRESS_PERCENT.store(percent, Ordering::Relaxed);
-            let (content, ring) = dock_views(&tile, mtm);
+            // Best-effort: without the app icon or a valid ring view there is
+            // nothing to composite, so skip this update rather than panic.
+            let Some((content, ring)) = dock_views(&tile, mtm) else {
+                return;
+            };
             ring.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), tile.size()));
-            // The Dock may already own a content view (its default icon view);
-            // installing ours replaces it. Re-installing the same view on later
-            // updates is a no-op, so this stays idempotent.
+            // The Dock tile owns a default icon content view from process start,
+            // so ours must be installed unconditionally — installing only when
+            // none exists would never show the ring. Re-installing the same view
+            // on later updates is harmless.
             tile.setContentView(Some(&content));
             // Mark the ring dirty and flush the tile — the same mechanism tao's
             // progress_bar.rs relies on after changing the indicator value.
@@ -95,34 +105,35 @@ pub fn set(progress: Option<f64>) {
 }
 
 /// Returns the cached `(image content view, ring subview)`, building both on
-/// first use. The content view shows the application icon; the ring is a
-/// transparent custom view added on top of it.
+/// first use, or `None` when the application icon or the ring view cannot be
+/// obtained — best-effort, so the caller skips the update rather than panicking.
+/// The content view shows the application icon; the ring is a transparent
+/// custom view added on top of it.
 fn dock_views(
     tile: &NSDockTile,
     mtm: MainThreadMarker,
-) -> (Retained<NSImageView>, Retained<NSView>) {
+) -> Option<(Retained<NSImageView>, Retained<NSView>)> {
     DOCK_VIEWS.with(|cell| {
         let mut slot = cell.borrow_mut();
         if let Some(existing) = slot.as_ref() {
-            return (existing.0.clone(), existing.1.clone());
+            return Some((existing.0.clone(), existing.1.clone()));
         }
-        let icon = NSApp(mtm)
-            .applicationIconImage()
-            .expect("application icon image is available");
+        let icon = NSApp(mtm).applicationIconImage()?;
         let content: Retained<NSImageView> = NSImageView::imageViewWithImage(&icon, mtm);
         content.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), tile.size()));
 
         let class = RING_VIEW_CLASS.0;
         let allocated: *mut Object = unsafe { msg_send![class, alloc] };
         let initialized: *mut Object = unsafe { msg_send![allocated, init] };
-        assert!(!initialized.is_null(), "NSView alloc/init failed");
-        let ring: Retained<NSView> = unsafe { Retained::from_raw(initialized.cast()) }
-            .expect("NSView init returned a valid object");
+        if initialized.is_null() {
+            return None;
+        }
+        let ring = (unsafe { Retained::from_raw(initialized.cast::<NSView>()) })?;
         ring.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), tile.size()));
         content.addSubview(&ring);
 
         *slot = Some((content.clone(), ring.clone()));
-        (content, ring)
+        Some((content, ring))
     })
 }
 

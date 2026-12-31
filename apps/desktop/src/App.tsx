@@ -1679,6 +1679,7 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
         <span className="eyebrow">{t("Dock")}</span><h2>{t("Dock progress indicator")}</h2>
         <label className="settings-check"><input type="checkbox" checked={dockProgress} onChange={(event) => onDockProgressChange(event.target.checked)} disabled={settingsBusy || !settingsReady} />{t("Show download progress on the Dock icon")}</label>
         <p className="field-help">{t("The ring mirrors the combined progress of active downloads and clears when they finish; downloads keep running after you close the window. macOS only.")}</p>
+        <p className="field-help">{t("Dock progress changes are saved immediately.")}</p>
       </div>
       {mode === "external" && modeDraft === "external" && <CredentialSettings key={server} server={server} serverDraft={serverDraft} settingsReady={settingsReady && !settingsBusy} onCredentialChanged={onCredentialChanged} />}
     </SettingsDetail>;

@@ -38,3 +38,13 @@ test("out-of-range byte counts clamp instead of breaking the ring", () => {
   assert.equal(aggregateDockProgress(true, [downloading(150, 100)]), 100);
   assert.equal(aggregateDockProgress(true, [downloading(-5, 100)]), 0);
 });
+
+test("non-finite or non-positive sizes and missing counts are skipped", () => {
+  // NaN / infinite totals, negative totals, and NaN / missing downloaded counts
+  // all mean "no usable size": skipped without breaking the other downloads.
+  assert.equal(aggregateDockProgress(true, [downloading(50, Number.NaN), downloading(50, 100)]), 50);
+  assert.equal(aggregateDockProgress(true, [downloading(50, Number.POSITIVE_INFINITY)]), null);
+  assert.equal(aggregateDockProgress(true, [downloading(50, -100)]), null);
+  assert.equal(aggregateDockProgress(true, [downloading(Number.NaN, 100)]), null);
+  assert.equal(aggregateDockProgress(true, [downloading(undefined, 100)]), null);
+});
