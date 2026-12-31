@@ -40,7 +40,7 @@ struct DesktopSettings {
     /// Backend-owned version recorded on first save or explicit upgrade acknowledgement.
     #[serde(default)]
     last_seen_version: Option<String>,
-    /// MOTRIX_REVIEW item 15: show aggregate download progress on the Dock icon.
+    /// Show aggregate download progress on the Dock icon.
     /// macOS only; other platforms ignore it. Default off.
     #[serde(default)]
     dock_progress: bool,
@@ -184,8 +184,8 @@ fn load_settings(state: tauri::State<'_, Arc<DesktopRuntime>>) -> DesktopSetting
     state.settings()
 }
 
-/// Sets or clears the Dock-icon download progress ring (Wave 7, MOTRIX_REVIEW
-/// item 15). `None` clears. The AppKit dock-tile APIs are main-thread only, so
+/// Sets or clears the Dock-icon download progress ring. `None` clears.
+/// The AppKit dock-tile APIs are main-thread only, so
 /// the work is hopped there; on other platforms this is a no-op.
 #[cfg(target_os = "macos")]
 #[tauri::command]

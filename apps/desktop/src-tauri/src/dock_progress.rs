@@ -1,4 +1,4 @@
-//! Dock-icon download progress indicator (MOTRIX_REVIEW item 15, Wave 7).
+//! Dock-icon download progress indicator.
 //!
 //! AppKit exposes no public progress property on the Dock tile, so the ring is
 //! composited by hand. The Dock tile's `contentView` is an `NSImageView` showing

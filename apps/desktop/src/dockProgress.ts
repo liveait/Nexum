@@ -1,5 +1,5 @@
 /**
- * Aggregate Dock-icon download progress (MOTRIX_REVIEW item 15, Wave 7).
+ * Aggregate Dock-icon download progress.
  *
  * Pure so the rule is unit-testable: the ring shows one number for all active
  * downloads, and clears whenever there is nothing meaningful to show.
