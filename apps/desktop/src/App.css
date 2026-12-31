@@ -1473,6 +1473,63 @@ input::placeholder {
   color: var(--text);
 }
 
+.modal .add-numbering-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.modal .add-numbering-toggle input {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.batch-lines-heading {
+  margin: 16px 0 0;
+  color: #aeb7cb;
+  font-size: 12px;
+}
+
+.batch-lines {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.batch-line {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) minmax(150px, 230px);
+  gap: 3px 10px;
+  align-items: center;
+}
+
+.batch-line-index {
+  color: var(--muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+.batch-line-url {
+  overflow: hidden;
+  color: var(--text-soft);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-line-status {
+  grid-column: 2 / -1;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.batch-line-status.ok { color: #9ef0bd; }
+.batch-line-status.failed { color: #ff9fb0; }
+
 .modal-header {
   justify-content: space-between;
   gap: 18px;
@@ -1922,8 +1979,11 @@ input::placeholder {
 
   .credential-guidance { color: #795009; }
   .credential-feedback.error,
-  .form-error { color: #9a2941; }
-  .credential-feedback.success { color: #12643f; }
+  .form-error,
+  .batch-line-status.failed { color: #9a2941; }
+  .credential-feedback.success,
+  .batch-line-status.ok { color: #12643f; }
+  .batch-lines-heading { color: var(--text-soft); }
 
   .modal-backdrop { background: rgba(37, 42, 65, 0.34); }
   .modal {
