@@ -2,24 +2,24 @@
 
 ## 已选原稿 / Selected source artwork
 
-2026-10-31 选定的石墨底 N 图标保存在 [`assets/brand/icon-graphite-v1.png`](../assets/brand/icon-graphite-v1.png)。它是原始 **1254 × 1254 RGBA PNG** 的逐字节副本；保留透明区域和已选设计，不裁切、重画或改色。旧图稿和旧派生资源仍可从 Git 历史追溯。
+2026-12-31 选定的浅底流向 N 图标保存在 [`assets/brand/icon-stream-v2.png`](../assets/brand/icon-stream-v2.png)，为 **1024 × 1024 RGBA PNG**：近白渐变圆角瓷砖上，蓝→深蓝方向性渐变的圆头笔画 N，斜笔自左上向右下收细，以“数据流下”呼应下载语义。2026-10-31 的石墨底图标（[`icon-graphite-v1.png`](../assets/brand/icon-graphite-v1.png)）作为上一代选择保留在仓库中；全部派生资源以本清单为准。
 
-The graphite-backed N selected on 2026-10-31 is stored at [`assets/brand/icon-graphite-v1.png`](../assets/brand/icon-graphite-v1.png). It is a byte-for-byte copy of the original **1254 × 1254 RGBA PNG**, preserving transparency and the selected design without cropping, repainting or recoloring. Earlier artwork and derivatives remain in Git history.
+The light-backed stream N selected on 2026-12-31 is stored at [`assets/brand/icon-stream-v2.png`](../assets/brand/icon-stream-v2.png), a **1024 × 1024 RGBA PNG**: round-capped N strokes with a directional blue gradient on a near-white gradient tile, the diagonal tapering top-left to bottom-right to echo the downloading motion. The graphite-backed icon from 2026-10-31 ([`icon-graphite-v1.png`](../assets/brand/icon-graphite-v1.png)) remains in the repository as the previous selection; all derivatives follow this manifest.
 
-同日选定的透明 N 标记原图保存在 [`assets/brand/nexum-mark.png`](../assets/brand/nexum-mark.png)，也是 **1254 × 1254 RGBA PNG** 的逐字节副本。它供侧栏与网站页头使用；Dock／Finder、favicon、Apple touch 和扩展继续使用完整石墨底 App 图标。生成脚本只缩放这两份已选原稿，不再修改设计。
+同日选定的透明 N 标记原图保存在 [`assets/brand/nexum-mark-v2.png`](../assets/brand/nexum-mark-v2.png)，为 **1024 × 1024 RGBA PNG**。它供侧栏与网站页头使用；Dock／Finder、favicon、Apple touch 和扩展继续使用完整浅底 App 图标。生成脚本只缩放这两份已选原稿，不再修改设计。
 
-The transparent N mark selected the same day is stored at [`assets/brand/nexum-mark.png`](../assets/brand/nexum-mark.png), also a byte-for-byte copy of a **1254 × 1254 RGBA PNG**. It serves the sidebar and website header; Dock/Finder, favicon, Apple touch and the extension retain the complete graphite-backed App icon. The generation script only resizes these two selected sources without further design edits.
+The transparent N mark selected the same day is stored at [`assets/brand/nexum-mark-v2.png`](../assets/brand/nexum-mark-v2.png), a **1024 × 1024 RGBA PNG**. It serves the sidebar and website header; Dock/Finder, favicon, Apple touch and the extension retain the complete light-backed App icon. The generation script only resizes these two selected sources without further design edits.
 
 原稿 SHA-256 / Source SHA-256:
 
 ```text
-6dd6608d8b9bd67fbca249470e235dcee1b495344e69f8828508f12300f07e4f
+320fed88b03a22323ff108546b14bd0f49780c019ae2510f636023b54cad1216
 ```
 
 透明标记原稿 SHA-256 / Transparent mark source SHA-256:
 
 ```text
-9678c621f4a7a232db7875ccf5be87be0c48413e40e5ad6d9591582455e95c1e
+cb12b719e98e5f5cce1b1be53807b43af59320a789cefc33922ce29928c4d707
 ```
 
 ## 生成命令与依赖 / Generation command and dependencies
@@ -34,14 +34,14 @@ node scripts/generate-brand-icons.mjs
 node scripts/verify-icon-container.mjs
 ```
 
-脚本调用安装包的 `tauri.js` 入口执行下面的标准命令；`TEMP` 表示脚本私有临时目录。所有缩放都直接从各自的 1254px 原稿进行，不从 128px 派生图放大。默认命令产生的移动平台和商店专用资源不进入仓库。
+脚本调用安装包的 `tauri.js` 入口执行下面的标准命令；`TEMP` 表示脚本私有临时目录。所有缩放都直接从各自的 1024px 原稿进行，不从 128px 派生图放大。默认命令产生的移动平台和商店专用资源不进入仓库。
 
-The script invokes the installed `tauri.js` entry for the standard commands below; `TEMP` represents its private temporary directory. Every resize starts directly from its respective 1254px source, never an upscaled 128px derivative. Mobile/store-specific outputs from the default command are not added to the repository.
+The script invokes the installed `tauri.js` entry for the standard commands below; `TEMP` represents its private temporary directory. Every resize starts directly from its respective 1024px source, never an upscaled 128px derivative. Mobile/store-specific outputs from the default command are not added to the repository.
 
 ```bash
-node apps/desktop/node_modules/@tauri-apps/cli/tauri.js icon assets/brand/icon-graphite-v1.png --output TEMP/standard
-node apps/desktop/node_modules/@tauri-apps/cli/tauri.js icon assets/brand/icon-graphite-v1.png --output TEMP/png --png 16 --png 32 --png 48 --png 128 --png 180 --png 1024
-node apps/desktop/node_modules/@tauri-apps/cli/tauri.js icon assets/brand/nexum-mark.png --output TEMP/mark-png --png 128
+node apps/desktop/node_modules/@tauri-apps/cli/tauri.js icon assets/brand/icon-stream-v2.png --output TEMP/standard
+node apps/desktop/node_modules/@tauri-apps/cli/tauri.js icon assets/brand/icon-stream-v2.png --output TEMP/png --png 16 --png 32 --png 48 --png 128 --png 180 --png 1024
+node apps/desktop/node_modules/@tauri-apps/cli/tauri.js icon assets/brand/nexum-mark-v2.png --output TEMP/mark-png --png 128
 ```
 
 生成后更新 [`assets/brand/icon-manifest.json`](../assets/brand/icon-manifest.json)，记录原稿尺寸／哈希、CLI 版本、容器尺寸和每个交付资源的 SHA-256。同版本 CLI 在本机连续运行两次后，清单与全部交付资源逐字节一致。
