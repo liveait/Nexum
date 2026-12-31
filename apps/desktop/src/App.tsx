@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { downloadDir, join } from "@tauri-apps/api/path";
@@ -126,7 +126,7 @@ interface EventStreamStatus {
 const DEFAULT_SERVER = "127.0.0.1:39100";
 
 const DOWNLOAD_FILTERS: Array<{ id: TaskFilter; label: MessageKey }> = [
-  { id: "all", label: "All Downloads" },
+  { id: "all", label: "All" },
   { id: "active", label: "Active" },
   { id: "queued", label: "Queued" },
   { id: "completed", label: "Completed" },
@@ -227,6 +227,16 @@ function formatUpdatedAt(value: number | null, t: Translate): string {
   return t("Updated {count}m ago", { count: Math.round(seconds / 60) });
 }
 
+/** Relative feed timestamp: coarse ages for scanning, absolute date beyond a day. */
+function formatRelativeTime(timestamp: number, locale: Locale, t: Translate): string {
+  const seconds = Math.max(0, Math.round((Date.now() - timestamp) / 1000));
+  if (seconds < 10) return t("Just now");
+  if (seconds < 60) return t("{count}s ago", { count: seconds });
+  if (seconds < 3600) return t("{count}m ago", { count: Math.floor(seconds / 60) });
+  if (seconds < 86400) return t("{count}h ago", { count: Math.floor(seconds / 3600) });
+  return new Date(timestamp).toLocaleDateString(locale);
+}
+
 function errorMessage(error: unknown, t: Translate): string {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : null;
   if (message && isMessageKey(message)) return t(message);
@@ -283,7 +293,7 @@ function isTlsServerAddress(address: string): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-type IconName = "dashboard" | "downloads" | "trackers" | "plugins" | "notifications" | "settings" | "general" | "appearance" | "bittorrent" | "integration" | "network" | "advanced" | "about" | "search" | "info" | "list" | "more" | "plus";
+type IconName = "dashboard" | "downloads" | "trackers" | "plugins" | "notifications" | "settings" | "general" | "appearance" | "bittorrent" | "integration" | "network" | "advanced" | "about" | "search" | "list" | "more" | "plus" | "activity" | "check" | "trash";
 
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   const common = { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
@@ -302,10 +312,12 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
     case "advanced": return <svg {...common}><path d="M4 7h16M4 12h16M4 17h16" /><circle cx="9" cy="7" r="2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="2" fill="currentColor" stroke="none" /><circle cx="11" cy="17" r="2" fill="currentColor" stroke="none" /></svg>;
     case "about": return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>;
     case "search": return <svg {...common}><circle cx="10.8" cy="10.8" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>;
-    case "info": return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>;
     case "list": return <svg {...common}><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>;
     case "more": return <svg {...common}><circle cx="5" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1" fill="currentColor" stroke="none" /></svg>;
     case "plus": return <svg {...common}><path d="M12 5v14M5 12h14" /></svg>;
+    case "activity": return <svg {...common}><path d="M3 12h4l3-8 4 16 3-8h4" /></svg>;
+    case "check": return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="m8.5 12.5 2.5 2.5 4.5-5.5" /></svg>;
+    case "trash": return <svg {...common}><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="m6 7 1 13h10l1-13" /><path d="M10 11v6M14 11v6" /></svg>;
   }
 }
 
@@ -353,7 +365,6 @@ export default function App() {
   const [notifications, setNotifications] = useState<Notice[]>([]);
   const nextNotificationId = useRef(0);
   const [showAdd, setShowAdd] = useState(false);
-  const [showInspector, setShowInspector] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sourceProtocol, setSourceProtocol] = useState<DownloadProtocol>("http");
@@ -483,7 +494,7 @@ export default function App() {
         const previousId = valueForContext(current, context);
         return {
           context,
-          value: previousId && result.some((task) => task.id === previousId) ? previousId : result[0]?.id ?? null,
+          value: previousId && result.some((task) => task.id === previousId) ? previousId : null,
         };
       });
       setConnection("connected");
@@ -769,7 +780,7 @@ export default function App() {
     const query = searchQuery.trim().toLowerCase();
     return !query || [taskDisplayName(task) ?? t("Download"), task.source, task.destination, task.state, taskStateLabel(task.state, t)].some((value) => value.toLowerCase().includes(query));
   }), [tasks, filter, searchQuery, t]);
-  const selectedTask = visibleTasks.find((task) => task.id === selectedId) ?? visibleTasks[0] ?? null;
+  const selectedTask = visibleTasks.find((task) => task.id === selectedId) ?? null;
 
   useLayoutEffect(() => {
     if (section !== "downloads" || !notificationTargetId) return;
@@ -972,7 +983,6 @@ export default function App() {
     setSearchQuery("");
     setTaskSelection({ context: renderedContext, value: item.taskId });
     setNotificationTargetId(item.taskId);
-    setShowInspector(true);
     selectSection("downloads");
   };
 
@@ -1287,9 +1297,6 @@ export default function App() {
       <aside className="sidebar" aria-label={t("Nexum navigation")} inert={showAdd}>
         <div className="sidebar-topbar">
           <span className="sidebar-brand"><img src={brandIcon} alt="" width={24} height={24} />NEXUM</span>
-          <div className="sidebar-top-actions">
-            <button className="sidebar-icon-button" onClick={() => setShowInspector((current) => !current)} title={t("Toggle inspector")} aria-label={showInspector ? t("Hide task details") : t("Show task details")} aria-pressed={showInspector}><Icon name="list" size={18} /></button>
-          </div>
         </div>
         <nav className="primary-nav">
           {NAV_ITEMS.map((item) => (
@@ -1334,17 +1341,15 @@ export default function App() {
             error={error}
             notice={notice}
             lastUpdatedAt={lastUpdatedAt}
-            showInspector={showInspector}
             searchOpen={searchOpen}
             searchQuery={searchQuery}
             addButtonRef={addButtonRef}
             searchInputRef={searchInputRef}
             searchToggleRef={searchToggleRef}
             onFilterChange={setFilter}
-            onSelect={(id) => setTaskSelection({ context: renderedContext, value: id })}
+            onSelect={(id) => setTaskSelection((current) => ({ context: renderedContext, value: valueForContext(current, renderedContext) === id ? null : id }))}
             onSearchOpen={(trigger) => { if (searchOpen) closeSearch(); else openSearch(trigger); }}
             onSearchQuery={setSearchQuery}
-            onToggleInspector={() => setShowInspector((current) => !current)}
             onRefresh={() => void refreshTasks()}
             onDismissNotice={() => setNotice(null)}
             onDismissError={() => setError("")}
@@ -1454,8 +1459,8 @@ function ManagedServerStatus({ status, busy, onRetry }: { status: ManagedConnect
 }
 
 function DownloadsView({
-  tasks, visibleTasks, counts, filter, selectedTask, actionByTask, connection, eventStreamConnected, canConnect, firstRunWelcome, server, loading, error, notice, lastUpdatedAt, showInspector, searchOpen, searchQuery,
-  addButtonRef, searchInputRef, searchToggleRef, onFilterChange, onSelect, onSearchOpen, onSearchQuery, onToggleInspector, onRefresh, onDismissNotice, onDismissError, onAdd, onPause, onResume, onRemove, onQueue,
+  tasks, visibleTasks, counts, filter, selectedTask, actionByTask, connection, eventStreamConnected, canConnect, firstRunWelcome, server, loading, error, notice, lastUpdatedAt, searchOpen, searchQuery,
+  addButtonRef, searchInputRef, searchToggleRef, onFilterChange, onSelect, onSearchOpen, onSearchQuery, onRefresh, onDismissNotice, onDismissError, onAdd, onPause, onResume, onRemove, onQueue,
 }: {
   tasks: TaskItem[];
   visibleTasks: TaskItem[];
@@ -1472,7 +1477,6 @@ function DownloadsView({
   error: string | LocalizedMessage;
   notice: Notice | null;
   lastUpdatedAt: number | null;
-  showInspector: boolean;
   searchOpen: boolean;
   searchQuery: string;
   addButtonRef: RefObject<HTMLButtonElement | null>;
@@ -1482,7 +1486,6 @@ function DownloadsView({
   onSelect: (id: string) => void;
   onSearchOpen: (trigger?: HTMLElement) => void;
   onSearchQuery: (query: string) => void;
-  onToggleInspector: () => void;
   onRefresh: () => void;
   onDismissNotice: () => void;
   onDismissError: () => void;
@@ -1493,12 +1496,33 @@ function DownloadsView({
   onQueue: (id: string) => void;
 }) {
   const t = useTranslation();
-  const title = DOWNLOAD_FILTERS.find((item) => item.id === filter)?.label ?? "All Downloads";
+  const activeSpeed = useMemo(() => tasks.reduce((total, task) => (task.state === "Downloading" ? total + task.speed_bytes_per_second : total), 0), [tasks]);
+  const [dock, setDock] = useState<{ task: TaskItem; closing: boolean } | null>(null);
+  const dockTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    window.clearTimeout(dockTimer.current);
+    if (selectedTask) {
+      const id = selectedTask.id;
+      setDock((current) => (current && !current.closing && current.task.id === id ? current : { task: selectedTask, closing: false }));
+      return;
+    }
+    setDock((current) => (current && !current.closing ? { ...current, closing: true } : current));
+    dockTimer.current = window.setTimeout(() => setDock(null), 260);
+  }, [selectedTask]);
+  const dockTask = dock && !dock.closing && selectedTask ? selectedTask : dock?.task ?? null;
   return (
     <>
       <header className="content-header">
-        <div className="content-title"><select value={filter} onChange={(event) => onFilterChange(event.target.value as TaskFilter)} aria-label={t("Download filter")}>{DOWNLOAD_FILTERS.map((item) => <option value={item.id} key={item.id}>{t(item.label)}</option>)}</select><span className="count-pill">{counts[filter]}/{tasks.length}</span></div>
-        <div className="header-tools"><button ref={addButtonRef} className="round-tool" onClick={(event) => onAdd(event.currentTarget)} title={t("Add download")} aria-label={t("Add download")}><Icon name="plus" /></button><button className={`round-tool ${showInspector ? "active" : "muted"}`} onClick={onToggleInspector} title={t("Toggle task details")} aria-label={showInspector ? t("Hide task details") : t("Show task details")} aria-pressed={showInspector}><Icon name="info" /></button><button ref={searchToggleRef} className="round-tool" onClick={(event) => onSearchOpen(event.currentTarget)} title={t("Search downloads")} aria-label={t("Search downloads")} aria-expanded={searchOpen} aria-controls={searchOpen ? "download-search" : undefined}><Icon name="search" /></button></div>
+        <div className="content-title">
+          <div className="segmented" role="group" aria-label={t("Download filter")}>
+            {DOWNLOAD_FILTERS.map((item) => (
+              <button type="button" key={item.id} className={`segment ${filter === item.id ? "selected" : ""}`} aria-pressed={filter === item.id} onClick={() => onFilterChange(item.id)}>
+                <span>{t(item.label)}</span><span className="segment-count">{counts[item.id]}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="header-tools"><button ref={addButtonRef} className="round-tool" onClick={(event) => onAdd(event.currentTarget)} title={t("Add download")} aria-label={t("Add download")}><Icon name="plus" /></button><button ref={searchToggleRef} className="round-tool" onClick={(event) => onSearchOpen(event.currentTarget)} title={t("Search downloads")} aria-label={t("Search downloads")} aria-expanded={searchOpen} aria-controls={searchOpen ? "download-search" : undefined}><Icon name="search" /></button></div>
       </header>
       {searchOpen && <div id="download-search" className="search-row"><Icon name="search" size={16} /><input ref={searchInputRef} value={searchQuery} onChange={(event) => onSearchQuery(event.target.value)} placeholder={t("Search downloads")} aria-label={t("Search downloads")} /></div>}
       {(error || notice) && <div className={`message-banner ${error ? "error" : "success"}`}><span>{error ? renderStatus(error, t) : notice && renderMessage(notice.message, t)}</span><div className="message-banner-actions">{error && <button type="button" onClick={onRefresh}>{t("Retry")}</button>}<button type="button" onClick={error ? onDismissError : onDismissNotice} aria-label={t("Dismiss message")}>{t("Dismiss")}</button></div></div>}
@@ -1506,21 +1530,25 @@ function DownloadsView({
         {visibleTasks.length === 0 ? (
           <EmptyDownloads hasFilter={filter !== "all" || Boolean(searchQuery)} firstRun={firstRunWelcome && tasks.length === 0} />
         ) : (
-          <div className={`download-layout ${showInspector ? "with-inspector" : ""}`}>
+          <div className="download-layout">
             <section className="task-list" aria-label={t("Downloads")}>
               {visibleTasks.map((task) => (
-                <Fragment key={task.id}>
-                  <TaskRow task={task} disabled={!canConnect} selected={selectedTask?.id === task.id} action={actionByTask[task.id]} onSelect={() => onSelect(task.id)} onPause={() => onPause(task.id)} onResume={() => onResume(task.id)} onRemove={() => onRemove(task.id)} onQueue={() => onQueue(task.id)} />
-                  {showInspector && selectedTask?.id === task.id && <TaskInspector task={task} server={server} className="narrow-inspector" />}
-                </Fragment>
+                <TaskRow key={task.id} task={task} disabled={!canConnect} selected={selectedTask?.id === task.id} action={actionByTask[task.id]} onSelect={() => onSelect(task.id)} onPause={() => onPause(task.id)} onResume={() => onResume(task.id)} onRemove={() => onRemove(task.id)} onQueue={() => onQueue(task.id)} />
               ))}
             </section>
-            {showInspector && <TaskInspector task={selectedTask} server={server} className="desktop-inspector" />}
           </div>
         )}
       </div>
-      <footer className="status-bar"><span className="status-mode">HTTP/HTTPS</span><span className="status-transfer"><span>↓ —</span><span>↑ —</span></span><span className="status-spacer" /><span className="status-item"><span className={`status-light ${connection}`} />{connection === "connected" ? t("Server connected") : t("Server unavailable")}</span><span className="status-item"><span className={`status-light ${eventStreamConnected ? "ready" : "connecting"}`} />{eventStreamConnected ? t("Live updates") : t("Polling fallback")}</span><span className="status-item"><span className="status-light ready" />{loading ? t("Syncing") : formatUpdatedAt(lastUpdatedAt, t)}</span></footer>
-      <span className="sr-only">{t(title)}</span>
+      {dock && dockTask && (
+        <div className={`inspector-dock ${dock.closing ? "closing" : ""}`}>
+          <div className="inspector-dock-clip">
+            <div className="inspector-dock-band">
+              <TaskInspector task={dockTask} server={server} />
+            </div>
+          </div>
+        </div>
+      )}
+      <footer className="status-bar"><span className="status-mode">HTTP/HTTPS</span>{activeSpeed > 0 && <span className="status-transfer"><span>↓ {formatRate(activeSpeed)}</span></span>}<span className="status-spacer" /><span className="status-item"><span className={`status-light ${connection}`} />{connection === "connected" ? t("Server connected") : t("Server unavailable")}</span><span className="status-item"><span className={`status-light ${eventStreamConnected ? "ready" : "connecting"}`} />{eventStreamConnected ? t("Live updates") : t("Polling fallback")}</span><span className="status-item"><span className="status-light ready" />{loading ? t("Syncing") : formatUpdatedAt(lastUpdatedAt, t)}</span></footer>
     </>
   );
 }
@@ -1553,19 +1581,18 @@ function TaskRow({ task, selected, disabled, action, onSelect, onPause, onResume
     </button>
     <div className="task-row-footer">
       <div className="task-row-meta"><span>{formatBytes(task.downloaded_bytes)} / {formatBytesMaybe(task.total_bytes, t)}{detail ? ` · ${detail}` : ""}</span><span className="task-destination" title={task.destination}>{task.destination}</span></div>
-      <div className="task-row-actions">{task.state === "Downloading" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onPause} aria-label={t("Pause {name}", { name })}>{action === "task_pause" ? t("Pausing…") : t("Pause")}</button>}{task.state === "Paused" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onResume} aria-label={t("Resume {name}", { name })}>{action === "task_resume" ? t("Resuming…") : t("Resume")}</button>}{task.state === "Created" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onQueue} aria-label={t("Queue {name}", { name })}>{action === "task_queue" ? t("Queueing…") : t("Queue")}</button>}<button className="row-action danger-text" disabled={disabled || Boolean(action)} onClick={onRemove} aria-label={t("Remove {name}", { name })}>{action === "task_remove" ? t("Removing…") : t("Remove")}</button></div>
+      <div className="task-row-actions">{task.state === "Downloading" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onPause} aria-label={t("Pause {name}", { name })}>{action === "task_pause" ? t("Pausing…") : t("Pause")}</button>}{task.state === "Paused" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onResume} aria-label={t("Resume {name}", { name })}>{action === "task_resume" ? t("Resuming…") : t("Resume")}</button>}{task.state === "Created" && <button className="row-action" disabled={disabled || Boolean(action)} onClick={onQueue} aria-label={t("Queue {name}", { name })}>{action === "task_queue" ? t("Queueing…") : t("Queue")}</button>}<button className="row-action danger" disabled={disabled || Boolean(action)} onClick={onRemove} aria-label={t("Remove {name}", { name })}><Icon name="trash" size={13} /><span>{action === "task_remove" ? t("Removing…") : t("Remove")}</span></button></div>
     </div>
     {task.error && <span className="task-error">{task.error}</span>}
   </article>;
 }
 
-function TaskInspector({ task, server, className = "" }: { task: TaskItem | null; server: string; className?: string }) {
+function TaskInspector({ task, server }: { task: TaskItem; server: string }) {
   const t = useTranslation();
-  if (!task) return <aside className={`inspector inspector-empty ${className}`}><span className="inspector-icon"><Icon name="info" size={24} /></span><p>{t("Select a download to inspect it.")}</p></aside>;
   const progress = taskProgress(task);
   const name = taskDisplayName(task) ?? t("Download");
   const detail = transferDetail(task, t);
-  return <aside className={`inspector ${className}`} aria-label={t("Task details")}><span className="eyebrow">{t("Task details")}</span><h2>{name}</h2><span className={`state-badge state-${task.state.toLowerCase()}`}>{taskStateLabel(task.state, t)}</span><div className="inspector-progress"><div className="progress-track" role="progressbar" aria-label={t("{name} download progress", { name })} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress === null ? undefined : Math.round(progress)} aria-valuetext={task.total_bytes === null ? `${taskStateLabel(task.state, t)}; ${t("{bytes} downloaded; total size unknown", { bytes: formatBytes(task.downloaded_bytes) })}` : undefined}><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></div><strong>{formatBytes(task.downloaded_bytes)} / {formatBytesMaybe(task.total_bytes, t)}{detail ? ` · ${detail}` : ""}</strong></div><dl className="detail-list"><div><dt>{t("Source")}</dt><dd title={task.source}>{task.source}</dd></div><div><dt>{t("Destination")}</dt><dd title={task.destination}>{task.destination}</dd></div><div><dt>{t("Server")}</dt><dd>{server}</dd></div></dl>{task.error && <div className="inspector-error"><strong>{t("Latest error")}</strong><p>{task.error}</p><button className="text-button" onClick={() => void navigator.clipboard?.writeText(task.error ?? "")}>{t("Copy error")}</button></div>}</aside>;
+  return <aside className="inspector" aria-label={t("Task details")}><span className="eyebrow">{t("Task details")}</span><h2>{name}</h2><span className={`state-badge state-${task.state.toLowerCase()}`}>{taskStateLabel(task.state, t)}</span><div className="inspector-progress"><div className="progress-track" role="progressbar" aria-label={t("{name} download progress", { name })} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress === null ? undefined : Math.round(progress)} aria-valuetext={task.total_bytes === null ? `${taskStateLabel(task.state, t)}; ${t("{bytes} downloaded; total size unknown", { bytes: formatBytes(task.downloaded_bytes) })}` : undefined}><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></div><strong>{formatBytes(task.downloaded_bytes)} / {formatBytesMaybe(task.total_bytes, t)}{detail ? ` · ${detail}` : ""}</strong></div><dl className="detail-list"><div><dt>{t("Source")}</dt><dd title={task.source}>{task.source}</dd></div><div><dt>{t("Destination")}</dt><dd title={task.destination}>{task.destination}</dd></div><div><dt>{t("Server")}</dt><dd>{server}</dd></div></dl>{task.error && <div className="inspector-error"><strong>{t("Latest error")}</strong><p>{task.error}</p><button className="text-button" onClick={() => void navigator.clipboard?.writeText(task.error ?? "")}>{t("Copy error")}</button></div>}</aside>;
 }
 
 function EmptyDownloads({ hasFilter, firstRun }: { hasFilter: boolean; firstRun: boolean }) {
@@ -1578,11 +1605,15 @@ function DashboardView({ tasks, connection, mode, onDownloads }: { tasks: TaskIt
   const active = tasks.filter((task) => task.state === "Downloading").length;
   const queued = tasks.filter((task) => task.state === "Queued" || task.state === "Retrying").length;
   const completed = tasks.filter((task) => task.state === "Completed").length;
-  return <div className="dashboard-page"><div className="page-heading"><div><span className="eyebrow">{t("Overview")}</span><h1>{t("Dashboard")}</h1><p>{t("Current activity from your Nexum Server.")}</p></div></div><div className="metric-grid"><MetricCard label={t("All downloads")} value={tasks.length} icon="downloads" /><MetricCard label={t("Active")} value={active} icon="trackers" /><MetricCard label={t("Queued")} value={queued} icon="list" /><MetricCard label={t("Completed")} value={completed} icon="general" /></div><section className="dashboard-card"><div className="dashboard-card-heading"><div><span className="eyebrow">{t("Recent activity")}</span><h2>{tasks.length ? t("Latest downloads") : t("Nothing here yet")}</h2></div><button className="text-button" onClick={onDownloads}>{t("View downloads")}</button></div>{tasks.length ? tasks.slice(0, 5).map((task) => <div className="activity-row" key={task.id}><span className={`status-light ${task.state === "Completed" ? "ready" : "connected"}`} /><strong>{taskDisplayName(task) ?? t("Download")}</strong><span>{taskStateLabel(task.state, t)}</span></div>) : <p className="dashboard-empty">{t("Add an HTTP or HTTPS URL to see it here.")}</p>}</section><div className="dashboard-connection"><span className={`status-light ${connection}`} />{connection === "connected" ? t("Server connected") : t(mode === "managed" ? "Preparing downloads on this Mac" : "Check the external Server in Settings")}</div></div>;
+  return <div className="dashboard-page"><div className="page-heading"><div><span className="eyebrow">{t("Overview")}</span><h1>{t("Dashboard")}</h1><p>{t("Current activity from your Nexum Server.")}</p></div></div><div className="metric-grid"><MetricCard label={t("All downloads")} value={tasks.length} icon="downloads" tone="neutral" /><MetricCard label={t("Active")} value={active} icon="activity" tone="active" /><MetricCard label={t("Queued")} value={queued} icon="list" tone="queued" /><MetricCard label={t("Completed")} value={completed} icon="check" tone="done" /></div><section className="dashboard-card"><div className="dashboard-card-heading"><div><span className="eyebrow">{t("Recent activity")}</span><h2>{tasks.length ? t("Latest downloads") : t("Nothing here yet")}</h2></div><button className="text-button" onClick={onDownloads}>{t("View downloads")}</button></div>{tasks.length ? tasks.slice(0, 5).map((task) => {
+    const progress = taskProgress(task);
+    const detail = transferDetail(task, t);
+    return <div className="activity-row" key={task.id}><span className={`status-light ${task.state === "Completed" ? "ready" : "connected"}`} /><strong>{taskDisplayName(task) ?? t("Download")}</strong><span className="activity-progress" aria-hidden="true"><span className="progress-track"><span className={progress === null ? (task.state === "Downloading" ? "indeterminate active" : "indeterminate") : ""} style={progress === null ? undefined : { width: `${progress}%` }} /></span></span><span className="activity-state">{taskStateLabel(task.state, t)}</span><span className="activity-meta">{detail || formatBytesMaybe(task.total_bytes, t)}</span></div>;
+  }) : <p className="dashboard-empty">{t("Add an HTTP or HTTPS URL to see it here.")}</p>}</section>{connection !== "connected" && <div className="dashboard-connection"><span className={`status-light ${connection}`} />{t(mode === "managed" ? "Preparing downloads on this Mac" : "Check the external Server in Settings")}</div>}</div>;
 }
 
-function MetricCard({ label, value, icon }: { label: string; value: number; icon: IconName }) {
-  return <div className="metric-card"><div className="metric-icon"><Icon name={icon} size={20} /></div><span>{label}</span><strong>{value}</strong></div>;
+function MetricCard({ label, value, icon, tone }: { label: string; value: number; icon: IconName; tone: "neutral" | "active" | "queued" | "done" }) {
+  return <div className="metric-card"><div className={`metric-icon metric-${tone}`}><Icon name={icon} size={20} /></div><span>{label}</span><strong>{value}</strong></div>;
 }
 
 function UnavailableView({ icon, title, description }: { icon: IconName; title: string; description: string }) {
@@ -1614,7 +1645,7 @@ function NotificationsView({ notifications, locale, server, tasks, onDownloads, 
         <span className={`status-light ${item.tone === "success" ? "ready" : "error"}`} aria-hidden="true" />
         <div className="notification-body">
           {canOpenTask ? <button type="button" className="notification-open" onClick={() => onOpenTask(item)} aria-label={t("Open {message} in Downloads", { message })}><strong>{message}</strong></button> : <strong>{message}</strong>}
-          <span className="notification-time">{new Date(item.createdAt).toLocaleTimeString(locale)}</span>
+          <span className="notification-time" title={new Date(item.createdAt).toLocaleString(locale)}>{formatRelativeTime(item.createdAt, locale, t)}</span>
         </div>
         <button type="button" className="notification-dismiss" onClick={() => onClear(item.id)} aria-label={t("Clear notification: {message}", { message })}>{t("Clear")}</button>
       </div>;
@@ -1700,7 +1731,7 @@ function SettingsView({ category, mode, modeDraft, server, serverDraft, settings
       <div className="settings-card settings-planned"><span className="eyebrow">{t("Planned capability")}</span><h2>{t(card?.label ?? "Settings")}</h2><p>{t("{description}. This page is reserved so the navigation can remain stable while the underlying engine and protocol are implemented.", { description: t(card?.description ?? "Planned capability") })}</p><span className="planned-badge">{t("Coming later")}</span></div>
     </SettingsDetail>;
   }
-  return <div className="settings-page"><div className="page-heading"><div><span className="eyebrow">{t("Client preferences")}</span><h1>{t("Settings")}</h1><p>{t("Configure Nexum without mixing connection options into the download list.")}</p></div></div><div className="settings-grid">{SETTINGS_CARDS.map((card) => <button ref={(element) => { categoryButtons.current[card.id] = element; }} className={`settings-card-tile ${card.available ? "" : "planned"}`} key={card.id} onClick={() => onCategory(card.id)}><span className={`settings-tile-icon icon-${card.id}`}><Icon name={card.icon} size={28} /></span><strong>{t(card.label)}</strong><p>{t(card.description)}</p>{!card.available && <span className="planned-badge">{t("Planned")}</span>}</button>)}</div></div>;
+  return <div className="settings-page"><div className="page-heading"><div><span className="eyebrow">{t("Client preferences")}</span><h1>{t("Settings")}</h1><p>{t("Configure Nexum without mixing connection options into the download list.")}</p></div></div><div className="settings-grid">{SETTINGS_CARDS.map((card) => <button ref={(element) => { categoryButtons.current[card.id] = element; }} className={`settings-card-tile ${card.available ? "" : "planned"}`} key={card.id} onClick={() => onCategory(card.id)}><span className="settings-tile-icon"><Icon name={card.icon} size={28} /></span><strong>{t(card.label)}</strong><p>{t(card.description)}</p>{!card.available && <span className="planned-badge">{t("Planned")}</span>}</button>)}</div></div>;
 }
 
 function AboutView() {
